@@ -1,6 +1,10 @@
 import fs from 'fs';
 import path from 'path';
-import { readEncryptedTextFile, writeEncryptedTextFileAtomic } from './cryptoVault.ts';
+import {
+  readEncryptedTextFile,
+  resolvePrivateStorageRoot,
+  writeEncryptedTextFileAtomic,
+} from './cryptoVault.ts';
 import { getDbPool } from './db.ts';
 import type { VendorStatusState } from './integrations.ts';
 
@@ -39,7 +43,7 @@ export interface BridgerScreeningRunRecord {
   createdAt: string;
 }
 
-const STORAGE_DIR = path.resolve(process.cwd(), '.private-storage', 'integration-settings');
+const STORAGE_DIR = path.join(resolvePrivateStorageRoot(), 'integration-settings');
 const SETTINGS_FILE = path.join(STORAGE_DIR, 'state.json');
 const RUNS_FILE = path.join(STORAGE_DIR, 'bridger-runs.json');
 const MAX_LOCAL_RUNS = 200;

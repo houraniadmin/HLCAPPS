@@ -3,7 +3,12 @@ import fs from 'fs';
 import path from 'path';
 import { Pool, type PoolClient } from 'pg';
 import { normalizeUserRoles } from '../lib/roles.ts';
-import { readEncryptedTextFile, redactAllSecrets, writeEncryptedTextFileAtomic } from './cryptoVault.ts';
+import {
+  readEncryptedTextFile,
+  redactAllSecrets,
+  resolvePrivateStorageRoot,
+  writeEncryptedTextFileAtomic,
+} from './cryptoVault.ts';
 import type {
   AccessRecertificationRecord,
   AuditEvent,
@@ -2123,9 +2128,8 @@ export async function findUserInDb(
   }
 }
 
-const LOCAL_REQUESTS_SNAPSHOT_PATH = path.resolve(
-  process.cwd(),
-  '.private-storage',
+const LOCAL_REQUESTS_SNAPSHOT_PATH = path.join(
+  resolvePrivateStorageRoot(),
   'requests-snapshot.json'
 );
 

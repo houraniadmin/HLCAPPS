@@ -5,8 +5,10 @@ import type { Pool } from 'pg';
 import {
   readEncryptedTextFile,
   redactAllSecrets,
+  resolvePrivateStorageRoot,
   writeEncryptedTextFileAtomic,
 } from './cryptoVault.ts';
+import { getActiveDbPool } from './db.ts';
 import {
   fetchNexlActivitiesPage,
   fetchNexlContactsPage,
@@ -237,7 +239,7 @@ export interface NexlRuntimeSyncStatus {
   warnings: string[];
 }
 
-const TABLES_DIR = path.resolve(process.cwd(), '.private-storage', 'tables');
+const TABLES_DIR = path.join(resolvePrivateStorageRoot(), 'tables');
 const FILE_MAP = {
   companies: path.join(TABLES_DIR, 'nexl_companies.json'),
   employees: path.join(TABLES_DIR, 'nexl_employees.json'),
@@ -387,17 +389,172 @@ function refreshCompanyCounts(): void {
   mem.checkpoints.relationshipPartners.rowsStored = mem.relationshipPartners.size;
 }
 
+let nexlSnapshotTableEnsured = false;
+
+async function ensureNexlSnapshotTablePg(pool: Pool): Promise<boolean> {
+  if (nexlSnapshotTableEnsured) return true;
+  try {
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS public.app_nexl_snapshots (
+        collection_name TEXT PRIMARY KEY,
+        payload JSONB NOT NULL,
+        row_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now())
+      )`
+    );
+    nexlSnapshotTableEnsured = true;
+    return true;
+  } catch (err) {
+    console.warn(
+      '[nexlStore] Could not ensure PostgreSQL snapshot table:',
+      redactAllSecrets((err as Error).message)
+    );
+    return false;
+  }
+}
+
+async function persistNexlSnapshotPg(
+  name: keyof typeof FILE_MAP,
+  payload: unknown,
+  rowCount: number
+): Promise<void> {
+  const pool = getActiveDbPool();
+  if (!pool) return;
+  try {
+    const ready = await ensureNexlSnapshotTablePg(pool);
+    if (!ready) return;
+    await pool.query(
+      `INSERT INTO public.app_nexl_snapshots (collection_name, payload, row_count, updated_at)
+       VALUES ($1, $2::jsonb, $3, timezone('utc', now()))
+       ON CONFLICT (collection_name) DO UPDATE SET
+         payload = EXCLUDED.payload,
+         row_count = EXCLUDED.row_count,
+         updated_at = EXCLUDED.updated_at`,
+      [name, JSON.stringify(payload), rowCount]
+    );
+  } catch (err) {
+    console.warn(
+      `[nexlStore] PostgreSQL snapshot save failed (${name}):`,
+      redactAllSecrets((err as Error).message)
+    );
+  }
+}
+
+export async function hydrateNexlStoreFromDb(pool: Pool | null): Promise<{
+  restored: string[];
+  totalRows: number;
+}> {
+  ensureNexlStoreLoaded();
+  if (!pool) return { restored: [], totalRows: 0 };
+  const restored: string[] = [];
+  let totalRows = 0;
+  try {
+    const ready = await ensureNexlSnapshotTablePg(pool);
+    if (!ready) return { restored: [], totalRows: 0 };
+    const res = await pool.query<{ collection_name: string; payload: unknown; row_count: number }>(
+      `SELECT collection_name, payload, row_count FROM public.app_nexl_snapshots`
+    );
+    const dbNames = new Set(res.rows.map((r) => r.collection_name));
+    for (const row of res.rows) {
+      const name = row.collection_name as keyof typeof FILE_MAP;
+      if (!(name in FILE_MAP)) continue;
+      if (name === 'checkpoints') {
+        const cp = row.payload as Partial<Record<NexlCollectionName, NexlSyncCheckpoint>>;
+        if (cp && typeof cp === 'object') {
+          const defaults = defaultCheckpoints();
+          for (const k of Object.keys(defaults) as NexlCollectionName[]) {
+            const incoming = cp[k];
+            if (!incoming) continue;
+            // Prefer completed/newer checkpoint from DB when local disk is empty/idle
+            if (
+              mem.checkpoints[k].status === 'idle' ||
+              (incoming.lastSyncedAt && (!mem.checkpoints[k].lastSyncedAt || incoming.lastSyncedAt > mem.checkpoints[k].lastSyncedAt!))
+            ) {
+              mem.checkpoints[k] = { ...defaults[k], ...incoming };
+            }
+          }
+          writeJsonFile(FILE_MAP.checkpoints, mem.checkpoints);
+          restored.push('checkpoints');
+        }
+        continue;
+      }
+      if (name === 'whoKnows') {
+        const wk = row.payload as Partial<NexlWhoKnowsState>;
+        if (wk && typeof wk === 'object') {
+          if (mem.whoKnows.diagnostics.length === 0 || (wk.lastCheckedAt && wk.lastCheckedAt > (mem.whoKnows.lastCheckedAt ?? ''))) {
+            mem.whoKnows = {
+              ...defaultWhoKnows(),
+              ...wk,
+              knownVendorRefs: KNOWN_WHO_KNOWS_REFS,
+              diagnostics: Array.isArray(wk.diagnostics) ? wk.diagnostics : [],
+            };
+            writeJsonFile(FILE_MAP.whoKnows, mem.whoKnows);
+            restored.push('whoKnows');
+          }
+        }
+        continue;
+      }
+      const targetMap = mem[name] as Map<string, { id?: string }>;
+      if (Array.isArray(row.payload) && row.payload.length > 0 && targetMap.size === 0) {
+        for (const item of row.payload as Array<{ id?: string }>) {
+          if (item && typeof item === 'object' && typeof item.id === 'string') {
+            targetMap.set(item.id, item);
+          }
+        }
+        writeJsonFile(FILE_MAP[name], Array.from(targetMap.values()));
+        restored.push(name);
+        totalRows += targetMap.size;
+      }
+    }
+
+    // Backfill PostgreSQL from existing local encrypted store if DB had no snapshot yet
+    const allKeys = Object.keys(FILE_MAP) as Array<keyof typeof FILE_MAP>;
+    for (const k of allKeys) {
+      if (dbNames.has(k)) continue;
+      if (k === 'checkpoints') {
+        const hasAny = Object.values(mem.checkpoints).some((c) => c.rowsStored > 0 || c.status !== 'idle');
+        if (hasAny) void persistNexlSnapshotPg('checkpoints', mem.checkpoints, 0);
+      } else if (k === 'whoKnows') {
+        if (mem.whoKnows.diagnostics.length > 0) void persistNexlSnapshotPg('whoKnows', mem.whoKnows, mem.whoKnows.diagnostics.length);
+      } else {
+        const m = mem[k] as Map<string, unknown>;
+        if (m.size > 0) {
+          void persistNexlSnapshotPg(k, Array.from(m.values()), m.size);
+        }
+      }
+    }
+
+    if (restored.length > 0) {
+      refreshCompanyCounts();
+      writeJsonFile(FILE_MAP.checkpoints, mem.checkpoints);
+      console.info(
+        `[NEXL] Hydrated ${totalRows} record(s) across ${restored.length} collection(s) from PostgreSQL (${restored.join(', ')}).`
+      );
+    }
+  } catch (err) {
+    console.warn(
+      '[nexlStore] hydrateNexlStoreFromDb warning:',
+      redactAllSecrets((err as Error).message)
+    );
+  }
+  return { restored, totalRows };
+}
+
 function saveCollection(name: keyof typeof FILE_MAP): void {
   if (name === 'checkpoints') {
     refreshCompanyCounts();
     writeJsonFile(FILE_MAP.checkpoints, mem.checkpoints);
+    void persistNexlSnapshotPg('checkpoints', mem.checkpoints, 0);
     return;
   }
   if (name === 'whoKnows') {
     writeJsonFile(FILE_MAP.whoKnows, mem.whoKnows);
+    void persistNexlSnapshotPg('whoKnows', mem.whoKnows, mem.whoKnows.diagnostics.length);
     return;
   }
-  writeJsonFile(FILE_MAP[name], Array.from((mem[name] as Map<string, unknown>).values()));
+  const rows = Array.from((mem[name] as Map<string, unknown>).values());
+  writeJsonFile(FILE_MAP[name], rows);
+  void persistNexlSnapshotPg(name, rows, rows.length);
 }
 
 function asStr(v: unknown): string | null {

@@ -3,7 +3,12 @@ import dns from 'dns/promises';
 import fs from 'fs';
 import net from 'net';
 import path from 'path';
-import { readEncryptedTextFile, redactAllSecrets, writeEncryptedTextFileAtomic } from './cryptoVault.ts';
+import {
+  readEncryptedTextFile,
+  redactAllSecrets,
+  resolvePrivateStorageRoot,
+  writeEncryptedTextFileAtomic,
+} from './cryptoVault.ts';
 import type {
   ThreeEARBillingRecord,
   ThreeEClientRecord,
@@ -215,9 +220,8 @@ interface CachedToken {
   fingerprint: string; // Hash of clientId+tokenUrl+scope so config changes invalidate token immediately
 }
 
-const SNAPSHOT_PATH = path.resolve(
-  process.cwd(),
-  '.private-storage',
+const SNAPSHOT_PATH = path.join(
+  resolvePrivateStorageRoot(),
   'elite3e-connections.json'
 );
 

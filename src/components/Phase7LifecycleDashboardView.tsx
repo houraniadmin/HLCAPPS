@@ -1,9 +1,10 @@
 import { Activity, AlertCircle, CheckCircle2, Play, RefreshCw, ShieldCheck, XCircle } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
-import { apiRequest, BootstrapPayload } from '../lib/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { apiRequest, BootstrapPayload, formatGstDateTime } from '../lib/api';
 import type { AcceptanceTestResult, OcgObligation, PeriodicReviewItem } from '../types/domain';
 
 interface OverviewPayload {
+  generatedAt?: string;
   riskDistribution: { Low: number; Medium: number; High: number; Unrated: number };
   jurisdictionHeatmap: Array<{ jurisdiction: string; count: number; highRisk: number }>;
   slaBreachedCount: number;
@@ -26,6 +27,8 @@ export function Phase7LifecycleDashboardView({ data, onRefresh }: { data: Bootst
   } | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
   const [suite, setSuite] = useState<{
     executedAt: string;
     allPassed: boolean;
@@ -37,27 +40,42 @@ export function Phase7LifecycleDashboardView({ data, onRefresh }: { data: Bootst
   const [billingSettled, setBillingSettled] = useState(false);
   const [legalHold, setLegalHold] = useState(false);
 
-  const loadOverview = useCallback(async () => {
+  const onRefreshRef = useRef(onRefresh);
+  useEffect(() => {
+    onRefreshRef.current = onRefresh;
+  }, [onRefresh]);
+
+  const loadOverview = useCallback(async (manual = false) => {
+    setRefreshing(true);
+    if (manual) setFeedback(null);
     try {
       const [res, act] = await Promise.all([
-        apiRequest<OverviewPayload>('/api/lifecycle/overview', data.activeUser.id),
+        apiRequest<OverviewPayload>('/api/lifecycle/overview', data.activeUser.id, { cache: 'no-store' }),
         apiRequest<{
           hasData: boolean;
           timecardEntityUsed?: string | null;
           dormantMattersCount: number;
           dormantMattersSample: Array<{ matterNumber?: string; matterIndex?: number; lastWorkDate?: string | null; daysSinceLastWork?: number }>;
           activeTimekeepersByIndex: number | Record<string, unknown>;
-        }>('/api/elite3e/intelligence/matter-activity', data.activeUser.id).catch(() => null),
+        }>('/api/elite3e/intelligence/matter-activity', data.activeUser.id, { cache: 'no-store' }).catch(() => null),
       ]);
       setOverview(res);
       if (act) setMatterActivity(act);
+      const stamp = res?.generatedAt || new Date().toISOString();
+      setLastRefreshedAt(stamp);
+      if (manual) {
+        onRefreshRef.current();
+        setFeedback({ type: 'ok', msg: `Live metrics refreshed at ${formatGstDateTime(stamp)}.` });
+      }
     } catch (e) {
       setFeedback({ type: 'err', msg: (e as Error).message || 'Could not load lifecycle metrics.' });
+    } finally {
+      setRefreshing(false);
     }
   }, [data.activeUser.id]);
 
   useEffect(() => {
-    void loadOverview();
+    void loadOverview(false);
   }, [loadOverview, data.requests.length]);
 
   async function run(fn: () => Promise<unknown>, okMsg: string) {
@@ -66,7 +84,7 @@ export function Phase7LifecycleDashboardView({ data, onRefresh }: { data: Bootst
     try {
       await fn();
       setFeedback({ type: 'ok', msg: okMsg });
-      await loadOverview();
+      await loadOverview(false);
       onRefresh();
     } catch (e) {
       setFeedback({ type: 'err', msg: (e as Error).message });
@@ -84,15 +102,17 @@ export function Phase7LifecycleDashboardView({ data, onRefresh }: { data: Bootst
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Live risk distribution, jurisdiction heatmaps, periodic KYC reviews (12m/24m/36m), OCG obligations, matter closure, and 6-test verification suite.
+            {lastRefreshedAt ? ` · Updated ${formatGstDateTime(lastRefreshedAt)}` : ''}
           </p>
         </div>
         <button
           type="button"
-          onClick={() => void loadOverview()}
-          className="px-3 py-1.5 text-xs border border-slate-300 dark:border-slate-700 rounded flex items-center gap-1.5"
+          disabled={refreshing}
+          onClick={() => void loadOverview(true)}
+          className="px-3 py-1.5 text-xs border border-slate-300 dark:border-slate-700 rounded flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
         >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Refresh Live Metrics</span>
+          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+          <span>{refreshing ? 'Refreshing…' : 'Refresh Live Metrics'}</span>
         </button>
       </div>
 
@@ -113,27 +133,27 @@ export function Phase7LifecycleDashboardView({ data, onRefresh }: { data: Bootst
         <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 text-xs">
           <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
             <div className="text-slate-500">High Risk</div>
-            <div className="text-2xl font-mono font-semibold text-red-600">{overview.riskDistribution.High}</div>
+            <div className="text-2xl font-mono font-semibold text-red-600">{overview.riskDistribution?.High ?? 0}</div>
           </div>
           <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
             <div className="text-slate-500">Medium Risk</div>
-            <div className="text-2xl font-mono font-semibold text-amber-600">{overview.riskDistribution.Medium}</div>
+            <div className="text-2xl font-mono font-semibold text-amber-600">{overview.riskDistribution?.Medium ?? 0}</div>
           </div>
           <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
             <div className="text-slate-500">Low Risk</div>
-            <div className="text-2xl font-mono font-semibold text-emerald-600">{overview.riskDistribution.Low}</div>
+            <div className="text-2xl font-mono font-semibold text-emerald-600">{overview.riskDistribution?.Low ?? 0}</div>
           </div>
           <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
             <div className="text-slate-500">SLA Breaches</div>
-            <div className="text-2xl font-mono font-semibold">{overview.slaBreachedCount}</div>
+            <div className="text-2xl font-mono font-semibold">{overview.slaBreachedCount ?? 0}</div>
           </div>
           <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
             <div className="text-slate-500">Expiring KYC (&le;30d)</div>
-            <div className="text-2xl font-mono font-semibold text-amber-600">{overview.expiringKycCount}</div>
+            <div className="text-2xl font-mono font-semibold text-amber-600">{overview.expiringKycCount ?? 0}</div>
           </div>
           <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
             <div className="text-slate-500">Integration DLQ</div>
-            <div className="text-2xl font-mono font-semibold">{overview.dlqCount} / {overview.totalJobs}</div>
+            <div className="text-2xl font-mono font-semibold">{overview.dlqCount ?? 0} / {overview.totalJobs ?? 0}</div>
           </div>
         </div>
       )}

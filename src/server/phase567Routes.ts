@@ -6,6 +6,7 @@ import {
   readEncryptedBufferFile,
   readEncryptedTextFile,
   redactAllSecrets,
+  resolvePrivateStorageRoot,
   writeEncryptedBufferFileAtomic,
   writeEncryptedTextFileAtomic,
 } from './cryptoVault.ts';
@@ -121,7 +122,7 @@ import {
 import type { VendorStatusState } from './integrations.ts';
 
 const ALLOWED_UPLOAD_EXT = new Set(['.pdf', '.docx', '.doc', '.png', '.jpg', '.jpeg', '.txt']);
-const PRIVATE_PORTAL_DIR = path.resolve(process.cwd(), '.private-storage', 'portal');
+const PRIVATE_PORTAL_DIR = path.join(resolvePrivateStorageRoot(), 'portal');
 
 function savePrivateFile(
   prefix: string,
@@ -171,7 +172,7 @@ const VALID_REVIEW_STATUSES = new Set<KycDocReviewStatus>([
   'rejected',
 ]);
 
-const KYC_DOCS_SNAPSHOT_PATH = path.resolve(process.cwd(), '.private-storage', 'kyc-docs-snapshot.json');
+const KYC_DOCS_SNAPSHOT_PATH = path.join(resolvePrivateStorageRoot(), 'kyc-docs-snapshot.json');
 const inMemoryKycDocs = new Map<string, KycDocumentReviewRow>();
 const hydratedRequestDocs = new Set<string>();
 
@@ -1758,7 +1759,9 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
 
     const dlqCount = state.integrationJobs.filter((j) => j.status === 'dead_letter' || j.status === 'held_vendor_unavailable').length;
 
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
+      generatedAt: new Date().toISOString(),
       riskDistribution: riskDist,
       jurisdictionHeatmap: [...geoMap.values()].sort((a, b) => b.highRisk - a.highRisk),
       slaBreachedCount: visibleRequests.filter((r) => r.slaBreached).length,

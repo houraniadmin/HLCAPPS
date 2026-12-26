@@ -227,11 +227,24 @@ export async function apiRequest<T>(
       ...(options?.headers ?? {}),
     },
   });
-  const data = await res.json().catch(() => ({}));
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
+  const data = isJson ? await res.json().catch(() => ({})) : await res.text().catch(() => '');
   if (!res.ok) {
-    const err = new Error(data.error || `Request failed (${res.status})`) as Error & { status?: number; code?: string };
+    const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+    const err = new Error(
+      (typeof obj.error === 'string' && obj.error) || `Request failed (${res.status})`
+    ) as Error & { status?: number; code?: string; data?: unknown };
     err.status = res.status;
-    err.code = data.code;
+    err.code = typeof obj.code === 'string' ? obj.code : undefined;
+    err.data = obj;
+    throw err;
+  }
+  if (!isJson) {
+    const err = new Error(
+      `Unexpected non-JSON response from ${path} (the deployed server may be missing this API route).`
+    ) as Error & { status?: number; code?: string };
+    err.status = res.status;
     throw err;
   }
   return data as T;

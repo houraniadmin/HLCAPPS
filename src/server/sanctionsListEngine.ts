@@ -6,7 +6,12 @@ import https from 'https';
 import net from 'net';
 import path from 'path';
 import type { Pool } from 'pg';
-import { readEncryptedTextFile, redactAllSecrets, writeEncryptedTextFileAtomic } from './cryptoVault.ts';
+import {
+  readEncryptedTextFile,
+  redactAllSecrets,
+  resolvePrivateStorageRoot,
+  writeEncryptedTextFileAtomic,
+} from './cryptoVault.ts';
 import { getDocumentProxy } from 'unpdf';
 import * as XLSX from 'xlsx';
 import type {
@@ -36,14 +41,12 @@ export const OFAC_ADD_CSV_URL =
 export const OFAC_INFO_URL =
   'https://ofac.treasury.gov/specially-designated-nationals-and-blocked-persons-list-sdn-human-readable-lists';
 
-const SNAPSHOT_PATH = path.resolve(
-  process.cwd(),
-  '.private-storage',
+const SNAPSHOT_PATH = path.join(
+  resolvePrivateStorageRoot(),
   'sanctions-lists-snapshot.json'
 );
-const OFAC_SNAPSHOT_PATH = path.resolve(
-  process.cwd(),
-  '.private-storage',
+const OFAC_SNAPSHOT_PATH = path.join(
+  resolvePrivateStorageRoot(),
   'ofac-sdn-snapshot.json'
 );
 const MIGRATION_PATH = path.resolve(

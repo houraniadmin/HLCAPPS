@@ -58,13 +58,38 @@ const SOURCE_LABELS: Record<SanctionsListKey, string> = {
   ofac_sdn: 'OFAC SDN (CSV Trio)',
 };
 
+function isValidOverview(payload: unknown): payload is SanctionsOverviewPayload {
+  return Boolean(
+    payload &&
+      typeof payload === 'object' &&
+      Array.isArray((payload as SanctionsOverviewPayload).sources)
+  );
+}
+
+function normalizeOverview(payload: SanctionsOverviewPayload): SanctionsOverviewPayload {
+  return {
+    ...payload,
+    sources: Array.isArray(payload.sources)
+      ? payload.sources.map((s) => ({
+          ...s,
+          officialUrl: typeof s.officialUrl === 'string' ? s.officialUrl : '',
+          feedUrls: Array.isArray(s.feedUrls) ? s.feedUrls : [],
+          activeCount: Number.isFinite(Number(s.activeCount)) ? Number(s.activeCount) : 0,
+          aliasCount: Number.isFinite(Number(s.aliasCount)) ? Number(s.aliasCount) : 0,
+          delistedCount: Number.isFinite(Number(s.delistedCount)) ? Number(s.delistedCount) : 0,
+        }))
+      : [],
+    recentRuns: Array.isArray(payload.recentRuns) ? payload.recentRuns : [],
+  };
+}
+
 export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUpdated }: Props) {
   const [overview, setOverview] = useState<SanctionsOverviewPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncingSource, setSyncingSource] = useState<SanctionsListKey | null>(null);
   const [uploadingSource, setUploadingSource] = useState<SanctionsListKey | null>(null);
   const [savingRule, setSavingRule] = useState(false);
-  const [showRunDetails, setShowRunDetails] = useState(false);
+  const [showRunDetails, setShowRunDetails] = useState(true);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
   const [editingUrlSource, setEditingUrlSource] = useState<SanctionsListKey | null>(null);
   const [urlDrafts, setUrlDrafts] = useState<Partial<Record<SanctionsFeedUrlKey, string>>>({});
@@ -90,24 +115,37 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
   const canEditRules = ['compliance_mlro', 'general_counsel', 'it_admin'].includes(activeUserRole);
   const canSync = ['compliance_mlro', 'general_counsel', 'it_admin', 'kyc_analyst'].includes(activeUserRole);
 
-  const loadStatus = useCallback(async () => {
-    setLoading(true);
+  const applyOverview = useCallback((raw: unknown, syncDrafts = false): boolean => {
+    if (!isValidOverview(raw)) return false;
+    const safe = normalizeOverview(raw);
+    setOverview(safe);
+    if (syncDrafts) {
+      if (safe.screeningMode) setModeDraft(safe.screeningMode);
+      if (typeof safe.matchThreshold === 'number') setThresholdDraft(safe.matchThreshold);
+      if (typeof safe.ofacMatchThreshold === 'number') setOfacThresholdDraft(safe.ofacMatchThreshold);
+      if (typeof safe.includeOfacInLocal === 'boolean') setIncludeOfacDraft(safe.includeOfacInLocal);
+      if (typeof safe.maxStaleHours === 'number') setStaleDraft(safe.maxStaleHours);
+      if (typeof safe.autoSyncEnabled === 'boolean') setAutoSyncDraft(safe.autoSyncEnabled);
+      if (typeof safe.autoSyncHourGst === 'number') setSyncHourDraft(safe.autoSyncHourGst);
+    }
+    return true;
+  }, []);
+
+  const loadStatus = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setLoading(true);
     try {
-      const res = await apiRequest<SanctionsOverviewPayload>('/api/sanctions/status', activeUserId);
-      setOverview(res);
-      setModeDraft(res.screeningMode);
-      setThresholdDraft(res.matchThreshold);
-      setOfacThresholdDraft(res.ofacMatchThreshold ?? 88);
-      setIncludeOfacDraft(res.includeOfacInLocal ?? true);
-      setStaleDraft(res.maxStaleHours);
-      setAutoSyncDraft(res.autoSyncEnabled);
-      setSyncHourDraft(res.autoSyncHourGst);
+      const res = await apiRequest<SanctionsOverviewPayload>('/api/sanctions/status', activeUserId, {
+        cache: 'no-store',
+      });
+      if (!applyOverview(res, !opts?.silent)) {
+        setFeedback({ type: 'error', msg: 'Received incomplete sanctions status from server.' });
+      }
     } catch (err) {
       setFeedback({ type: 'error', msg: (err as Error).message || 'Could not load sanctions list status.' });
     } finally {
-      setLoading(false);
+      if (!opts?.silent) setLoading(false);
     }
-  }, [activeUserId]);
+  }, [activeUserId, applyOverview]);
 
   useEffect(() => {
     void loadStatus();
@@ -129,7 +167,9 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
           autoSyncHourGst: syncHourDraft,
         }),
       });
-      setOverview(res);
+      if (!applyOverview(res, true)) {
+        await loadStatus({ silent: true });
+      }
       setFeedback({ type: 'success', msg: 'Screening rule & overnight sync schedule saved.' });
       onSettingsUpdated?.();
     } catch (err) {
@@ -141,26 +181,48 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
 
   async function handleSync(source: SanctionsListKey, force = false) {
     setSyncingSource(source);
-    setFeedback(null);
+    setShowRunDetails(true);
+    setFeedback({ type: 'success', msg: `Pulling ${SOURCE_LABELS[source]} feed from server…` });
     try {
       const res = await apiRequest<{
-        run: { status: string; addedCount: number; updatedCount: number; removedCount: number; activeTotal: number; errorMessage?: string };
-        overview: SanctionsOverviewPayload;
+        run?: { status?: string; addedCount?: number; updatedCount?: number; removedCount?: number; activeTotal?: number; errorMessage?: string };
+        overview?: SanctionsOverviewPayload;
       }>('/api/admin/sanctions/sync', activeUserId, {
         method: 'POST',
         body: JSON.stringify({ source, force }),
       });
-      setOverview(res.overview);
-      setFeedback({
-        type: res.run.status === 'failed' ? 'error' : 'success',
-        msg:
-          res.run.status === 'failed'
-            ? res.run.errorMessage || 'Sync failed.'
-            : `${SOURCE_LABELS[source]} synced: ${res.run.activeTotal.toLocaleString()} active (+${res.run.addedCount} / ~${res.run.updatedCount} / -${res.run.removedCount}).`,
-      });
+      if (!applyOverview(res.overview)) {
+        await loadStatus({ silent: true });
+      }
+      const run = res.run;
+      const activeTotal = Number(run?.activeTotal ?? 0);
+      if (run?.status === 'failed') {
+        setFeedback({
+          type: 'error',
+          msg: run.errorMessage || `${SOURCE_LABELS[source]} sync failed. See Recent Sync Status below for details.`,
+        });
+      } else if (run?.status === 'no_change') {
+        setFeedback({
+          type: 'success',
+          msg: `${SOURCE_LABELS[source]} checked — no changes detected (SHA-256 unchanged, ${activeTotal.toLocaleString()} active records preserved).`,
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          msg: `${SOURCE_LABELS[source]} synced: ${activeTotal.toLocaleString()} active (+${Number(run?.addedCount ?? 0)} / ~${Number(run?.updatedCount ?? 0)} / -${Number(run?.removedCount ?? 0)}).`,
+        });
+      }
     } catch (err) {
-      setFeedback({ type: 'error', msg: (err as Error).message || 'Sync request failed.' });
-      void loadStatus();
+      const errObj = err as Error & { data?: { overview?: SanctionsOverviewPayload; run?: { errorMessage?: string } } };
+      if (errObj.data?.overview && applyOverview(errObj.data.overview)) {
+        // Updated recentRuns directly from 502/400 response body
+      } else {
+        void loadStatus({ silent: true });
+      }
+      setFeedback({
+        type: 'error',
+        msg: errObj.data?.run?.errorMessage || errObj.message || `${SOURCE_LABELS[source]} sync request failed.`,
+      });
     } finally {
       setSyncingSource(null);
     }
@@ -168,7 +230,7 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
 
   function openUrlEditor(src: SanctionsSourceSummary) {
     const nextDrafts: Partial<Record<SanctionsFeedUrlKey, string>> = {};
-    for (const f of src.feedUrls) {
+    for (const f of src.feedUrls ?? []) {
       nextDrafts[f.key] = f.currentUrl;
     }
     setUrlDrafts(nextDrafts);
@@ -181,14 +243,16 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
     setFeedback(null);
     try {
       const urlsPayload: Record<string, string | null> = {};
-      for (const f of src.feedUrls) {
+      for (const f of src.feedUrls ?? []) {
         urlsPayload[f.key] = resetToDefault ? null : (urlDrafts[f.key] ?? '').trim();
       }
       const res = await apiRequest<SanctionsOverviewPayload>('/api/admin/sanctions/urls', activeUserId, {
         method: 'POST',
         body: JSON.stringify({ urls: urlsPayload }),
       });
-      setOverview(res);
+      if (!applyOverview(res)) {
+        await loadStatus({ silent: true });
+      }
       setEditingUrlSource(null);
       setFeedback({
         type: 'success',
@@ -209,7 +273,8 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
       return;
     }
     setUploadingSource(source);
-    setFeedback(null);
+    setShowRunDetails(true);
+    setFeedback({ type: 'success', msg: `Uploading & parsing "${file.name}"…` });
     try {
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
@@ -218,8 +283,8 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
         chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
       }
       const res = await apiRequest<{
-        run: { status: string; addedCount: number; updatedCount: number; removedCount: number; activeTotal: number; errorMessage?: string };
-        overview: SanctionsOverviewPayload;
+        run?: { status?: string; addedCount?: number; updatedCount?: number; removedCount?: number; activeTotal?: number; errorMessage?: string };
+        overview?: SanctionsOverviewPayload;
       }>('/api/admin/sanctions/upload', activeUserId, {
         method: 'POST',
         body: JSON.stringify({
@@ -228,16 +293,25 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
           contentBase64: btoa(chunks.join('')),
         }),
       });
-      setOverview(res.overview);
+      if (!applyOverview(res.overview)) {
+        await loadStatus({ silent: true });
+      }
+      const run = res.run;
       setFeedback({
-        type: res.run.status === 'failed' ? 'error' : 'success',
+        type: run?.status === 'failed' ? 'error' : 'success',
         msg:
-          res.run.status === 'failed'
-            ? res.run.errorMessage || 'Upload failed.'
-            : `Uploaded "${file.name}": ${res.run.activeTotal} active (+${res.run.addedCount} / ~${res.run.updatedCount} / -${res.run.removedCount}).`,
+          run?.status === 'failed'
+            ? run.errorMessage || 'Upload failed.'
+            : `Uploaded "${file.name}": ${Number(run?.activeTotal ?? 0).toLocaleString()} active (+${Number(run?.addedCount ?? 0)} / ~${Number(run?.updatedCount ?? 0)} / -${Number(run?.removedCount ?? 0)}).`,
       });
     } catch (err) {
-      setFeedback({ type: 'error', msg: (err as Error).message || 'Upload failed.' });
+      const errObj = err as Error & { data?: { overview?: SanctionsOverviewPayload; run?: { errorMessage?: string } } };
+      if (errObj.data?.overview && applyOverview(errObj.data.overview)) {
+        // Updated recentRuns directly from 400 response body
+      } else {
+        void loadStatus({ silent: true });
+      }
+      setFeedback({ type: 'error', msg: errObj.data?.run?.errorMessage || errObj.message || 'Upload failed.' });
     } finally {
       setUploadingSource(null);
     }
@@ -272,7 +346,23 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
     );
   }
 
-  if (!overview) return null;
+  if (!overview) {
+    return (
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-3 text-xs">
+        <div className="text-red-700 dark:text-red-300">
+          {feedback?.msg || 'Could not load local sanctions lists status.'}
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadStatus()}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#1E3A5F] text-white font-medium"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>Retry</span>
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-5">
@@ -425,7 +515,7 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
               <div>
                 <div className="font-semibold text-slate-900 dark:text-slate-100">{src.label}</div>
                 <div className="flex flex-wrap items-center gap-2 mt-0.5">
-                  {src.officialUrl.startsWith('https://') && (
+                  {(src.officialUrl || '').startsWith('https://') && (
                     <a
                       href={src.officialUrl}
                       target="_blank"
@@ -736,11 +826,21 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
         })()}
       </div>
 
-      {/* Compact Recent Sync Runs with Info (i) toggle for verbose details */}
-      {overview.recentRuns.length > 0 && (
-        <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="font-medium text-slate-700 dark:text-slate-300">Recent Sync Status</span>
+      {/* Recent Sync Status & Logs (always visible so manual sync feedback is never hidden) */}
+      <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium text-slate-700 dark:text-slate-300">
+            Recent Sync Status &amp; Logs ({(overview.recentRuns ?? []).length})
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void loadStatus({ silent: true })}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Refresh Logs</span>
+            </button>
             <button
               type="button"
               onClick={() => setShowRunDetails((v) => !v)}
@@ -751,8 +851,14 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
               <span>{showRunDetails ? 'Hide Details' : 'Details'}</span>
             </button>
           </div>
+        </div>
+        {(overview.recentRuns ?? []).length === 0 ? (
+          <div className="px-2.5 py-2 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 text-[11px] text-slate-500">
+            No sync runs recorded yet. Click <strong>Sync Now</strong> or <strong>Upload File</strong> on any list above to populate logs.
+          </div>
+        ) : (
           <div className="space-y-1">
-            {overview.recentRuns.slice(0, 6).map((r) => (
+            {(overview.recentRuns ?? []).slice(0, 10).map((r) => (
               <div
                 key={r.id}
                 className="px-2.5 py-1.5 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]"
@@ -762,7 +868,9 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
                     className={`uppercase font-mono font-semibold ${
                       r.status === 'failed'
                         ? 'text-red-600 dark:text-red-400'
-                        : 'text-emerald-700 dark:text-emerald-400'
+                        : r.status === 'no_change'
+                          ? 'text-sky-700 dark:text-sky-400'
+                          : 'text-emerald-700 dark:text-emerald-400'
                     }`}
                   >
                     {r.status}
@@ -775,17 +883,20 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
                   {formatGstDateTime(r.completedAt)}
                 </div>
                 {showRunDetails && (
-                  <div className="w-full pt-1 text-[10px] font-mono text-slate-500 border-t border-slate-200/70 dark:border-slate-800">
-                    mode={r.triggerMode} · by={r.triggeredBy} · active={r.activeTotal} (+{r.addedCount} / ~{r.updatedCount} / -{r.removedCount})
+                  <div className="w-full pt-1 text-[10px] font-mono text-slate-500 border-t border-slate-200/70 dark:border-slate-800 break-words">
+                    mode={r.triggerMode} · by={r.triggeredBy} · active={Number(r.activeTotal ?? 0).toLocaleString()} (+{r.addedCount ?? 0} / ~{r.updatedCount ?? 0} / -{r.removedCount ?? 0})
+                    {r.fileName ? ` · file=${r.fileName}` : ''}
                     {r.sha256Hash ? ` · sha256=${r.sha256Hash.slice(0, 12)}…` : ''}
-                    {r.errorMessage ? ` · error=${r.errorMessage}` : ''}
+                    {r.errorMessage ? (
+                      <span className="text-red-600 dark:text-red-400"> · error={r.errorMessage}</span>
+                    ) : null}
                   </div>
                 )}
               </div>
             ))}
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

@@ -5,6 +5,7 @@ import type { Pool } from 'pg';
 import {
   readEncryptedTextFile,
   redactAllSecrets,
+  resolvePrivateStorageRoot,
   writeEncryptedTextFileAtomic,
 } from './cryptoVault.ts';
 import {
@@ -36,7 +37,7 @@ import { getListingStoreSnapshot } from './elite3eListingStore.ts';
  *   6. Receipts:       RcptMaster           (RcptIndex, RcptDate, RcptAmt, Currency)
  */
 
-const STORAGE_DIR = path.resolve(process.cwd(), '.private-storage');
+const STORAGE_DIR = resolvePrivateStorageRoot();
 const INTEL_FILE = path.join(STORAGE_DIR, 'elite3e-business-intel.json');
 
 export interface ThreeEMatterIndexRow {

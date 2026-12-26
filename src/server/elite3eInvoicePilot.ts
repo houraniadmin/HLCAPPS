@@ -7,6 +7,7 @@ import {
   isEncryptionEnabled,
   readEncryptedTextFile,
   redactAllSecrets,
+  resolvePrivateStorageRoot,
   writeEncryptedTextFileAtomic,
 } from './cryptoVault.ts';
 import {
@@ -51,7 +52,7 @@ export const INVMASTER_SELECT_FIELDS = [
 
 export const DEFAULT_WATCH_INV_INDICES = [1583, 1678] as const;
 const PILOT_INSTANCE_ID = 'pilot_65_test';
-const STORAGE_DIR = path.resolve(process.cwd(), '.private-storage');
+const STORAGE_DIR = resolvePrivateStorageRoot();
 const LOCAL_PILOT_FILE = path.join(STORAGE_DIR, 'elite3e-invoice-pilot-store.json');
 
 export interface Elite3EInvoiceRow {

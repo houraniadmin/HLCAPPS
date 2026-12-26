@@ -1,6 +1,10 @@
 import fs from 'fs';
 import path from 'path';
-import { readEncryptedTextFile, writeEncryptedTextFileAtomic } from './cryptoVault.ts';
+import {
+  readEncryptedTextFile,
+  resolvePrivateStorageRoot,
+  writeEncryptedTextFileAtomic,
+} from './cryptoVault.ts';
 
 export type Elite3EEntityKind = 'Person' | 'Organization';
 export type DubaiExpiryStatus =
@@ -87,7 +91,7 @@ interface StoredListingFile {
   entities: Elite3EListingEntityRow[];
 }
 
-const STORAGE_DIR = path.resolve(process.cwd(), '.private-storage');
+const STORAGE_DIR = resolvePrivateStorageRoot();
 const LISTING_FILE = path.join(STORAGE_DIR, 'elite3e-listing-store.json');
 
 let memoryStore: StoredListingFile | null = null;

@@ -4,10 +4,11 @@ import path from 'path';
 import {
   readEncryptedTextFile,
   redactAllSecrets,
+  resolvePrivateStorageRoot,
   writeEncryptedTextFileAtomic,
 } from './cryptoVault.ts';
 
-const TABLES_DIR = path.resolve(process.cwd(), '.private-storage', 'tables');
+const TABLES_DIR = path.join(resolvePrivateStorageRoot(), 'tables');
 
 export type LocalTableName =
   | 'personas'

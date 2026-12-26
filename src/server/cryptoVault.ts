@@ -240,11 +240,38 @@ export function readEncryptedBufferFile(filePath: string): Buffer {
 }
 
 /**
+ * Resolves the persistent root directory for encrypted runtime state.
+ * Priority:
+ *  1. Explicit `PRIVATE_STORAGE_DIR` environment variable
+ *  2. Azure App Service persistent `/home/data/.private-storage` (survives Git/ZIP redeploys)
+ *  3. Local `<cwd>/.private-storage` (AI Studio / local dev)
+ */
+export function resolvePrivateStorageRoot(): string {
+  const custom = cleanEnv(process.env.PRIVATE_STORAGE_DIR);
+  if (custom) {
+    return path.resolve(custom);
+  }
+  const isAzureAppService = Boolean(
+    cleanEnv(process.env.WEBSITE_SITE_NAME) || cleanEnv(process.env.WEBSITE_INSTANCE_ID)
+  );
+  if (isAzureAppService) {
+    try {
+      if (fs.existsSync('/home')) {
+        return path.resolve('/home', 'data', '.private-storage');
+      }
+    } catch {
+      // Fall through to cwd fallback
+    }
+  }
+  return path.resolve(process.cwd(), '.private-storage');
+}
+
+/**
  * Tightens POSIX permissions on `.private-storage/` (`0o700` dirs, `0o600` files)
  * and, when `APP_ENCRYPTION_KEY` is configured, smoothly migrates existing plaintext
  * JSON snapshots and binary uploads (`portal/`, `waivers/`) to AES-256-GCM.
  */
-export function hardenPrivateStorage(rootDir = path.resolve(process.cwd(), '.private-storage')): {
+export function hardenPrivateStorage(rootDir = resolvePrivateStorageRoot()): {
   encryptionActive: boolean;
   dirsHardened: number;
   filesHardened: number;

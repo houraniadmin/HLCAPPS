@@ -1,6 +1,10 @@
 import fs from 'fs';
 import path from 'path';
-import { readEncryptedTextFile, writeEncryptedTextFileAtomic } from './cryptoVault.ts';
+import {
+  readEncryptedTextFile,
+  resolvePrivateStorageRoot,
+  writeEncryptedTextFileAtomic,
+} from './cryptoVault.ts';
 import type {
   ThreeEARBillingRecord,
   ThreeEClientRecord,
@@ -79,7 +83,7 @@ interface StoredLocalCatalogFile {
   arBilling: ThreeEARBillingRecord[];
 }
 
-const STORAGE_DIR = path.resolve(process.cwd(), '.private-storage');
+const STORAGE_DIR = resolvePrivateStorageRoot();
 const CATALOG_FILE = path.join(STORAGE_DIR, 'elite3e-catalog.json');
 
 let memoryStore: StoredLocalCatalogFile | null = null;

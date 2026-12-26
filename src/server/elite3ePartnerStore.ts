@@ -2,12 +2,16 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { Pool } from 'pg';
-import { readEncryptedTextFile, writeEncryptedTextFileAtomic } from './cryptoVault.ts';
+import {
+  readEncryptedTextFile,
+  resolvePrivateStorageRoot,
+  writeEncryptedTextFileAtomic,
+} from './cryptoVault.ts';
 import type { Elite3EPartnerRecord, PartnerEaMapping, Role, UserPersona } from '../types/domain.ts';
 import type { Elite3EListingClientRow } from './elite3eListingStore.ts';
 import type { ThreeETimekeeperRecord } from '../../supabase/functions/integration-3e-sync/index.ts';
 
-const STORAGE_DIR = path.resolve(process.cwd(), '.private-storage');
+const STORAGE_DIR = resolvePrivateStorageRoot();
 const PARTNERS_FILE = path.join(STORAGE_DIR, 'elite3e-partners-store.json');
 const MAPPINGS_FILE = path.join(STORAGE_DIR, 'partner-ea-mappings-snapshot.json');
 

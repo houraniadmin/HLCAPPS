@@ -2,7 +2,11 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { XMLParser } from 'fast-xml-parser';
-import { redactAllSecrets, writeEncryptedTextFileAtomic } from './cryptoVault.ts';
+import {
+  redactAllSecrets,
+  resolvePrivateStorageRoot,
+  writeEncryptedTextFileAtomic,
+} from './cryptoVault.ts';
 import type { BridgerHitDossier } from '../types/domain.ts';
 
 export const BRIDGER_API_VERSION = '12.1';
@@ -91,7 +95,7 @@ function isCleanSoapActionUri(action: string): boolean {
   }
 }
 
-const BRIDGER_AUDIT_DIR = path.resolve(process.cwd(), '.private-storage', 'bridger-audit');
+const BRIDGER_AUDIT_DIR = path.join(resolvePrivateStorageRoot(), 'bridger-audit');
 const DEFAULT_TIMEOUT_MS = 15000;
 const SEARCH_TIMEOUT_MS = 30000;
 

@@ -2,7 +2,12 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { Pool } from 'pg';
-import { readEncryptedTextFile, redactAllSecrets, writeEncryptedTextFileAtomic } from './cryptoVault.ts';
+import {
+  readEncryptedTextFile,
+  redactAllSecrets,
+  resolvePrivateStorageRoot,
+  writeEncryptedTextFileAtomic,
+} from './cryptoVault.ts';
 import { getUserRoles, normalizeUserRoles } from '../lib/roles.ts';
 import type {
   GroupMemberRole,
@@ -423,9 +428,8 @@ export async function insertNewUserOnlyDb(p: Pool, user: UserPersona): Promise<b
   return (res.rowCount ?? 0) > 0;
 }
 
-const LOCAL_USERS_SNAPSHOT_PATH = path.resolve(
-  process.cwd(),
-  '.private-storage',
+const LOCAL_USERS_SNAPSHOT_PATH = path.join(
+  resolvePrivateStorageRoot(),
   'users-profile-snapshot.json'
 );
 

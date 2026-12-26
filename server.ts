@@ -203,6 +203,7 @@ import {
 import { csvCell } from './src/server/renewalLookupHelper.ts';
 import {
   hardenPrivateStorage,
+  resolvePrivateStorageRoot,
   writeEncryptedBufferFileAtomic,
 } from './src/server/cryptoVault.ts';
 import { executeBridgerScreeningAdapter } from './supabase/functions/bridger-screening-adapter/index.ts';
@@ -230,6 +231,7 @@ import {
 } from './src/server/userGroupService.ts';
 import { registerUserGroupRoutes } from './src/server/userGroupRoutes.ts';
 import { registerNexlRoutes } from './src/server/nexlRoutes.ts';
+import { hydrateNexlStoreFromDb } from './src/server/nexlStore.ts';
 import type {
   AccessRecertificationRecord,
   AuditEvent,
@@ -671,6 +673,11 @@ async function startServer() {
             } catch (e) {
               console.warn('loadListingFromDb warning:', (e as Error).message);
             }
+          }
+          try {
+            await hydrateNexlStoreFromDb(activePool);
+          } catch (e) {
+            console.warn('hydrateNexlStoreFromDb warning:', (e as Error).message);
           }
         }
         saveLocalUsersSnapshot({
@@ -2849,7 +2856,7 @@ async function startServer() {
       return res.status(400).json({ error: 'Allowed signed waiver formats: PDF, DOCX, DOC, PNG, JPG, TXT.' });
     }
 
-    const privateDir = path.resolve(process.cwd(), '.private-storage', 'waivers');
+    const privateDir = path.join(resolvePrivateStorageRoot(), 'waivers');
     fs.mkdirSync(privateDir, { recursive: true });
     const storedName = `${target.id}-${w.id}-${Date.now()}-${safeBase}`;
     const fullPath = path.resolve(privateDir, storedName);
