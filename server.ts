@@ -274,7 +274,7 @@ console.info(
   `[cryptoVault] Private storage hardened (${vaultStartup.dirsHardened} dir(s), ${vaultStartup.filesHardened} file(s) -> 0700/0600) · encryption=${vaultStartup.encryptionActive ? 'AES-256-GCM' : 'transition-waiting-for-key'} · migrated=${vaultStartup.filesMigrated}`
 );
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // In-memory synthetic operational store (per Working Rule 6: synthetic data outside production)
 const state = {
@@ -7398,9 +7398,9 @@ export class ErrorOverlay {}
     res.status(500).json({ error: 'Internal server error' });
   });
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Hourani Partners Legal Intake & Compliance server running on http://0.0.0.0:${PORT}`);
-  });
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Server running on port ${PORT}`);
+});
 }
 
 startServer();
