@@ -1,0 +1,587 @@
+import {
+  Activity,
+  Briefcase,
+  Building2,
+  FilePlus2,
+  LayoutDashboard,
+  LogOut,
+  Moon,
+  ShieldCheck,
+  Sun,
+  Users,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { getUserRoles, userHasAnyRole } from './lib/roles';
+import type { Role } from './types/domain';
+import { ClientPortalView } from './components/ClientPortalView';
+import { ComplianceGovernanceView } from './components/ComplianceGovernanceView';
+import { DashboardView } from './components/DashboardView';
+import { HouraniWordmark, M365SignInView } from './components/M365SignInView';
+import { MonitoringAndAuditView } from './components/MonitoringAndAuditView';
+import { NewRequestModal } from './components/NewRequestModal';
+import { NexlBdIntelligenceView } from './components/NexlBdIntelligenceView';
+import { PartiesAndWallsView } from './components/PartiesAndWallsView';
+import { Phase7LifecycleDashboardView } from './components/Phase7LifecycleDashboardView';
+import { RequestWorkbench } from './components/RequestWorkbench';
+import { UserGroupManagementView } from './components/UserGroupManagementView';
+import {
+  apiRequest,
+  BootstrapPayload,
+  setActiveAccessToken,
+  setActiveDelegateForUserId,
+} from './lib/api';
+import {
+  fetchPublicAuthConfig,
+  getBrowserSupabaseClient,
+  type PublicAuthConfig,
+} from './lib/supabaseClient';
+
+type NavSection = 'intake' | 'parties_walls' | 'compliance' | 'lifecycle' | 'nexl_bd' | 'users_groups' | 'monitoring_audit';
+
+const USER_GROUP_NAV_ROLES = new Set<Role>([
+  'it_admin',
+  'general_counsel',
+  'compliance_mlro',
+  'management_committee',
+  'read_only_auditor',
+]);
+
+const NEXL_NAV_ROLES = new Set<Role>([
+  'management_committee',
+  'general_counsel',
+  'responsible_partner',
+  'finance',
+  'compliance_mlro',
+  'conflicts_analyst',
+  'conflicts_counsel',
+  'it_admin',
+  'read_only_auditor',
+]);
+
+export default function App() {
+  const [activeUserId, setActiveUserId] = useState(() => {
+    try {
+      return window.localStorage.getItem('intake_active_user_id') || 'usr-ca-01';
+    } catch {
+      return 'usr-ca-01';
+    }
+  });
+  const [delegateForId, setDelegateForId] = useState<string>('');
+  const [data, setData] = useState<BootstrapPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [section, setSection] = useState<NavSection>(() => {
+    try {
+      const saved = window.localStorage.getItem('intake_active_section') as NavSection | null;
+      const valid: NavSection[] = ['intake', 'parties_walls', 'compliance', 'lifecycle', 'nexl_bd', 'users_groups', 'monitoring_audit'];
+      return saved && valid.includes(saved) ? saved : 'intake';
+    } catch {
+      return 'intake';
+    }
+  });
+  const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
+  const [showNewModal, setShowNewModal] = useState(false);
+  const [darkMode, setDarkMode] = useState(() => {
+    try {
+      return window.localStorage.getItem('intake_dark_mode') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [portalToken, setPortalToken] = useState<string | null>(() =>
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('portal') : null
+  );
+  const [authConfig, setAuthConfig] = useState<PublicAuthConfig | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [sessionEmail, setSessionEmail] = useState<string | null>(null);
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [ssoError, setSsoError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (darkMode) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+    try {
+      window.localStorage.setItem('intake_dark_mode', darkMode ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('intake_active_section', section);
+    } catch {
+      // ignore
+    }
+  }, [section]);
+
+  useEffect(() => {
+    try {
+      if (activeUserId && activeUserId !== 'sso') {
+        window.localStorage.setItem('intake_active_user_id', activeUserId);
+      }
+    } catch {
+      // ignore
+    }
+  }, [activeUserId]);
+
+  useEffect(() => {
+    if (portalToken) return;
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+
+    (async () => {
+      try {
+        const cfg = await fetchPublicAuthConfig();
+        if (!active) return;
+        setAuthConfig(cfg);
+
+        if (cfg.ssoRequired) {
+          const sb = getBrowserSupabaseClient(cfg);
+          if (sb) {
+            const { data: sessionData } = await sb.auth.getSession();
+            if (!active) return;
+            const tok = sessionData.session?.access_token ?? null;
+            setActiveAccessToken(tok ?? undefined);
+            setSessionToken(tok);
+            setSessionEmail(sessionData.session?.user?.email ?? null);
+
+            const { data: listener } = sb.auth.onAuthStateChange((_event, nextSession) => {
+              const nextTok = nextSession?.access_token ?? null;
+              setActiveAccessToken(nextTok ?? undefined);
+              setSessionToken(nextTok);
+              setSessionEmail(nextSession?.user?.email ?? null);
+              if (!nextTok) {
+                setData(null);
+              }
+            });
+            unsubscribe = () => listener.subscription.unsubscribe();
+          }
+        }
+      } catch (err) {
+        if (active) setError((err as Error).message);
+      } finally {
+        if (active) setAuthChecked(true);
+      }
+    })();
+
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [portalToken]);
+
+  const loadBootstrap = useCallback(async (userId: string) => {
+    setLoading(true);
+    setError(null);
+    setSsoError(null);
+    try {
+      const payload = await apiRequest<BootstrapPayload>('/api/bootstrap', userId);
+      setData(payload);
+      if (payload.ssoRequired || !payload.personas.some((p) => p.id === userId)) {
+        setActiveUserId(payload.activeUser.id);
+      }
+    } catch (err) {
+      const e = err as Error & { status?: number };
+      if (e.status === 401 || e.status === 403) {
+        setData(null);
+        setSsoError(e.message);
+      } else {
+        setError(e.message);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const ssoRequired = Boolean(authConfig?.ssoRequired);
+  const nonSsoUserKey = ssoRequired ? '' : activeUserId;
+
+  useEffect(() => {
+    if (!authChecked || portalToken) return;
+    if (ssoRequired && !sessionToken) {
+      setLoading(false);
+      return;
+    }
+    void loadBootstrap(ssoRequired ? 'sso' : nonSsoUserKey);
+  }, [authChecked, ssoRequired, sessionToken, nonSsoUserKey, portalToken, loadBootstrap]);
+
+  async function handleSignOut() {
+    try {
+      if (sessionToken) {
+        await apiRequest('/api/auth/logout-audit', activeUserId, { method: 'POST' }).catch(() => {});
+      }
+      if (authConfig) {
+        const sb = getBrowserSupabaseClient(authConfig);
+        if (sb) await sb.auth.signOut();
+      }
+    } finally {
+      setActiveAccessToken(undefined);
+      setActiveDelegateForUserId(undefined);
+      setSessionToken(null);
+      setSessionEmail(null);
+      setDelegateForId('');
+      setActiveUserId('usr-ca-01');
+      setData(null);
+      setSsoError(null);
+      setSelectedRequestId(null);
+    }
+  }
+
+  const activeIncomingDelegations = useMemo(() => {
+    if (!data) return [];
+    const now = Date.now();
+    return data.delegations.filter(
+      (d) =>
+        d.active &&
+        d.toUserId === activeUserId &&
+        new Date(d.startsAt).getTime() <= now &&
+        new Date(d.expiresAt).getTime() >= now
+    );
+  }, [data, activeUserId]);
+
+  useEffect(() => {
+    if (!activeIncomingDelegations.some((d) => d.fromUserId === delegateForId)) {
+      setDelegateForId('');
+      setActiveDelegateForUserId(undefined);
+    } else {
+      setActiveDelegateForUserId(delegateForId || undefined);
+    }
+  }, [activeIncomingDelegations, delegateForId]);
+
+  useEffect(() => {
+    if (data && section === 'users_groups' && !userHasAnyRole(data.activeUser, USER_GROUP_NAV_ROLES)) {
+      setSection('intake');
+    }
+    if (data && section === 'nexl_bd' && !userHasAnyRole(data.activeUser, NEXL_NAV_ROLES)) {
+      setSection('intake');
+    }
+  }, [data, section]);
+
+  const selectedRequest =
+    data && selectedRequestId ? data.requests.find((r) => r.id === selectedRequestId) ?? null : null;
+
+  if (portalToken) {
+    return (
+      <ClientPortalView
+        token={portalToken}
+        onExit={() => {
+          setPortalToken(null);
+          if (typeof window !== 'undefined' && window.location.search.includes('portal=')) {
+            window.history.replaceState({}, '', window.location.pathname);
+          }
+          void loadBootstrap(activeUserId);
+        }}
+      />
+    );
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC] dark:bg-[#0B1120] text-xs font-mono text-slate-500">
+        Verifying Microsoft 365 SSO policy…
+      </div>
+    );
+  }
+
+  if (authConfig?.ssoRequired && (!sessionToken || ssoError)) {
+    return (
+      <M365SignInView
+        config={authConfig}
+        authError={ssoError}
+        signedInEmail={sessionEmail}
+        onSignOutWrongAccount={handleSignOut}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex bg-[#F8FAFC] dark:bg-[#0B1120] text-slate-900 dark:text-slate-100">
+      {/* Left Institutional Sidebar */}
+      <aside className="hidden md:flex w-68 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+        <div className="h-16 px-5 border-b border-slate-200 dark:border-slate-800 flex flex-col justify-center">
+          <HouraniWordmark className="w-[128px] h-auto select-none text-[#383D32] dark:text-slate-100" />
+          <div className="mt-1 text-[10px] font-medium tracking-wide text-slate-500 dark:text-slate-400 truncate">
+            Business Applications
+          </div>
+        </div>
+
+        <nav className="flex-1 p-3 space-y-1">
+          {(
+            [
+              ['intake', 'Intake & Conflicts', LayoutDashboard],
+              ['parties_walls', 'Parties & Ethical Walls', Building2],
+              ['compliance', 'Compliance & Governance', ShieldCheck],
+              ['lifecycle', 'Lifecycle, Risk & Tests', Activity],
+              ...(data?.activeUser && userHasAnyRole(data.activeUser, NEXL_NAV_ROLES)
+                ? ([['nexl_bd', 'CRM & BD (NEXL)', Briefcase]] as const)
+                : []),
+              ...(data?.activeUser && userHasAnyRole(data.activeUser, USER_GROUP_NAV_ROLES)
+                ? ([['users_groups', 'Users & Groups', Users]] as const)
+                : []),
+              ['monitoring_audit', 'Audit, Security & Monitoring', Activity],
+            ] as const
+          ).map(([id, label, Icon]) => {
+            const active = section === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  setSection(id);
+                  setSelectedRequestId(null);
+                }}
+                className={`w-full px-3 py-2.5 rounded-md text-xs font-medium flex items-center gap-2.5 transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-[#1E3A5F] text-white'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Dev Role Switcher (Non-Production Only) & User Attributes */}
+        {data && (
+          <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+            {data.isNonProduction && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-mono uppercase tracking-wider font-semibold text-amber-700 dark:text-amber-400">
+                    Dev Role Switcher · Non-Prod
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">12 Roles</span>
+                </div>
+                <select
+                  value={activeUserId}
+                  onChange={(e) => {
+                    setActiveUserId(e.target.value);
+                    setDelegateForId('');
+                    setActiveDelegateForUserId(undefined);
+                    setSelectedRequestId(null);
+                  }}
+                  aria-label="Dev Role Switcher"
+                  className="w-full px-2.5 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md text-slate-900 dark:text-slate-100"
+                >
+                  {data.personas.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} — {p.roleLabel}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {activeIncomingDelegations.length > 0 && (
+              <div className="space-y-1 pt-1 border-t border-slate-200 dark:border-slate-800">
+                <label className="block text-[10px] font-mono uppercase tracking-wider text-sky-700 dark:text-sky-400 font-semibold">
+                  Delegation Context (Audit Stamp)
+                </label>
+                <select
+                  value={delegateForId}
+                  onChange={(e) => {
+                    setDelegateForId(e.target.value);
+                    setActiveDelegateForUserId(e.target.value || undefined);
+                  }}
+                  className="w-full px-2 py-1.5 text-[11px] bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 rounded text-slate-900 dark:text-slate-100"
+                >
+                  <option value="">Act as Self ({data.activeUser.name})</option>
+                  {activeIncomingDelegations.map((d) => (
+                    <option key={d.id} value={d.fromUserId}>
+                      Delegate for {d.fromUserName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-0.5 pt-1">
+              <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                {data.activeUser.name}
+              </div>
+              {data.ssoRequired && (
+                <div className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
+                  M365 SSO Verified
+                </div>
+              )}
+              <div>
+                {getUserRoles(data.activeUser).length > 1 ? 'Roles: ' : 'Role: '}
+                <span className="font-mono text-slate-700 dark:text-slate-300">
+                  {getUserRoles(data.activeUser).join(', ')}
+                </span>
+              </div>
+              <div>Office: {data.activeUser.office}</div>
+              <div>Practice: {data.activeUser.practice}</div>
+              <div>Dept: {data.activeUser.department}</div>
+              <div className="font-mono text-[10px] truncate">Entra: {data.activeUser.entraObjectId}</div>
+              <div>MFA Verified: {data.activeUser.mfaVerified ? 'Yes' : 'No'}</div>
+              {data.ssoRequired && (
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="mt-2 w-full px-2.5 py-1.5 rounded border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center gap-1.5"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Sign Out</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </aside>
+
+      {/* Main Content Shell */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Clean 3-Zone Top Header */}
+        <header className="h-16 px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-8">
+          <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+            <span>HOURANI · Business Applications</span>
+            <span className="mx-2">/</span>
+            <span className="font-medium text-slate-900 dark:text-slate-100">
+              {selectedRequest
+                ? selectedRequest.referenceNumber
+                : section === 'intake'
+                  ? 'Intake Queue'
+                  : section === 'parties_walls'
+                    ? 'Parties, Walls & Synonyms'
+                    : section === 'compliance'
+                      ? 'Governance Settings, Risk Rules & MLRO'
+                      : section === 'users_groups'
+                        ? 'User & Group Management'
+                        : section === 'lifecycle'
+                          ? 'Lifecycle, Risk & Tests'
+                          : 'Audit & Security Console, Break-Glass & Monitoring'}
+            </span>
+            {delegateForId && data && (
+              <span className="ml-3 font-mono text-[11px] text-sky-700 dark:text-sky-400">
+                [Acting as Delegate for {data.personas.find((u) => u.id === delegateForId)?.name}]
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-4 shrink-0">
+            {/* Mobile Dev Role Switcher */}
+            {data && data.isNonProduction && (
+              <select
+                value={activeUserId}
+                onChange={(e) => {
+                  setActiveUserId(e.target.value);
+                  setDelegateForId('');
+                  setActiveDelegateForUserId(undefined);
+                  setSelectedRequestId(null);
+                }}
+                aria-label="Switch active role (non-prod)"
+                className="md:hidden px-2 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+              >
+                {data.personas.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.roleLabel}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setDarkMode((d) => !d)}
+              className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-md border border-slate-200 dark:border-slate-800"
+              aria-label="Toggle theme"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowNewModal(true)}
+              className="px-4 py-2 text-xs font-medium text-white bg-[#1E3A5F] rounded-md hover:bg-[#162b47] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <FilePlus2 className="w-3.5 h-3.5" />
+              <span>New Intake Request</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-6 max-w-[1440px] w-full mx-auto">
+          {loading && !data && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-4 gap-4">
+                {[1, 2, 3, 4].map((i) => (
+                  <div key={i} className="h-24 bg-slate-200/70 dark:bg-slate-800/70 rounded-lg animate-pulse" />
+                ))}
+              </div>
+              <div className="h-80 bg-slate-200/70 dark:bg-slate-800/70 rounded-lg animate-pulse" />
+            </div>
+          )}
+
+          {error && (
+            <div className="p-4 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-lg text-xs text-red-700 dark:text-red-300">
+              {error}
+            </div>
+          )}
+
+          {data && section === 'intake' && !selectedRequest && (
+            <DashboardView
+              data={data}
+              onOpenRequest={(id) => setSelectedRequestId(id)}
+              onOpenNewRequest={() => setShowNewModal(true)}
+              onRefresh={() => loadBootstrap(activeUserId)}
+            />
+          )}
+
+          {data && section === 'intake' && selectedRequest && (
+            <RequestWorkbench
+              data={data}
+              request={selectedRequest}
+              onBack={() => setSelectedRequestId(null)}
+              onRefresh={() => loadBootstrap(activeUserId)}
+              onOpenPortal={(tok) => setPortalToken(tok)}
+            />
+          )}
+
+          {data && section === 'parties_walls' && (
+            <PartiesAndWallsView data={data} onRefresh={() => loadBootstrap(activeUserId)} />
+          )}
+
+          {data && section === 'compliance' && (
+            <ComplianceGovernanceView data={data} onRefresh={() => loadBootstrap(activeUserId)} />
+          )}
+
+          {data && section === 'lifecycle' && (
+            <Phase7LifecycleDashboardView data={data} onRefresh={() => loadBootstrap(activeUserId)} />
+          )}
+
+          {data && section === 'nexl_bd' && (
+            <NexlBdIntelligenceView data={data} />
+          )}
+
+          {data && section === 'users_groups' && (
+            <UserGroupManagementView data={data} onRefresh={() => loadBootstrap(activeUserId)} />
+          )}
+
+          {data && section === 'monitoring_audit' && (
+            <MonitoringAndAuditView data={data} onRefresh={() => loadBootstrap(activeUserId)} />
+          )}
+        </main>
+      </div>
+
+      {data && showNewModal && (
+        <NewRequestModal
+          data={data}
+          onClose={() => setShowNewModal(false)}
+          onCreated={(newId) => {
+            setShowNewModal(false);
+            setSection('intake');
+            setSelectedRequestId(newId);
+            loadBootstrap(activeUserId);
+          }}
+        />
+      )}
+    </div>
+  );
+}

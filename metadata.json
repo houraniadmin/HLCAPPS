@@ -1,0 +1,6 @@
+{
+  "name": "Hourani Business Apps",
+  "description": "UAE multi-jurisdictional law firm New Business Intake (NBI), Conflicts Clearance, AML/KYC, Risk Scoring, Ethical Walls, and Ongoing Monitoring platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

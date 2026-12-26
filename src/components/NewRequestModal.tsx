@@ -1,0 +1,1641 @@
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  FileText,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { apiRequest, BootstrapPayload } from '../lib/api';
+import { Elite3EClientIntelStrip } from './Elite3EClientIntelStrip';
+import {
+  DynamicFormSectionConfig,
+  Jurisdiction,
+  ParsedSuggestionField,
+  PartyClientType,
+  PartyRecord,
+  RequestBriefDocument,
+  RequestType,
+} from '../types/domain';
+
+interface NewRequestModalProps {
+  data: BootstrapPayload;
+  onClose: () => void;
+  onCreated: (requestId: string) => void;
+}
+
+interface JointClientDraft {
+  id: string;
+  nameEn: string;
+  nameAr: string;
+  identifier: string;
+  country: string;
+  countryRisk: 'standard' | 'elevated' | 'high';
+  consentSigned: boolean;
+}
+
+function sectionMatches(
+  section: DynamicFormSectionConfig,
+  requestType: RequestType,
+  jurisdiction: Jurisdiction,
+  practice: string,
+  clientType: PartyClientType
+) {
+  const cond = section.condition;
+  if (!cond) return true;
+  if (cond.requestTypes?.length && !cond.requestTypes.includes(requestType)) return false;
+  if (cond.jurisdictions?.length && !cond.jurisdictions.includes(jurisdiction)) return false;
+  if (cond.practices?.length && !cond.practices.includes(practice)) return false;
+  if (cond.clientTypes?.length && cond.clientTypes.includes(clientType)) return true;
+  if (cond.clientTypes?.length || cond.riskBands?.length) return false;
+  return true;
+}
+
+export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalProps) {
+  const activeForm = data.formConfigs.find((f) => f.status === 'published') ?? data.formConfigs[0];
+  const activeWf = data.workflowConfigs.find((w) => w.status === 'published') ?? data.workflowConfigs[0];
+
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+
+  // Step 1: Request Scope & Jurisdiction
+  const [requestType, setRequestType] = useState<RequestType>('new_client');
+  const [jurisdiction, setJurisdiction] = useState<Jurisdiction>('DIFC');
+  const [office, setOffice] = useState(() => {
+    const userOff = (data.activeUser.office || '').trim();
+    const syncedOffices = data.threeECatalog?.offices ?? [];
+    if (userOff) {
+      const lower = userOff.toLowerCase();
+      const matched = syncedOffices.find(
+        (o) =>
+          o.officeCode?.toLowerCase() === lower ||
+          o.officeName?.toLowerCase() === lower ||
+          o.jurisdiction?.toLowerCase() === lower
+      );
+      if (matched) return matched.officeCode || matched.officeName;
+      return userOff;
+    }
+    return syncedOffices[0]?.officeCode || syncedOffices[0]?.officeName || 'DIFC';
+  });
+  const [practice, setPractice] = useState(() => {
+    const synced = data.threeECatalog?.practices?.[0]?.practiceName;
+    return synced || 'Corporate M&A';
+  });
+  const [title, setTitle] = useState('');
+  const [scopeSummary, setScopeSummary] = useState('');
+  const [estimatedFeeAed, setEstimatedFeeAed] = useState('350000');
+  const [responsiblePartnerId, setResponsiblePartnerId] = useState(
+    data.personas.find((p) => p.role === 'responsible_partner')?.id ??
+      (data.threeECatalog?.timekeepers?.[0]
+        ? `3e-tk:${data.threeECatalog.timekeepers[0].timekeeperId}`
+        : 'usr-rp-01')
+  );
+  const [responsiblePartnerName, setResponsiblePartnerName] = useState(
+    data.personas.find((p) => p.role === 'responsible_partner')?.name ??
+      (data.threeECatalog?.timekeepers?.[0]
+        ? `${data.threeECatalog.timekeepers[0].displayName} (${data.threeECatalog.timekeepers[0].timekeeperId})`
+        : '')
+  );
+  const [confidentialityLevel, setConfidentialityLevel] = useState<'standard' | 'restricted' | 'highly_confidential'>('standard');
+
+  // Linked 3E Client / Matter metadata (from Quick Picker or 3E Prefill)
+  const [matterLookupQuery, setMatterLookupQuery] = useState('');
+  const [threeEClientNumber, setThreeEClientNumber] = useState('');
+  const [threeEMatterNumber, setThreeEMatterNumber] = useState('');
+  const [threeEPartyId, setThreeEPartyId] = useState('');
+  const [threeECreditHoldAlert, setThreeECreditHoldAlert] = useState<{
+    creditHold: boolean;
+    arBalanceAed?: number;
+    unbilledWipAed?: number;
+    status?: string;
+  } | null>(null);
+
+  // Step 2: 3E Prefill, Bilingual Client, Joint Clients & Duplicate Check
+  const [threeEQuery, setThreeEQuery] = useState('');
+  const [prefillResults, setPrefillResults] = useState<PartyRecord[]>([]);
+  const [prefillClientMeta, setPrefillClientMeta] = useState<
+    Record<
+      string,
+      {
+        clientNumber: string;
+        primaryOfficeCode?: string;
+        responsibleTimekeeperId?: string;
+        clientStatus?: string;
+        creditHold?: boolean;
+        arBalanceAed?: number;
+        unbilledWipAed?: number;
+      }
+    >
+  >({});
+  const [prefillLiveSource, setPrefillLiveSource] = useState(false);
+  const [prefillWarning, setPrefillWarning] = useState<string | null>(null);
+  const [selectedPartyId, setSelectedPartyId] = useState<string>('');
+  const [clientNameEn, setClientNameEn] = useState('');
+  const [clientNameAr, setClientNameAr] = useState('');
+  const [clientType, setClientType] = useState<PartyClientType>('private_company');
+  const [identifier, setIdentifier] = useState('');
+  const [country, setCountry] = useState('UAE (DIFC)');
+  const [countryRisk, setCountryRisk] = useState<'standard' | 'elevated' | 'high'>('standard');
+  const [ownershipComplexity, setOwnershipComplexity] = useState<'simple' | 'private_layered' | 'trust_nominee'>('simple');
+
+  const [jointClients, setJointClients] = useState(false);
+  const [primaryJointConsentSigned, setPrimaryJointConsentSigned] = useState(false);
+  const [jointClientList, setJointClientList] = useState<JointClientDraft[]>([]);
+
+  const [adverseNameEn, setAdverseNameEn] = useState('');
+  const [adverseNameAr, setAdverseNameAr] = useState('');
+  const [adverseConfirmedNone, setAdverseConfirmedNone] = useState(false);
+  const [duplicateCheckDoneAt, setDuplicateCheckDoneAt] = useState<string | null>(null);
+  const [duplicateMatches, setDuplicateMatches] = useState<PartyRecord[]>([]);
+
+  // Step 3: Dynamic Form Fields & AML Inputs
+  const [dynamicFields, setDynamicFields] = useState<Record<string, string | number | boolean>>({});
+  const [serviceComplexity, setServiceComplexity] = useState<'outside_aml' | 'in_scope_routine' | 'in_scope_complex'>('in_scope_routine');
+  const [fundsType, setFundsType] = useState<'fees_only_clear' | 'transaction_clear' | 'client_money_or_unclear'>('fees_only_clear');
+  const [deliveryChannel, setDeliveryChannel] = useState<'met_verified' | 'remote_verified' | 'intermediary_no_direct'>('met_verified');
+  const [uboNameEn, setUboNameEn] = useState('');
+  const [uboNameAr, setUboNameAr] = useState('');
+  const [uboPct, setUboPct] = useState('50');
+  const [pepStatus, setPepStatus] = useState<'none' | 'former_or_associate_low' | 'current_pep_or_family'>('none');
+  const [urgentOpeningRequested, setUrgentOpeningRequested] = useState(false);
+  const [urgentOpeningReason, setUrgentOpeningReason] = useState('');
+  const [useFastTrack, setUseFastTrack] = useState(true);
+
+  // Email / Document Upload Parser (AI/Parsed Suggestion — Requester Must Confirm)
+  const [showExtractor, setShowExtractor] = useState(false);
+  const [rawEmailText, setRawEmailText] = useState(
+    'Subject: DIFC HoldCo Acquisition Instruction\nClient: Al Noor Capital Partners LLC\nالاسم: شركة النور كابيتال\nAdverse: Horizon Emirates Contracting\nJurisdiction: DIFC\nEstimated Fee: AED 480,000'
+  );
+  const [uploadedFileName, setUploadedFileName] = useState<string>('forwarded-instruction.eml');
+  const [uploadedFileType, setUploadedFileType] = useState<'email' | 'pdf' | 'docx' | 'text'>('email');
+  const [parsedDoc, setParsedDoc] = useState<RequestBriefDocument | null>(null);
+  const [pendingSuggestions, setPendingSuggestions] = useState<ParsedSuggestionField[]>([]);
+
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const partners = data.personas.filter((p) => p.role === 'responsible_partner');
+  const threeEPractices = useMemo(() => {
+    const fallback = ['Corporate M&A', 'Disputes & Arbitration', 'Banking & Finance', 'Real Estate'];
+    const synced = data.threeECatalog?.practices ?? [];
+    const seen = new Set<string>();
+    const list: Array<{ value: string; label: string; code?: string; amlDefaultInScope?: boolean }> = [];
+    for (const pr of synced) {
+      const name = pr.practiceName || pr.practiceCode;
+      if (!name || seen.has(name.toLowerCase())) continue;
+      seen.add(name.toLowerCase());
+      list.push({
+        value: name,
+        label: pr.practiceCode && pr.practiceCode !== name ? `${name} (${pr.practiceCode})` : name,
+        code: pr.practiceCode,
+        amlDefaultInScope: pr.amlDefaultInScope,
+      });
+    }
+    for (const fb of fallback) {
+      if (!seen.has(fb.toLowerCase())) {
+        seen.add(fb.toLowerCase());
+        list.push({ value: fb, label: fb });
+      }
+    }
+    return list;
+  }, [data.threeECatalog?.practices]);
+
+  const threeEOffices = useMemo(() => {
+    const fallback = ['DIFC', 'ADGM', 'UAE Onshore', 'KSA'];
+    const synced = data.threeECatalog?.offices ?? [];
+    const seen = new Set<string>();
+    const list: Array<{ value: string; label: string }> = [];
+    for (const o of synced) {
+      const code = o.officeCode || o.officeName;
+      if (!code || seen.has(code.toLowerCase())) continue;
+      seen.add(code.toLowerCase());
+      list.push({
+        value: code,
+        label: o.officeName && o.officeName !== code ? `${o.officeName} (${code})` : code,
+      });
+    }
+    for (const fb of fallback) {
+      if (!seen.has(fb.toLowerCase())) {
+        seen.add(fb.toLowerCase());
+        list.push({ value: fb, label: fb });
+      }
+    }
+    if (office && !seen.has(office.toLowerCase())) {
+      list.unshift({ value: office, label: office });
+    }
+    return list;
+  }, [data.threeECatalog?.offices, office]);
+
+  const threeETimekeepers = useMemo(() => {
+    const synced = data.threeECatalog?.timekeepers ?? [];
+    return synced.filter((tk) => Boolean(tk?.timekeeperId)).slice(0, 500);
+  }, [data.threeECatalog?.timekeepers]);
+
+  const quickLookupMatches = useMemo(() => {
+    const q = matterLookupQuery.trim().toLowerCase();
+    if (q.length < 2) return { matters: [], clients: [] };
+    const matters = (data.threeECatalog?.matters ?? [])
+      .filter((m) =>
+        `${m?.matterNumber ?? ''} ${m?.clientNumber ?? ''} ${m?.title ?? ''} ${m?.practiceCode ?? ''}`
+          .toLowerCase()
+          .includes(q)
+      )
+      .slice(0, 8);
+    const clients = (data.threeECatalog?.clients ?? [])
+      .filter((c) =>
+        `${c?.clientNumber ?? ''} ${c?.nameEn ?? ''} ${c?.nameAr ?? ''}`.toLowerCase().includes(q)
+      )
+      .slice(0, 8);
+    return { matters, clients };
+  }, [matterLookupQuery, data.threeECatalog?.matters, data.threeECatalog?.clients]);
+
+  const visibleDynamicSections = useMemo(() => {
+    return (activeForm?.sections ?? []).filter((sec) =>
+      sectionMatches(sec, requestType, jurisdiction, practice, clientType)
+    );
+  }, [activeForm, requestType, jurisdiction, practice, clientType]);
+
+  function mapOfficeToJurisdiction(officeCode?: string): Jurisdiction | null {
+    const v = (officeCode ?? '').toUpperCase();
+    if (!v) return null;
+    if (v.includes('DIFC')) return 'DIFC';
+    if (v.includes('ADGM')) return 'ADGM';
+    if (v.includes('KSA') || v.includes('RIY') || v.includes('RUH') || v.includes('JED')) return 'KSA';
+    if (v.includes('DXB') || v.includes('AUH') || v.includes('UAE') || v.includes('ONSHORE')) return 'onshore';
+    return null;
+  }
+
+  function applyResponsibleTimekeeper(rawTk?: string) {
+    if (!rawTk || rawTk === 'UNKNOWN') return;
+    const tkLower = rawTk.toLowerCase();
+    const matchedPersona = partners.find(
+      (p) => p.name.toLowerCase().includes(tkLower) || tkLower.includes(p.name.toLowerCase())
+    );
+    if (matchedPersona) {
+      setResponsiblePartnerId(matchedPersona.id);
+      setResponsiblePartnerName(matchedPersona.name);
+      return;
+    }
+    const matchedTk = (data.threeECatalog?.timekeepers ?? []).find((tk) => {
+      const tkId = (tk?.timekeeperId ?? '').toLowerCase();
+      const disp = (tk?.displayName ?? '').toLowerCase();
+      return (
+        (tkId && (tkId === tkLower || tkLower.startsWith(tkId))) ||
+        (disp && (disp === tkLower || tkLower.includes(disp)))
+      );
+    });
+    if (matchedTk) {
+      setResponsiblePartnerId(`3e-tk:${matchedTk.timekeeperId}`);
+      setResponsiblePartnerName(`${matchedTk.displayName} (${matchedTk.timekeeperId})`);
+    }
+  }
+
+  function applySyncedClientMeta(clientNumber: string) {
+    if (!clientNumber) return;
+    const c = (data.threeECatalog?.clients ?? []).find(
+      (x) => (x?.clientNumber ?? '').toLowerCase() === clientNumber.toLowerCase()
+    );
+    if (!c) return;
+    setThreeEClientNumber(c.clientNumber);
+    setThreeEPartyId((prev) => prev || c.clientNumber);
+    setClientNameEn((prev) => prev || c.nameEn);
+    if (c.nameAr) setClientNameAr(c.nameAr);
+    if (c.primaryOfficeCode) {
+      setOffice(c.primaryOfficeCode);
+      const mappedJ = mapOfficeToJurisdiction(c.primaryOfficeCode);
+      if (mappedJ) setJurisdiction(mappedJ);
+    }
+    applyResponsibleTimekeeper(c.responsibleTimekeeperId);
+    const arMatches = (data.threeECatalog?.arBilling ?? []).filter(
+      (a) => (a?.clientNumber ?? '').toLowerCase() === c.clientNumber.toLowerCase()
+    );
+    const creditHold = c.status === 'OnHold' || arMatches.some((a) => a.creditHold);
+    const arBalanceAed = arMatches.reduce((acc, a) => acc + (a.arBalanceAed || 0), 0);
+    const unbilledWipAed = arMatches.reduce((acc, a) => acc + (a.unbilledWipAed || 0), 0);
+    if (creditHold || arBalanceAed > 0 || unbilledWipAed > 0) {
+      setThreeECreditHoldAlert({ creditHold, arBalanceAed, unbilledWipAed, status: c.status });
+    } else {
+      setThreeECreditHoldAlert(null);
+    }
+  }
+
+  function applySyncedMatter(matterNumber: string) {
+    const m = (data.threeECatalog?.matters ?? []).find((x) => x.matterNumber === matterNumber);
+    if (!m) return;
+    setThreeEMatterNumber(m.matterNumber);
+    setDynamicFields((prev) => ({ ...prev, existingMatterNumber: m.matterNumber }));
+    if (m.practiceCode) {
+      const matchedPr = threeEPractices.find(
+        (p) =>
+          p.code?.toLowerCase() === m.practiceCode.toLowerCase() ||
+          p.value.toLowerCase() === m.practiceCode.toLowerCase()
+      );
+      setPractice(matchedPr ? matchedPr.value : m.practiceCode);
+    }
+    if (m.officeCode) {
+      setOffice(m.officeCode);
+      const mappedJ = mapOfficeToJurisdiction(m.officeCode);
+      if (mappedJ) setJurisdiction(mappedJ);
+    }
+    if (m.clientNumber && m.clientNumber !== 'UNKNOWN') {
+      applySyncedClientMeta(m.clientNumber);
+      const c = (data.threeECatalog?.clients ?? []).find(
+        (x) => x.clientNumber.toLowerCase() === m.clientNumber.toLowerCase()
+      );
+      if (c) {
+        setClientNameEn(c.nameEn);
+        if (c.nameAr) setClientNameAr(c.nameAr);
+      }
+    }
+    if (!title) setTitle(m.title || `Matter ${m.matterNumber}`);
+  }
+
+  async function handleThreeEPrefill() {
+    setError(null);
+    setPrefillLiveSource(false);
+    setPrefillWarning(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        error?: string;
+        candidates: PartyRecord[];
+        clientMetaByKey?: typeof prefillClientMeta;
+        liveSource?: boolean;
+        liveLookupWarning?: string;
+      }>(
+        `/api/3e/prefill?q=${encodeURIComponent(threeEQuery)}`,
+        data.activeUser.id
+      );
+      if (!res.ok) {
+        setError(res.error ?? 'Elite 3E prefill unavailable');
+        return;
+      }
+      setPrefillResults(res.candidates);
+      setPrefillClientMeta(res.clientMetaByKey ?? {});
+      setPrefillLiveSource(Boolean(res.liveSource));
+      setPrefillWarning(res.liveLookupWarning ?? null);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  function applyPrefillParty(p: PartyRecord) {
+    setSelectedPartyId(p.id);
+    setClientNameEn(p.nameEn);
+    setClientNameAr(p.nameAr ?? '');
+    setCountry(p.country);
+    setCountryRisk(p.countryRisk);
+    setOwnershipComplexity(p.ownershipComplexity);
+    if (p.clientType) setClientType(p.clientType);
+    const idVal =
+      p.identifiers?.tradeLicenseOrPassport ||
+      p.identifiers?.tradeLicense ||
+      p.identifiers?.emiratesId ||
+      p.identifiers?.passportNumber ||
+      '';
+    if (idVal) setIdentifier(idVal);
+    if (p.threeEPartyId) setThreeEPartyId(p.threeEPartyId);
+
+    const meta =
+      (p.threeEPartyId ? prefillClientMeta[p.threeEPartyId.toLowerCase()] : undefined) ??
+      prefillClientMeta[p.nameEn.toLowerCase()];
+    if (meta) {
+      setThreeEClientNumber(meta.clientNumber);
+      if (meta.primaryOfficeCode) {
+        setOffice(meta.primaryOfficeCode);
+        const mappedJ = mapOfficeToJurisdiction(meta.primaryOfficeCode);
+        if (mappedJ) setJurisdiction(mappedJ);
+      }
+      applyResponsibleTimekeeper(meta.responsibleTimekeeperId);
+      setThreeECreditHoldAlert(
+        meta.creditHold || (meta.arBalanceAed ?? 0) > 0 || (meta.unbilledWipAed ?? 0) > 0
+          ? {
+              creditHold: Boolean(meta.creditHold),
+              arBalanceAed: meta.arBalanceAed,
+              unbilledWipAed: meta.unbilledWipAed,
+              status: meta.clientStatus,
+            }
+          : null
+      );
+    } else if (p.threeEPartyId) {
+      applySyncedClientMeta(p.threeEPartyId);
+    } else {
+      const mappedJ = mapOfficeToJurisdiction(p.identifiers?.issuingJurisdiction || p.country);
+      if (mappedJ) setJurisdiction(mappedJ);
+    }
+
+    if (!title) setTitle(`${p.nameEn} — ${practice} Mandate`);
+  }
+
+  function runDuplicateCheck() {
+    const q = clientNameEn.trim().toLowerCase();
+    const qAr = clientNameAr.trim();
+    const hits = data.parties.filter((p) => {
+      if (p.id === selectedPartyId || p.isMerged) return false;
+      const enHit = q.length >= 3 && p.nameEn.toLowerCase().includes(q.split(' ')[0]);
+      const arHit = qAr.length >= 2 && (p.nameAr ?? '').includes(qAr);
+      return enHit || arHit;
+    });
+    setDuplicateMatches(hits.slice(0, 5));
+    setDuplicateCheckDoneAt(new Date().toISOString());
+  }
+
+  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadedFileName(file.name);
+    const ext = file.name.toLowerCase().split('.').pop();
+    setUploadedFileType(ext === 'pdf' ? 'pdf' : ext === 'docx' || ext === 'doc' ? 'docx' : ext === 'txt' ? 'text' : 'email');
+    const text = await file.text();
+    setRawEmailText(text.slice(0, 8000));
+  }
+
+  async function handleExtractEmail() {
+    setError(null);
+    try {
+      const res = await apiRequest<{
+        document: RequestBriefDocument;
+        parsedSuggestions: ParsedSuggestionField[];
+      }>('/api/extract-email', data.activeUser.id, {
+        method: 'POST',
+        body: JSON.stringify({
+          rawText: rawEmailText,
+          fileName: uploadedFileName,
+          fileType: uploadedFileType,
+        }),
+      });
+      setParsedDoc(res.document);
+      setPendingSuggestions(res.parsedSuggestions);
+      setShowExtractor(false);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  function confirmSuggestion(sug: ParsedSuggestionField) {
+    if (sug.key === 'title') setTitle(sug.value);
+    else if (sug.key === 'requestType') setRequestType(sug.value as RequestType);
+    else if (sug.key === 'jurisdiction') setJurisdiction(sug.value as Jurisdiction);
+    else if (sug.key === 'practice') setPractice(sug.value);
+    else if (sug.key === 'clientNameEn') setClientNameEn(sug.value);
+    else if (sug.key === 'clientNameAr') setClientNameAr(sug.value);
+    else if (sug.key === 'adverseNameEn') setAdverseNameEn(sug.value);
+    else if (sug.key === 'estimatedFeeAed') setEstimatedFeeAed(sug.value);
+    else if (sug.key === 'uboNameEn') setUboNameEn(sug.value);
+    else if (sug.key === 'existingMatterNumber') {
+      setDynamicFields((prev) => ({ ...prev, existingMatterNumber: sug.value }));
+    }
+    setPendingSuggestions((prev) =>
+      prev.map((s) => (s.key === sug.key ? { ...s, confirmed: true, rejected: false } : s))
+    );
+  }
+
+  function rejectSuggestion(key: string) {
+    setPendingSuggestions((prev) =>
+      prev.map((s) => (s.key === key ? { ...s, rejected: true, confirmed: false } : s))
+    );
+  }
+
+  function addJointClient() {
+    setJointClients(true);
+    setJointClientList((prev) => [
+      ...prev,
+      {
+        id: `jc-${Date.now().toString(36)}`,
+        nameEn: '',
+        nameAr: '',
+        identifier: '',
+        country: 'UAE',
+        countryRisk: 'standard',
+        consentSigned: false,
+      },
+    ]);
+  }
+
+  async function handleSubmit(submitNow: boolean) {
+    setError(null);
+    if (!clientNameEn.trim() && !selectedPartyId) {
+      setError('Client name (English or 3E prefill) is required.');
+      return;
+    }
+    if (submitNow && !adverseNameEn.trim() && !adverseConfirmedNone) {
+      setError('Gate G0 Validation: Name adverse/related parties or explicitly confirm None before submitting.');
+      return;
+    }
+    if (submitNow && !duplicateCheckDoneAt) {
+      setError('Gate G0 Validation: Run the Duplicate Party Check in Step 2 before submitting.');
+      return;
+    }
+    if (submitNow && urgentOpeningRequested && !urgentOpeningReason.trim()) {
+      setError('Urgent Opening requests require a documented urgency rationale.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const created = await apiRequest<{ id: string }>('/api/requests', data.activeUser.id, {
+        method: 'POST',
+        body: JSON.stringify({
+          requestType,
+          jurisdiction,
+          office,
+          practice,
+          title: title || `${clientNameEn} — ${practice}`,
+          scopeSummary,
+          estimatedFeeAed: Number(estimatedFeeAed) || 250000,
+          responsiblePartnerId,
+          responsiblePartnerName: responsiblePartnerName || undefined,
+          threeEClientNumber: threeEClientNumber || undefined,
+          threeEMatterNumber: threeEMatterNumber || undefined,
+          threeEPartyId: threeEPartyId || undefined,
+          serviceComplexity,
+          fundsType,
+          deliveryChannel,
+          confidentialityLevel,
+          clientPartyId: selectedPartyId || undefined,
+          clientType,
+          clientNameEn,
+          clientNameAr,
+          identifier,
+          country,
+          countryRisk,
+          ownershipComplexity,
+          uboNameEn,
+          uboNameAr,
+          uboPct: Number(uboPct),
+          pepStatus,
+          adverseNameEn,
+          adverseNameAr,
+          adversePartiesConfirmedNone: adverseConfirmedNone,
+          jointClients: jointClients || jointClientList.length > 0,
+          primaryJointConsentSigned,
+          jointClientRecords: jointClientList.filter((j) => j.nameEn.trim()),
+          dynamicFields,
+          briefDocuments: parsedDoc
+            ? [{ ...parsedDoc, parsedSuggestions: pendingSuggestions }]
+            : [],
+          duplicateCheckCompletedAt: duplicateCheckDoneAt,
+          urgentOpeningRequested,
+          urgentOpeningReason,
+          useFastTrack,
+          submitNow,
+        }),
+      });
+      onCreated(created.id);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  const g0Ready =
+    Boolean(clientNameEn.trim() || selectedPartyId) &&
+    Boolean(adverseNameEn.trim() || adverseConfirmedNone) &&
+    Boolean(duplicateCheckDoneAt);
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-full max-w-4xl max-h-[92vh] flex flex-col">
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+              New Business Intake Request Wizard
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Pinned Form: <span className="font-mono">{activeForm?.version}</span> · Workflow: <span className="font-mono">{activeWf?.version}</span> · Gate G0 validation enforced
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowExtractor((v) => !v)}
+              className="px-3 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1.5"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Start from Email / PDF / DOCX</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              aria-label="Close modal"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Step Indicator */}
+        <div className="px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 grid grid-cols-4 gap-2 text-xs">
+          {(
+            [
+              [1, '1. Type & Scope'],
+              [2, '2. Parties & Joint Clients'],
+              [3, '3. Dynamic Form & AML'],
+              [4, '4. G0 Review & Submit'],
+            ] as const
+          ).map(([sNum, label]) => (
+            <button
+              key={sNum}
+              type="button"
+              onClick={() => setStep(sNum)}
+              className={`px-2.5 py-1.5 rounded text-left font-medium transition-colors truncate ${
+                step === sNum
+                  ? 'bg-[#1E3A5F] text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="p-6 overflow-y-auto space-y-5 flex-1">
+          {error && (
+            <div className="p-3 border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 rounded-md text-xs text-red-700 dark:text-red-300">
+              {error}
+            </div>
+          )}
+
+          {/* Email / Document Upload Drawer */}
+          {showExtractor && (
+            <div className="p-4 border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 rounded-md space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  Upload Forwarded Email / Brief (.eml, .txt, .pdf, .docx) or Paste Text
+                </div>
+                <label className="px-2.5 py-1 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded cursor-pointer hover:bg-white dark:hover:bg-slate-900 flex items-center gap-1.5">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Choose File</span>
+                  <input
+                    type="file"
+                    accept=".eml,.txt,.pdf,.docx,.doc,.msg"
+                    onChange={handleFileUpload}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+              <textarea
+                rows={4}
+                value={rawEmailText}
+                onChange={(e) => setRawEmailText(e.target.value)}
+                className="w-full p-2.5 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-900 dark:text-slate-100"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500 font-mono truncate">{uploadedFileName}</span>
+                <button
+                  type="button"
+                  onClick={handleExtractEmail}
+                  className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] flex items-center gap-1.5"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Parse Brief into Suggestions</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Unconfirmed Parsed Suggestions Panel */}
+          {pendingSuggestions.some((s) => !s.confirmed && !s.rejected) && (
+            <div className="p-4 border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 rounded-md space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-amber-900 dark:text-amber-300 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>AI/Parsed Suggestion — Requester Must Confirm</span>
+                </div>
+                <span className="text-[11px] font-mono text-amber-800 dark:text-amber-400">
+                  Source: {parsedDoc?.fileName}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {pendingSuggestions
+                  .filter((s) => !s.confirmed && !s.rejected)
+                  .map((s) => (
+                    <div
+                      key={s.key}
+                      className="p-2 bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-900 rounded text-xs flex items-start justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">
+                          {s.label}: <span className="text-[#1E3A5F] dark:text-sky-400">{s.value}</span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 truncate">
+                          {s.confidence}% · {s.sourceSnippet}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => confirmSuggestion(s)}
+                          className="px-2 py-1 text-[10px] font-medium bg-emerald-700 text-white rounded"
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => rejectSuggestion(s.key)}
+                          className="px-1.5 py-1 text-[10px] border border-slate-300 dark:border-slate-700 rounded text-slate-600 dark:text-slate-300"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          {/* STEP 1: Request Scope & Jurisdiction */}
+          {step === 1 && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Request Type (All 8 Lifecycle Types)
+                  </label>
+                  <select
+                    value={requestType}
+                    onChange={(e) => setRequestType(e.target.value as RequestType)}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  >
+                    <option value="new_client">New Client</option>
+                    <option value="new_matter_existing_client">New Matter for Existing Client</option>
+                    <option value="new_party_added">New Party Added to Matter</option>
+                    <option value="change_scope_ownership">Change of Scope or Ownership</option>
+                    <option value="matter_reopening">Matter Reopening</option>
+                    <option value="lateral_hire_screening">Lateral Hire Screening</option>
+                    <option value="periodic_kyc_review">Periodic KYC Review</option>
+                    <option value="matter_closure">Matter Closure</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Regulatory Jurisdiction
+                  </label>
+                  <select
+                    value={jurisdiction}
+                    onChange={(e) => setJurisdiction(e.target.value as Jurisdiction)}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  >
+                    <option value="onshore">UAE Onshore (MOJ / Mainland)</option>
+                    <option value="DIFC">DIFC (DFSA)</option>
+                    <option value="ADGM">ADGM (FSRA)</option>
+                    <option value="KSA">KSA (Saudi Arabia)</option>
+                    <option value="other">Other Foreign Country</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Practice Group {data.threeECatalog?.practices?.length ? `(3E: ${data.threeECatalog.practices.length})` : ''}
+                  </label>
+                  <select
+                    value={practice}
+                    onChange={(e) => setPractice(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  >
+                    {threeEPractices.map((pr) => (
+                      <option key={pr.value} value={pr.value}>
+                        {pr.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {!data.elite3eLocalSyncMeta?.hasLocalSnapshot && (
+                <div className="px-3 py-2 bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/60 rounded-md text-[11px] text-amber-900 dark:text-amber-300">
+                  No local Elite 3E snapshot is loaded yet — dropdowns show preview defaults. Run Sync under <span className="font-medium">Parties &amp; Ethical Walls → 3E Sync</span> to populate live Clients, Matters, Offices, Practices, and Timekeepers.
+                </div>
+              )}
+
+              {(data.threeECatalog?.clients?.length || data.threeECatalog?.matters?.length) ? (
+                <div className="p-3 bg-slate-50/80 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Link Existing Elite 3E Client or Matter (auto-fills Client, Office, Practice &amp; Partner)
+                    </label>
+                    {(threeEClientNumber || threeEMatterNumber) && (
+                      <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400">
+                        {threeEClientNumber ? `Client #${threeEClientNumber}` : ''}
+                        {threeEClientNumber && threeEMatterNumber ? ' · ' : ''}
+                        {threeEMatterNumber ? `Matter #${threeEMatterNumber}` : ''}
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    value={matterLookupQuery}
+                    onChange={(e) => setMatterLookupQuery(e.target.value)}
+                    placeholder="Search synced 3E Client #, Client Name, or Matter #..."
+                    className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md"
+                  />
+                  {(quickLookupMatches.matters.length > 0 || quickLookupMatches.clients.length > 0) && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {quickLookupMatches.clients.map((c) => (
+                        <button
+                          key={`qc-${c.clientNumber}`}
+                          type="button"
+                          onClick={() => {
+                            applySyncedClientMeta(c.clientNumber);
+                            setClientNameEn(c.nameEn);
+                            if (c.nameAr) setClientNameAr(c.nameAr);
+                            if (!title) setTitle(`${c.nameEn} — ${practice} Mandate`);
+                            setMatterLookupQuery('');
+                          }}
+                          className="px-2.5 py-1 text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded hover:border-[#1E3A5F]"
+                        >
+                          <span className="font-mono text-[#1E3A5F] dark:text-sky-400">Cli {c.clientNumber}</span>
+                          <span className="mx-1 text-slate-400">·</span>
+                          <span>{c.nameEn}</span>
+                        </button>
+                      ))}
+                      {quickLookupMatches.matters.map((m) => (
+                        <button
+                          key={`qm-${m.matterNumber}`}
+                          type="button"
+                          onClick={() => {
+                            applySyncedMatter(m.matterNumber);
+                            setMatterLookupQuery('');
+                          }}
+                          className="px-2.5 py-1 text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded hover:border-[#1E3A5F]"
+                        >
+                          <span className="font-mono text-emerald-700 dark:text-emerald-400">Mat {m.matterNumber}</span>
+                          <span className="mx-1 text-slate-400">·</span>
+                          <span>{m.title}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : null}
+
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Matter Title *
+                  </label>
+                  <input
+                    type="text"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    placeholder="e.g. Al Noor Capital — DIFC HoldCo Acquisition"
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Billing Office {data.threeECatalog?.offices?.length ? `(3E: ${data.threeECatalog.offices.length})` : ''}
+                  </label>
+                  <select
+                    value={office}
+                    onChange={(e) => setOffice(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  >
+                    {threeEOffices.map((o) => (
+                      <option key={o.value} value={o.value}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Responsible Partner {threeETimekeepers.length > 0 ? `(3E: ${threeETimekeepers.length})` : ''}
+                  </label>
+                  <select
+                    value={responsiblePartnerId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setResponsiblePartnerId(val);
+                      const p = partners.find((x) => x.id === val);
+                      if (p) {
+                        setResponsiblePartnerName(p.name);
+                      } else if (val.startsWith('3e-tk:')) {
+                        const tkId = val.slice('3e-tk:'.length);
+                        const tk = threeETimekeepers.find((x) => x.timekeeperId === tkId);
+                        if (tk) setResponsiblePartnerName(`${tk.displayName} (${tk.timekeeperId})`);
+                      }
+                    }}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  >
+                    <optgroup label="Portal Partner Users">
+                      {partners.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.office})
+                        </option>
+                      ))}
+                    </optgroup>
+                    {threeETimekeepers.length > 0 && (
+                      <optgroup label="Elite 3E Timekeepers">
+                        {threeETimekeepers.map((tk) => (
+                          <option key={`tk-${tk.timekeeperId}`} value={`3e-tk:${tk.timekeeperId}`}>
+                            {tk.displayName} ({tk.timekeeperId}){tk.officeCode ? ` · ${tk.officeCode}` : ''}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Scope Summary
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={scopeSummary}
+                    onChange={(e) => setScopeSummary(e.target.value)}
+                    placeholder="Concise description of legal services and transaction context..."
+                    className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  />
+                </div>
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Estimated Fee (AED)
+                    </label>
+                    <input
+                      type="number"
+                      value={estimatedFeeAed}
+                      onChange={(e) => setEstimatedFeeAed(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Confidentiality Level
+                    </label>
+                    <select
+                      value={confidentialityLevel}
+                      onChange={(e) => setConfidentialityLevel(e.target.value as 'standard' | 'restricted' | 'highly_confidential')}
+                      className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    >
+                      <option value="standard">Standard</option>
+                      <option value="restricted">Restricted</option>
+                      <option value="highly_confidential">Highly Confidential (Ethical Wall)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 2: 3E Prefill, Parties, Joint Clients & Duplicate Check */}
+          {step === 2 && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Primary Client (English & Arabic) · 3E Prefill & Duplicate Check
+                </h3>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={threeEQuery}
+                    onChange={(e) => setThreeEQuery(e.target.value)}
+                    placeholder="Lookup 3E Party ID or Name..."
+                    className="px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md w-52"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleThreeEPrefill}
+                    className="px-3 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    <span>3E Prefill</span>
+                  </button>
+                </div>
+              </div>
+
+              {prefillWarning && (
+                <div className="p-2.5 bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/60 rounded-md text-[11px] text-amber-900 dark:text-amber-300">
+                  Live Elite 3E lookup unavailable ({prefillWarning}). Showing local directory matches only.
+                </div>
+              )}
+
+              {prefillResults.length > 0 && (
+                <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md space-y-2">
+                  <div className="text-xs font-medium text-slate-500">
+                    Elite 3E Prefill Candidates ({prefillLiveSource ? 'Live OData Preview + Synced Catalog' : 'Synced Catalog / Local'}):
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {prefillResults.map((p) => {
+                      const cm =
+                        (p.threeEPartyId ? prefillClientMeta[p.threeEPartyId.toLowerCase()] : undefined) ??
+                        prefillClientMeta[p.nameEn.toLowerCase()];
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => applyPrefillParty(p)}
+                          className="px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded hover:border-[#1E3A5F] text-left"
+                        >
+                          <span className="font-medium">{p.nameEn}</span>
+                          {p.threeEPartyId && <span className="ml-2 font-mono text-slate-500">{p.threeEPartyId}</span>}
+                          {cm?.primaryOfficeCode && (
+                            <span className="ml-1.5 text-[10px] text-slate-400">· {cm.primaryOfficeCode}</span>
+                          )}
+                          {cm?.creditHold && (
+                            <span className="ml-1.5 text-[10px] font-semibold text-red-600 dark:text-red-400">
+                              · Credit Hold
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {(threeEClientNumber || threeEPartyId || threeEMatterNumber || threeECreditHoldAlert) && (
+                <div
+                  className={`p-3 rounded-md border text-[11px] flex flex-wrap items-center justify-between gap-2 ${
+                    threeECreditHoldAlert?.creditHold
+                      ? 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-900 text-red-800 dark:text-red-300'
+                      : 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900 text-emerald-900 dark:text-emerald-300'
+                  }`}
+                >
+                  <div className="font-mono space-x-2">
+                    <span className="font-semibold font-sans">3E Linked:</span>
+                    {threeEClientNumber && <span>Client #{threeEClientNumber}</span>}
+                    {threeEMatterNumber && <span>· Matter #{threeEMatterNumber}</span>}
+                    {threeEPartyId && threeEPartyId !== threeEClientNumber && <span>· Entity {threeEPartyId}</span>}
+                    {office && <span>· Office {office}</span>}
+                  </div>
+                  {threeECreditHoldAlert && (
+                    <div className="font-mono">
+                      {threeECreditHoldAlert.creditHold ? 'CREDIT HOLD · ' : ''}
+                      AR AED {Math.round(threeECreditHoldAlert.arBalanceAed ?? 0).toLocaleString()} · WIP AED{' '}
+                      {Math.round(threeECreditHoldAlert.unbilledWipAed ?? 0).toLocaleString()}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(threeEClientNumber || threeEPartyId) && (
+                <Elite3EClientIntelStrip
+                  activeUserId={data.activeUser.id}
+                  clientNumber={threeEClientNumber || null}
+                  entityNo={threeEPartyId || null}
+                  compact
+                />
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Client Legal Name (English) *
+                  </label>
+                  <input
+                    type="text"
+                    value={clientNameEn}
+                    onChange={(e) => setClientNameEn(e.target.value)}
+                    placeholder="e.g. Al Noor Capital Partners LLC"
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Client Legal Name (Arabic / الاسم بالعربية)
+                  </label>
+                  <input
+                    type="text"
+                    dir="rtl"
+                    value={clientNameAr}
+                    onChange={(e) => setClientNameAr(e.target.value)}
+                    placeholder="مثال: شركة النور كابيتال ذ.م.م"
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Client Type
+                  </label>
+                  <select
+                    value={clientType}
+                    onChange={(e) => setClientType(e.target.value as PartyClientType)}
+                    className="w-full px-2.5 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  >
+                    <option value="private_company">Private Company</option>
+                    <option value="individual">Individual</option>
+                    <option value="listed">Listed Company</option>
+                    <option value="government">Government / Sovereign</option>
+                    <option value="trust_foundation_layered">Trust / Foundation / Layered</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Trade Licence / Passport
+                  </label>
+                  <input
+                    type="text"
+                    value={identifier}
+                    onChange={(e) => setIdentifier(e.target.value)}
+                    placeholder="DIFC-CL-..."
+                    className="w-full px-2.5 py-2 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Country Risk
+                  </label>
+                  <select
+                    value={countryRisk}
+                    onChange={(e) => setCountryRisk(e.target.value as 'standard' | 'elevated' | 'high')}
+                    className="w-full px-2.5 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  >
+                    <option value="standard">Standard (0 pts)</option>
+                    <option value="elevated">Elevated (10 pts)</option>
+                    <option value="high">High-Risk (20 pts)</option>
+                  </select>
+                </div>
+                <div className="flex items-end">
+                  <button
+                    type="button"
+                    onClick={runDuplicateCheck}
+                    className="w-full px-3 py-2 text-xs font-medium border border-[#1E3A5F] text-[#1E3A5F] dark:text-sky-400 dark:border-sky-600 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-center gap-1.5"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    <span>{duplicateCheckDoneAt ? 'Re-check Duplicates' : 'Run G0 Duplicate Check'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {duplicateCheckDoneAt && (
+                <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs">
+                  <div className="flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>
+                      Duplicate check completed ({duplicateMatches.length} potential match{duplicateMatches.length === 1 ? '' : 'es'} found)
+                    </span>
+                  </div>
+                  {duplicateMatches.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {duplicateMatches.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => applyPrefillParty(m)}
+                          className="px-2 py-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded text-[11px]"
+                        >
+                          Link existing: {m.nameEn}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Joint Clients Section */}
+              <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <label className="flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={jointClients}
+                      onChange={(e) => setJointClients(e.target.checked)}
+                    />
+                    <span>Joint Clients (separate CDD + conflicts clearance + joint-retainer consent per client)</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={addJointClient}
+                    className="px-2.5 py-1 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Joint Client</span>
+                  </button>
+                </div>
+
+                {jointClients && (
+                  <div className="space-y-2">
+                    <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                      <input
+                        type="checkbox"
+                        checked={primaryJointConsentSigned}
+                        onChange={(e) => setPrimaryJointConsentSigned(e.target.checked)}
+                      />
+                      <span>Primary client joint-retainer consent letter signed</span>
+                    </label>
+                    {jointClientList.map((jc, idx) => (
+                      <div key={jc.id} className="p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded grid grid-cols-1 md:grid-cols-5 gap-2 items-center text-xs">
+                        <input
+                          type="text"
+                          value={jc.nameEn}
+                          onChange={(e) =>
+                            setJointClientList((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, nameEn: e.target.value } : x))
+                            )
+                          }
+                          placeholder="Joint client (English)"
+                          className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                        />
+                        <input
+                          type="text"
+                          dir="rtl"
+                          value={jc.nameAr}
+                          onChange={(e) =>
+                            setJointClientList((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, nameAr: e.target.value } : x))
+                            )
+                          }
+                          placeholder="الاسم بالعربية"
+                          className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                        />
+                        <input
+                          type="text"
+                          value={jc.identifier}
+                          onChange={(e) =>
+                            setJointClientList((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, identifier: e.target.value } : x))
+                            )
+                          }
+                          placeholder="Licence / Passport"
+                          className="px-2 py-1.5 font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                        />
+                        <label className="flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={jc.consentSigned}
+                            onChange={(e) =>
+                              setJointClientList((prev) =>
+                                prev.map((x, i) => (i === idx ? { ...x, consentSigned: e.target.checked } : x))
+                              )
+                            }
+                          />
+                          <span>Consent Signed</span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setJointClientList((prev) => prev.filter((_, i) => i !== idx))}
+                          className="justify-self-end p-1 text-slate-400 hover:text-red-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Adverse Party (Mandatory for G0) */}
+              <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Adverse / Counterparty Name (English)
+                    </label>
+                    <input
+                      type="text"
+                      value={adverseNameEn}
+                      onChange={(e) => setAdverseNameEn(e.target.value)}
+                      placeholder="Leave blank only if confirming None below"
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Adverse / Counterparty Name (Arabic)
+                    </label>
+                    <input
+                      type="text"
+                      dir="rtl"
+                      value={adverseNameAr}
+                      onChange={(e) => setAdverseNameAr(e.target.value)}
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    />
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={adverseConfirmedNone}
+                    onChange={(e) => setAdverseConfirmedNone(e.target.checked)}
+                  />
+                  <span>I explicitly confirm there are no adverse or opposing parties on this instruction (G0).</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 3: Conditional Form Sections (DB-Driven) & AML Inputs */}
+          {step === 3 && (
+            <div className="space-y-5">
+              {/* Dynamically rendered sections from active FormConfigVersion */}
+              {visibleDynamicSections.length > 0 && (
+                <div className="space-y-3">
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Conditional Sections ({activeForm?.version} · Matched for {requestType.replace(/_/g, ' ')}, {jurisdiction}, {practice})
+                  </div>
+                  {visibleDynamicSections.map((sec) => (
+                    <div key={sec.id} className="p-4 border border-sky-200 dark:border-sky-900 bg-sky-50/40 dark:bg-sky-950/20 rounded-md space-y-3">
+                      <div>
+                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">{sec.title}</div>
+                        <div className="text-[11px] text-slate-500">{sec.description}</div>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {sec.fields.map((fld) => (
+                          <div key={fld.id}>
+                            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                              {fld.label} {fld.required && <span className="text-red-500">*</span>}
+                            </label>
+                            {fld.type === 'textarea' ? (
+                              <textarea
+                                rows={2}
+                                value={String(dynamicFields[fld.key] ?? '')}
+                                onChange={(e) => setDynamicFields((prev) => ({ ...prev, [fld.key]: e.target.value }))}
+                                placeholder={fld.placeholder}
+                                className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                              />
+                            ) : fld.type === 'select' ? (
+                              <select
+                                value={String(dynamicFields[fld.key] ?? '')}
+                                onChange={(e) => setDynamicFields((prev) => ({ ...prev, [fld.key]: e.target.value }))}
+                                className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                              >
+                                <option value="">Select...</option>
+                                {(fld.options ?? []).map((opt) => (
+                                  <option key={opt} value={opt}>{opt}</option>
+                                ))}
+                              </select>
+                            ) : fld.type === 'checkbox' ? (
+                              <label className="flex items-center gap-2 text-xs pt-1">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(dynamicFields[fld.key])}
+                                  onChange={(e) => setDynamicFields((prev) => ({ ...prev, [fld.key]: e.target.checked }))}
+                                />
+                                <span>{fld.helpText || 'Yes'}</span>
+                              </label>
+                            ) : (
+                              <input
+                                type={fld.type === 'number' ? 'number' : fld.type === 'date' ? 'date' : 'text'}
+                                value={String(dynamicFields[fld.key] ?? '')}
+                                onChange={(e) => setDynamicFields((prev) => ({ ...prev, [fld.key]: e.target.value }))}
+                                placeholder={fld.placeholder}
+                                className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                              />
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Standard AML Risk Inputs */}
+              <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3">
+                <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  AML Scope, Ownership & Delivery Inputs
+                </h3>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Service Type (AML Scope)
+                    </label>
+                    <select
+                      value={serviceComplexity}
+                      onChange={(e) => setServiceComplexity(e.target.value as 'outside_aml' | 'in_scope_routine' | 'in_scope_complex')}
+                      className="w-full px-2.5 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                    >
+                      <option value="outside_aml">Outside AML Scope (0 pts)</option>
+                      <option value="in_scope_routine">In Scope, Routine (5 pts)</option>
+                      <option value="in_scope_complex">In Scope, Complex (10 pts)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Funds & Transaction
+                    </label>
+                    <select
+                      value={fundsType}
+                      onChange={(e) => setFundsType(e.target.value as 'fees_only_clear' | 'transaction_clear' | 'client_money_or_unclear')}
+                      className="w-full px-2.5 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                    >
+                      <option value="fees_only_clear">Fees Only, Clear Source (0 pts)</option>
+                      <option value="transaction_clear">Transaction, Clear Source (5 pts)</option>
+                      <option value="client_money_or_unclear">Client Money / Unclear (10 pts)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Delivery Channel
+                    </label>
+                    <select
+                      value={deliveryChannel}
+                      onChange={(e) => setDeliveryChannel(e.target.value as 'met_verified' | 'remote_verified' | 'intermediary_no_direct')}
+                      className="w-full px-2.5 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                    >
+                      <option value="met_verified">Met and Verified (0 pts)</option>
+                      <option value="remote_verified">Remote, Verified (3 pts)</option>
+                      <option value="intermediary_no_direct">Intermediary, No Direct Contact (5 pts)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {serviceComplexity !== 'outside_aml' && (
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3 p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md">
+                    <input
+                      type="text"
+                      value={uboNameEn}
+                      onChange={(e) => setUboNameEn(e.target.value)}
+                      placeholder="Primary UBO (≥25%)"
+                      className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                    />
+                    <input
+                      type="text"
+                      dir="rtl"
+                      value={uboNameAr}
+                      onChange={(e) => setUboNameAr(e.target.value)}
+                      placeholder="الاسم بالعربية"
+                      className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                    />
+                    <input
+                      type="number"
+                      value={uboPct}
+                      onChange={(e) => setUboPct(e.target.value)}
+                      placeholder="Ownership %"
+                      className="px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                    />
+                    <select
+                      value={pepStatus}
+                      onChange={(e) => setPepStatus(e.target.value as 'none' | 'former_or_associate_low' | 'current_pep_or_family')}
+                      className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                    >
+                      <option value="none">PEP: None</option>
+                      <option value="former_or_associate_low">Former PEP / Low Risk</option>
+                      <option value="current_pep_or_family">Current PEP / Family</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {/* Fast Track & Urgent Opening */}
+              <div className="space-y-2 text-xs">
+                <label className="flex items-center gap-2 p-2.5 border border-slate-200 dark:border-slate-800 rounded-md cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={urgentOpeningRequested}
+                    onChange={(e) => setUrgentOpeningRequested(e.target.checked)}
+                  />
+                  <span>Request Urgent Opening ({data.complianceSettings.urgentOpeningHoursCap}h cap; Partner/GC approval; restricts 3E billing; never skips sanctions)</span>
+                </label>
+                {urgentOpeningRequested && (
+                  <input
+                    type="text"
+                    value={urgentOpeningReason}
+                    onChange={(e) => setUrgentOpeningReason(e.target.value)}
+                    placeholder="Document urgent business/court deadline reason (mandatory)..."
+                    className="w-full px-3 py-2 text-xs bg-amber-50/40 dark:bg-amber-950/20 border border-amber-300 dark:border-amber-800 rounded-md"
+                  />
+                )}
+                {requestType === 'new_matter_existing_client' && (
+                  <label className="flex items-center gap-2 p-2.5 border border-emerald-200 dark:border-emerald-900 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-md cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={useFastTrack}
+                      onChange={(e) => setUseFastTrack(e.target.checked)}
+                    />
+                    <span>Apply Fast Track if existing Low-risk client with valid CDD (re-runs conflicts & sanctions screening; auto-revoked on changes/alerts)</span>
+                  </label>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* STEP 4: G0 Completeness Review */}
+          {step === 4 && (
+            <div className="space-y-4 text-xs">
+              <div className="p-4 border border-slate-200 dark:border-slate-800 rounded-md bg-slate-50 dark:bg-slate-950 space-y-2">
+                <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Gate G0 Pre-Submission Checklist
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+                  <div className={`flex items-center gap-2 ${clientNameEn.trim() || selectedPartyId ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600'}`}>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Primary client identified: {clientNameEn || 'Missing'}</span>
+                  </div>
+                  <div className={`flex items-center gap-2 ${duplicateCheckDoneAt ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600'}`}>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Duplicate party check: {duplicateCheckDoneAt ? 'Completed' : 'Pending (run in Step 2)'}</span>
+                  </div>
+                  <div className={`flex items-center gap-2 ${adverseNameEn.trim() || adverseConfirmedNone ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600'}`}>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Adverse parties: {adverseNameEn || (adverseConfirmedNone ? 'Confirmed None' : 'Missing')}</span>
+                  </div>
+                  <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Pinned versions: <span className="font-mono">{activeForm?.version} / {activeWf?.version}</span></span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 border border-slate-200 dark:border-slate-800 rounded-md grid grid-cols-2 md:grid-cols-3 gap-3">
+                <div>
+                  <div className="text-slate-500">Request Type</div>
+                  <div className="font-medium mt-0.5">{requestType.replace(/_/g, ' ')}</div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Jurisdiction / Office</div>
+                  <div className="font-medium mt-0.5">{jurisdiction} · {office}</div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Practice Group</div>
+                  <div className="font-medium mt-0.5">{practice}</div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Responsible Partner</div>
+                  <div className="font-medium mt-0.5">{responsiblePartnerName || responsiblePartnerId}</div>
+                </div>
+                <div>
+                  <div className="text-slate-500">3E Client / Matter Link</div>
+                  <div className="font-medium font-mono mt-0.5">
+                    {threeEClientNumber || threeEPartyId || 'New'}
+                    {threeEMatterNumber ? ` / ${threeEMatterNumber}` : ''}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Joint Clients</div>
+                  <div className="font-medium mt-0.5">{jointClients ? `${1 + jointClientList.length} clients` : 'No'}</div>
+                </div>
+              </div>
+
+              {!g0Ready && (
+                <div className="p-3 border border-amber-300 bg-amber-50 dark:bg-amber-950/30 rounded text-amber-800 dark:text-amber-300">
+                  Complete any red G0 checklist items before submitting, or save as a Draft to finish later.
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Footer Controls */}
+        <div className="px-6 py-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            {step > 1 && (
+              <button
+                type="button"
+                onClick={() => setStep((s) => (s - 1) as 1 | 2 | 3 | 4)}
+                className="px-3 py-2 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-md flex items-center gap-1"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900"
+            >
+              Cancel
+            </button>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => handleSubmit(false)}
+              className="px-4 py-2 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              Save Draft
+            </button>
+            {step < 4 ? (
+              <button
+                type="button"
+                onClick={() => setStep((s) => (s + 1) as 1 | 2 | 3 | 4)}
+                className="px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] flex items-center gap-1.5"
+              >
+                <span>Next Step</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={submitting || !g0Ready}
+                onClick={() => handleSubmit(true)}
+                className="px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] disabled:opacity-50 flex items-center gap-1.5"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Validate G0 & Submit</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
