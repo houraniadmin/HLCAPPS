@@ -758,6 +758,9 @@ export function UserGroupManagementView({
         officeMembershipsAdded?: number;
         eaMembershipsAdded: number;
         eaRolesGranted: number;
+        eaCandidatesFound?: number;
+        eaTotalMembers?: number;
+        eaSyncWarning?: string;
         usersProvisioned: number;
         matchedUsersCount: number;
         dbSaved: boolean;
@@ -766,9 +769,16 @@ export function UserGroupManagementView({
       });
       await loadDirectory();
       onRefresh();
-      setNotice(
-        `Mapped from AD & 3E: +${res.practiceMembershipsAdded} practice membership(s) (multi-practice preserved), +${res.officeMembershipsAdded ?? 0} office member(s), +${res.eaMembershipsAdded} Executive Assistant/Assistance group member(s), ${res.eaRolesGranted} EA role(s) assigned${res.usersProvisioned > 0 ? `, ${res.usersProvisioned} user(s) provisioned` : ''}. Saved locally${res.dbSaved ? ' and to PostgreSQL tables' : ''}.`
-      );
+      const eaSummary =
+        res.eaTotalMembers !== undefined
+          ? `+${res.eaMembershipsAdded} new EA (${res.eaTotalMembers} total in Executive Assistants, ${res.eaCandidatesFound ?? 0} matched)`
+          : `+${res.eaMembershipsAdded} Executive Assistant/Assistance group member(s)`;
+      const msg = `Mapped from AD & 3E: +${res.practiceMembershipsAdded} practice membership(s) (multi-practice preserved), +${res.officeMembershipsAdded ?? 0} office member(s), ${eaSummary}, ${res.eaRolesGranted} EA role(s) assigned${res.usersProvisioned > 0 ? `, ${res.usersProvisioned} user(s) provisioned` : ''}.${res.dbSaved ? ' Saved to PostgreSQL.' : ' PostgreSQL save incomplete.'}`;
+      if (res.eaSyncWarning) {
+        setError(`${msg} Warning: ${res.eaSyncWarning}`);
+      } else {
+        setNotice(msg);
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {

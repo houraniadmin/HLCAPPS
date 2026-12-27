@@ -288,6 +288,33 @@ export async function seedAndLoadUserGroupsDb(
       );
     }
   } else {
+    // Ensure Executive Assistants system group exists even on pre-seeded databases
+    const eaDefault = DEFAULT_SECURITY_GROUPS.find((g) => g.id === 'grp-executive-assistants');
+    if (eaDefault) {
+      await p
+        .query(
+          `INSERT INTO public.security_groups
+            (id, name, description, group_type, default_role, entra_group_object_id, mfa_required, restricted_access, is_system, active, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+           ON CONFLICT (id) DO NOTHING`,
+          [
+            eaDefault.id,
+            eaDefault.name,
+            eaDefault.description,
+            eaDefault.groupType,
+            eaDefault.defaultRole ?? null,
+            eaDefault.entraGroupObjectId ?? null,
+            eaDefault.mfaRequired,
+            eaDefault.restrictedAccess,
+            eaDefault.isSystem,
+            eaDefault.active,
+            eaDefault.createdBy,
+          ]
+        )
+        .catch((err) => {
+          console.warn('[seedAndLoadUserGroupsDb] EA group ensure warning:', (err as Error).message);
+        });
+    }
     // Ensure key master admin (sjamal@houranipartners.com) stays linked to GC/Admin group idempotently
     const sjamal = users.find((u) => u.email.toLowerCase() === 'sjamal@houranipartners.com');
     if (sjamal) {

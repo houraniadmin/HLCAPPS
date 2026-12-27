@@ -1387,6 +1387,9 @@ export function registerUserGroupRoutes(
     officeMembershipsAdded: number;
     eaMembershipsAdded: number;
     eaRolesGranted: number;
+    eaCandidatesFound: number;
+    eaTotalMembers: number;
+    eaSyncWarning?: string;
     usersProvisioned: number;
     matchedUsersCount: number;
     eaGroupId: string;
@@ -1433,7 +1436,7 @@ export function registerUserGroupRoutes(
       );
     };
 
-    // Ensure Executive Assistants group exists
+    // Ensure Executive Assistants group exists in memory AND in PostgreSQL (even if previously missing due to CHECK constraint)
     let eaGroup = state.securityGroups.find(
       (g) => g.id === 'grp-executive-assistants' || g.defaultRole === 'executive_assistant'
     );
@@ -1454,7 +1457,48 @@ export function registerUserGroupRoutes(
         updatedAt: nowIso,
       };
       state.securityGroups.push(eaGroup);
-      if (pool) await upsertGroupDb(pool, eaGroup).catch(() => {});
+    }
+    const eaSyncErrors: string[] = [];
+    if (pool) {
+      try {
+        await upsertGroupDb(pool, eaGroup);
+      } catch (err) {
+        const msg = (err as Error).message || String(err);
+        // Self-heal missing 'executive_assistant' in security_groups default_role CHECK constraint
+        if (/default_role|check constraint/i.test(msg)) {
+          try {
+            await pool.query(`
+              DO $$
+              DECLARE c RECORD;
+              BEGIN
+                FOR c IN
+                  SELECT conname FROM pg_constraint
+                   WHERE conrelid = 'public.security_groups'::regclass
+                     AND contype = 'c'
+                     AND pg_get_constraintdef(oid) ILIKE '%default_role%'
+                LOOP
+                  EXECUTE format('ALTER TABLE public.security_groups DROP CONSTRAINT %I', c.conname);
+                END LOOP;
+                ALTER TABLE public.security_groups
+                  ADD CONSTRAINT security_groups_default_role_check CHECK (
+                    default_role IS NULL OR default_role IN (
+                      'none','requester','fee_earner','executive_assistant','responsible_partner',
+                      'conflicts_analyst','conflicts_counsel','kyc_analyst','compliance_mlro',
+                      'finance','general_counsel','management_committee','it_admin','read_only_auditor'
+                    )
+                  );
+              END $$;
+            `);
+            await upsertGroupDb(pool, eaGroup);
+          } catch (healErr) {
+            eaSyncErrors.push(`EA group DB save failed: ${(healErr as Error).message}`);
+            console.warn('[sync-practices-ea-from-ad] EA group self-heal warning:', (healErr as Error).message);
+          }
+        } else {
+          eaSyncErrors.push(`EA group DB save failed: ${msg}`);
+          console.warn('[sync-practices-ea-from-ad] EA group save warning:', msg);
+        }
+      }
     }
 
     // Load AD mirror snapshots and saved 3E practices table for accurate matching
@@ -1630,12 +1674,17 @@ export function registerUserGroupRoutes(
     // Clean any in-memory duplicate personas before matching
     deduplicatePersonasInMemory();
 
-    const snapByEmail = new Map<string, { department: string; jobTitle: string; officeLocation: string; displayName: string; email: string; entraObjectId: string; accountEnabled: boolean }>();
+    let eaCandidatesFound = 0;
+    const snapByEmail = new Map<string, { department: string; jobTitle: string; officeLocation: string; displayName: string; email: string; entraObjectId: string; localUserId: string | null; accountEnabled: boolean }>();
+    const snapByOid = new Map<string, { department: string; jobTitle: string; officeLocation: string; displayName: string; email: string; entraObjectId: string; localUserId: string | null; accountEnabled: boolean }>();
+    const snapByLocalId = new Map<string, { department: string; jobTitle: string; officeLocation: string; displayName: string; email: string; entraObjectId: string; localUserId: string | null; accountEnabled: boolean }>();
     const snapNameCounts = new Map<string, number>();
-    const snapByUniqueName = new Map<string, { department: string; jobTitle: string; officeLocation: string; displayName: string; email: string; entraObjectId: string; accountEnabled: boolean }>();
+    const snapByUniqueName = new Map<string, { department: string; jobTitle: string; officeLocation: string; displayName: string; email: string; entraObjectId: string; localUserId: string | null; accountEnabled: boolean }>();
     if (entraSnaps) {
       for (const s of entraSnaps.values()) {
         if (s.email) snapByEmail.set(s.email.toLowerCase(), s);
+        if (s.entraObjectId) snapByOid.set(s.entraObjectId.toLowerCase(), s);
+        if (s.localUserId) snapByLocalId.set(s.localUserId, s);
         if (s.accountEnabled && s.displayName) {
           const nk = normalizePersonNameKey(s.displayName);
           if (nk) snapNameCounts.set(nk, (snapNameCounts.get(nk) ?? 0) + 1);
@@ -1653,7 +1702,13 @@ export function registerUserGroupRoutes(
     // 1. Evaluate all existing state.personas users (Practices + Offices from AD/3E + EA)
     for (const user of state.personas) {
       const emailLow = (user.email || '').toLowerCase();
-      const snap = snapByEmail.get(emailLow);
+      const rawOid = (user.entraObjectId || '')
+        .toLowerCase()
+        .replace(/^entra-obj-(graph-|seed-)?/, '');
+      const snap =
+        snapByLocalId.get(user.id) ??
+        (rawOid ? snapByOid.get(rawOid) : undefined) ??
+        (emailLow ? snapByEmail.get(emailLow) : undefined);
       const partner = partnerByLinkedUser.get(user.id) ?? (emailLow ? partnerByEmail.get(emailLow) : undefined);
       const combinedDept = [user.department, user.practice, snap?.department]
         .filter((x): x is string => Boolean(x && x.trim()))
@@ -1700,6 +1755,7 @@ export function registerUserGroupRoutes(
         userHasRole(user, 'executive_assistant') ||
         isExecutiveAssistantJobTitle(jobTitleCandidate);
       if (isEa) {
+        eaCandidatesFound++;
         if (!userHasRole(user, 'executive_assistant')) {
           const nextPrimary: Role = !user.role || user.role === 'none' ? 'executive_assistant' : user.role;
           user.role = nextPrimary;
@@ -1715,6 +1771,7 @@ export function registerUserGroupRoutes(
           if (pool) {
             await upsertUserDb(pool, user).catch((err) => {
               dbSaved = false;
+              eaSyncErrors.push(`EA role save failed for ${user.name}: ${(err as Error).message}`);
               console.warn('[sync-practices-ea-from-ad] EA role save warning:', (err as Error).message);
             });
           }
@@ -1732,6 +1789,7 @@ export function registerUserGroupRoutes(
           }
         } catch (err) {
           dbSaved = false;
+          eaSyncErrors.push(`EA group add failed for ${user.name}: ${(err as Error).message}`);
           console.warn('[sync-practices-ea-from-ad] EA membership save warning:', (err as Error).message);
         }
       }
@@ -1807,6 +1865,7 @@ export function registerUserGroupRoutes(
           }
         }
         if (isEa) {
+          eaCandidatesFound++;
           try {
             const added = await addMembershipIfMissing(
               eaGroup,
@@ -1814,8 +1873,9 @@ export function registerUserGroupRoutes(
               `Auto-assigned from Executive Assistant/Assistance AD title (${snap.jobTitle})`
             );
             if (added) eaMembershipsAdded++;
-          } catch {
+          } catch (err) {
             dbSaved = false;
+            eaSyncErrors.push(`EA group add failed for ${newUser.name}: ${(err as Error).message}`);
           }
         }
       }
@@ -1892,7 +1952,21 @@ export function registerUserGroupRoutes(
             state.personas.push(targetUser);
             personaNameCounts.set(nameKey, 1);
             usersProvisioned++;
-            if (isEa) eaRolesGranted++;
+            if (isEa) {
+              eaRolesGranted++;
+              eaCandidatesFound++;
+              try {
+                const added = await addMembershipIfMissing(
+                  eaGroup,
+                  targetUser,
+                  `Auto-assigned from Executive Assistant/Assistance AD title (${entraMatch.jobTitle})`
+                );
+                if (added) eaMembershipsAdded++;
+              } catch (err) {
+                dbSaved = false;
+                eaSyncErrors.push(`EA group add failed for ${targetUser.name}: ${(err as Error).message}`);
+              }
+            }
           }
         }
       }
@@ -2001,11 +2075,17 @@ export function registerUserGroupRoutes(
       reason: 'Mapped AD departments to multiple practices (incl. M&A -> Mergers & Acquisitions), 3E/Entra users to 3E offices, and Executive Assistant/Assistance users into Executive Assistants group.',
     });
 
+    const eaTotalMembers = state.userGroupMemberships.filter((m) => m.groupId === eaGroup.id).length;
+    const eaSyncWarning = eaSyncErrors.length > 0 ? eaSyncErrors.slice(0, 2).join(' | ') : undefined;
+
     return {
       practiceMembershipsAdded,
       officeMembershipsAdded,
       eaMembershipsAdded,
       eaRolesGranted,
+      eaCandidatesFound,
+      eaTotalMembers,
+      eaSyncWarning,
       usersProvisioned,
       matchedUsersCount: matchedUserIds.size,
       eaGroupId: eaGroup.id,

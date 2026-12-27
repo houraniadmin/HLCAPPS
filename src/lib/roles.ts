@@ -121,8 +121,8 @@ export const VALID_EA_TASK_SCOPES = new Set(EA_TASK_SCOPES.map((s) => s.key));
  */
 export function isExecutiveAssistantJobTitle(jobTitle: string | null | undefined): boolean {
   if (typeof jobTitle !== 'string') return false;
-  const normalized = jobTitle.trim().toLowerCase().replace(/\s+/g, ' ');
+  const normalized = jobTitle.trim().toLowerCase().replace(/[\s._\-/]+/g, ' ');
   if (!normalized) return false;
-  return /\b(executive|exec\.?)\s+(assistant|assistance|asst\.?)\b/i.test(normalized);
+  return /\b(executive|exec)\s+(assistant|assistance|asst)\b/i.test(normalized);
 }
 

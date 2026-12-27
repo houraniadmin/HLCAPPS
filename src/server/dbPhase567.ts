@@ -294,6 +294,34 @@ export async function runPhase567Migration(p: Pool) {
   } catch (err) {
     console.warn('Migration 0016 warning (continuing with core DB):', (err as Error).message);
   }
+
+  // Idempotently ensure public.security_groups.default_role permits 'executive_assistant' & 'none' and grp-executive-assistants exists
+  try {
+    const sgCheck = await p.query<{ ok: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+           FROM pg_constraint
+          WHERE conrelid = 'public.security_groups'::regclass
+            AND contype = 'c'
+            AND pg_get_constraintdef(oid) ILIKE '%default_role%'
+            AND pg_get_constraintdef(oid) ILIKE '%''executive_assistant''%'
+       ) AND EXISTS (
+         SELECT 1 FROM public.security_groups WHERE id = 'grp-executive-assistants'
+       ) AS ok`
+    );
+    if (!sgCheck.rows[0]?.ok) {
+      const mig23Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0023_fix_security_groups_ea_role_check.sql'
+      );
+      if (fs.existsSync(mig23Path)) {
+        await p.query(fs.readFileSync(mig23Path, 'utf8'));
+        console.info('[DB] Applied 0023_fix_security_groups_ea_role_check.sql (Executive Assistants group enabled).');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0023 warning (continuing with core DB):', (err as Error).message);
+  }
 }
 
 export async function seedAndHydratePhase567(
