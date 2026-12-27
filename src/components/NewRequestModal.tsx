@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { apiRequest, BootstrapPayload } from '../lib/api';
+import { userHasRole } from '../lib/roles';
 import { Elite3EClientIntelStrip } from './Elite3EClientIntelStrip';
 import {
   DynamicFormSectionConfig,
@@ -83,25 +84,43 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
     }
     return syncedOffices[0]?.officeCode || syncedOffices[0]?.officeName || 'DIFC';
   });
+  const initialPartners = data.personas.filter(
+    (p) => p.active !== false && userHasRole(p, 'responsible_partner')
+  );
+  const initialPartner = initialPartners[0];
+  const findMatchingPracticeValue = (candidate?: string): string | null => {
+    const clean = (candidate ?? '').trim().toLowerCase();
+    if (!clean) return null;
+    const synced = data.threeECatalog?.practices ?? [];
+    for (const pr of synced) {
+      const name = pr.practiceName || pr.practiceCode;
+      if (!name) continue;
+      if (name.toLowerCase() === clean || pr.practiceCode?.toLowerCase() === clean) {
+        return name;
+      }
+    }
+    for (const fb of ['Corporate M&A', 'Disputes & Arbitration', 'Banking & Finance', 'Real Estate']) {
+      if (fb.toLowerCase() === clean) return fb;
+    }
+    return null;
+  };
   const [practice, setPractice] = useState(() => {
+    const fromPartner =
+      findMatchingPracticeValue(initialPartner?.practice) ??
+      findMatchingPracticeValue(initialPartner?.department);
+    if (fromPartner) return fromPartner;
+    const fromUser =
+      findMatchingPracticeValue(data.activeUser.practice) ??
+      findMatchingPracticeValue(data.activeUser.department);
+    if (fromUser) return fromUser;
     const synced = data.threeECatalog?.practices?.[0]?.practiceName;
     return synced || 'Corporate M&A';
   });
   const [title, setTitle] = useState('');
   const [scopeSummary, setScopeSummary] = useState('');
   const [estimatedFeeAed, setEstimatedFeeAed] = useState('350000');
-  const [responsiblePartnerId, setResponsiblePartnerId] = useState(
-    data.personas.find((p) => p.role === 'responsible_partner')?.id ??
-      (data.threeECatalog?.timekeepers?.[0]
-        ? `3e-tk:${data.threeECatalog.timekeepers[0].timekeeperId}`
-        : 'usr-rp-01')
-  );
-  const [responsiblePartnerName, setResponsiblePartnerName] = useState(
-    data.personas.find((p) => p.role === 'responsible_partner')?.name ??
-      (data.threeECatalog?.timekeepers?.[0]
-        ? `${data.threeECatalog.timekeepers[0].displayName} (${data.threeECatalog.timekeepers[0].timekeeperId})`
-        : '')
-  );
+  const [responsiblePartnerId, setResponsiblePartnerId] = useState(initialPartner?.id ?? '');
+  const [responsiblePartnerName, setResponsiblePartnerName] = useState(initialPartner?.name ?? '');
   const [confidentialityLevel, setConfidentialityLevel] = useState<'standard' | 'restricted' | 'highly_confidential'>('standard');
 
   // Linked 3E Client / Matter metadata (from Quick Picker or 3E Prefill)
@@ -180,7 +199,10 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const partners = data.personas.filter((p) => p.role === 'responsible_partner');
+  const partners = useMemo(
+    () => data.personas.filter((p) => p.active !== false && userHasRole(p, 'responsible_partner')),
+    [data.personas]
+  );
   const threeEPractices = useMemo(() => {
     const fallback = ['Corporate M&A', 'Disputes & Arbitration', 'Banking & Finance', 'Real Estate'];
     const synced = data.threeECatalog?.practices ?? [];
@@ -232,10 +254,19 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
     return list;
   }, [data.threeECatalog?.offices, office]);
 
-  const threeETimekeepers = useMemo(() => {
-    const synced = data.threeECatalog?.timekeepers ?? [];
-    return synced.filter((tk) => Boolean(tk?.timekeeperId)).slice(0, 500);
-  }, [data.threeECatalog?.timekeepers]);
+  const applyPracticeFromPartner = (partnerUser?: { practice?: string; department?: string }) => {
+    if (!partnerUser) return;
+    const target = [partnerUser.practice, partnerUser.department]
+      .map((v) => (v ?? '').trim().toLowerCase())
+      .find(Boolean);
+    if (!target) return;
+    const match = threeEPractices.find(
+      (pr) => pr.value.toLowerCase() === target || pr.code?.toLowerCase() === target
+    );
+    if (match) {
+      setPractice(match.value);
+    }
+  };
 
   const quickLookupMatches = useMemo(() => {
     const q = matterLookupQuery.trim().toLowerCase();
@@ -274,12 +305,13 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
   function applyResponsibleTimekeeper(rawTk?: string) {
     if (!rawTk || rawTk === 'UNKNOWN') return;
     const tkLower = rawTk.toLowerCase();
-    const matchedPersona = partners.find(
+    const matchedDirect = partners.find(
       (p) => p.name.toLowerCase().includes(tkLower) || tkLower.includes(p.name.toLowerCase())
     );
-    if (matchedPersona) {
-      setResponsiblePartnerId(matchedPersona.id);
-      setResponsiblePartnerName(matchedPersona.name);
+    if (matchedDirect) {
+      setResponsiblePartnerId(matchedDirect.id);
+      setResponsiblePartnerName(matchedDirect.name);
+      applyPracticeFromPartner(matchedDirect);
       return;
     }
     const matchedTk = (data.threeECatalog?.timekeepers ?? []).find((tk) => {
@@ -290,9 +322,16 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
         (disp && (disp === tkLower || tkLower.includes(disp)))
       );
     });
-    if (matchedTk) {
-      setResponsiblePartnerId(`3e-tk:${matchedTk.timekeeperId}`);
-      setResponsiblePartnerName(`${matchedTk.displayName} (${matchedTk.timekeeperId})`);
+    if (matchedTk?.displayName) {
+      const dispLower = matchedTk.displayName.toLowerCase();
+      const partnerUser = partners.find(
+        (p) => p.name.toLowerCase() === dispLower || p.name.toLowerCase().includes(dispLower) || dispLower.includes(p.name.toLowerCase())
+      );
+      if (partnerUser) {
+        setResponsiblePartnerId(partnerUser.id);
+        setResponsiblePartnerName(partnerUser.name);
+        applyPracticeFromPartner(partnerUser);
+      }
     }
   }
 
@@ -538,9 +577,18 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
     }
     setSubmitting(true);
     try {
+      const submissionKey =
+        (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `sub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
       const created = await apiRequest<{ id: string }>('/api/requests', data.activeUser.id, {
         method: 'POST',
+        retryOnHtml: true,
+        headers: {
+          'x-idempotency-key': submissionKey,
+        },
         body: JSON.stringify({
+          clientSubmissionId: submissionKey,
           requestType,
           jurisdiction,
           office,
@@ -909,7 +957,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Responsible Partner {threeETimekeepers.length > 0 ? `(3E: ${threeETimekeepers.length})` : ''}
+                    Responsible Partner ({partners.length} active partner{partners.length === 1 ? '' : 's'})
                   </label>
                   <select
                     value={responsiblePartnerId}
@@ -919,29 +967,21 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                       const p = partners.find((x) => x.id === val);
                       if (p) {
                         setResponsiblePartnerName(p.name);
-                      } else if (val.startsWith('3e-tk:')) {
-                        const tkId = val.slice('3e-tk:'.length);
-                        const tk = threeETimekeepers.find((x) => x.timekeeperId === tkId);
-                        if (tk) setResponsiblePartnerName(`${tk.displayName} (${tk.timekeeperId})`);
+                        applyPracticeFromPartner(p);
+                      } else {
+                        setResponsiblePartnerName('');
                       }
                     }}
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
                   >
-                    <optgroup label="Portal Partner Users">
-                      {partners.map((p) => (
+                    {partners.length === 0 ? (
+                      <option value="">No active Partner-role users found</option>
+                    ) : (
+                      partners.map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.name} ({p.office})
+                          {p.name} ({p.office}{p.practice || p.department ? ` · ${p.practice || p.department}` : ''})
                         </option>
-                      ))}
-                    </optgroup>
-                    {threeETimekeepers.length > 0 && (
-                      <optgroup label="Elite 3E Timekeepers">
-                        {threeETimekeepers.map((tk) => (
-                          <option key={`tk-${tk.timekeeperId}`} value={`3e-tk:${tk.timekeeperId}`}>
-                            {tk.displayName} ({tk.timekeeperId}){tk.officeCode ? ` · ${tk.officeCode}` : ''}
-                          </option>
-                        ))}
-                      </optgroup>
+                      ))
                     )}
                   </select>
                 </div>

@@ -58,6 +58,7 @@ import {
 } from './dbPartnerEa.ts';
 import {
   getActiveDbPool,
+  isPostgresOnlyMode,
   saveLocalRequestsSnapshot,
   saveRequestDb,
   upsertPartyDb,
@@ -143,7 +144,9 @@ function savePrivateFile(
   if (!fullPath.startsWith(PRIVATE_PORTAL_DIR + path.sep)) {
     throw new Error('Invalid file path.');
   }
-  writeEncryptedBufferFileAtomic(fullPath, buf);
+  if (!isPostgresOnlyMode()) {
+    writeEncryptedBufferFileAtomic(fullPath, buf);
+  }
   const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
   return { fileName: safeBase, storagePath: `private://portal/${storedName}`, buffer: buf, sizeBytes: buf.length, sha256 };
 }
@@ -177,6 +180,7 @@ const inMemoryKycDocs = new Map<string, KycDocumentReviewRow>();
 const hydratedRequestDocs = new Set<string>();
 
 function loadLocalKycDocsSnapshot(): void {
+  if (isPostgresOnlyMode()) return;
   try {
     if (!fs.existsSync(KYC_DOCS_SNAPSHOT_PATH)) return;
     const raw = readEncryptedTextFile(KYC_DOCS_SNAPSHOT_PATH);
@@ -194,6 +198,7 @@ function loadLocalKycDocsSnapshot(): void {
 }
 
 function saveLocalKycDocsSnapshot(): void {
+  if (isPostgresOnlyMode()) return;
   try {
     writeEncryptedTextFileAtomic(KYC_DOCS_SNAPSHOT_PATH, JSON.stringify([...inMemoryKycDocs.values()], null, 2));
   } catch (err) {
@@ -237,6 +242,7 @@ function resolvePrivateStorageFile(storageKey?: string): string | null {
 }
 
 function cacheBinaryLocally(doc: KycDocumentReviewRow, buffer: Buffer): void {
+  if (isPostgresOnlyMode()) return;
   try {
     fs.mkdirSync(PRIVATE_PORTAL_DIR, { recursive: true });
     const safeBase = path.basename(doc.fileName || 'document.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -274,12 +280,15 @@ async function listDocsForRequest(request: IntakeRequest): Promise<KycDocumentRe
   const pool = getActiveDbPool();
   const byId = new Map<string, KycDocumentReviewRow>();
 
-  // Hydrate from PostgreSQL table once per request; subsequent role switches read directly from stored cache
-  if (pool && !hydratedRequestDocs.has(request.id)) {
-    const rows = await listKycDocumentReviewsDb(pool, request.id).catch(() => []);
+  // In PostgreSQL-only mode always hydrate directly from PostgreSQL; otherwise hydrate once per request
+  if (pool && (isPostgresOnlyMode() || !hydratedRequestDocs.has(request.id))) {
+    const rows = isPostgresOnlyMode()
+      ? await listKycDocumentReviewsDb(pool, request.id)
+      : await listKycDocumentReviewsDb(pool, request.id).catch(() => []);
     for (const r of rows) {
       const existingMem = inMemoryKycDocs.get(r.id);
       const useDb =
+        isPostgresOnlyMode() ||
         !existingMem ||
         (r.updatedAt || '') >= (existingMem.updatedAt || '');
       const winner = useDb ? r : existingMem;
@@ -290,11 +299,13 @@ async function listDocsForRequest(request: IntakeRequest): Promise<KycDocumentRe
     if (rows.length > 0) saveLocalKycDocsSnapshot();
   }
 
-  for (const mem of inMemoryKycDocs.values()) {
-    if (mem.requestId !== request.id) continue;
-    const prev = byId.get(mem.id);
-    if (!prev || (mem.updatedAt || '') >= (prev.updatedAt || '')) {
-      byId.set(mem.id, mem);
+  if (!isPostgresOnlyMode()) {
+    for (const mem of inMemoryKycDocs.values()) {
+      if (mem.requestId !== request.id) continue;
+      const prev = byId.get(mem.id);
+      if (!prev || (mem.updatedAt || '') >= (prev.updatedAt || '')) {
+        byId.set(mem.id, mem);
+      }
     }
   }
 
@@ -343,12 +354,20 @@ async function listDocsForRequest(request: IntakeRequest): Promise<KycDocumentRe
 }
 
 async function saveDocRecord(doc: KycDocumentReviewRow): Promise<boolean> {
+  const pool = getActiveDbPool();
+  if (!pool) {
+    if (isPostgresOnlyMode()) {
+      throw new Error('PostgreSQL database with RLS is unavailable. Cannot save KYC document metadata.');
+    }
+    inMemoryKycDocs.set(doc.id, doc);
+    hydratedRequestDocs.add(doc.requestId);
+    saveLocalKycDocsSnapshot();
+    return false;
+  }
+  await upsertKycDocumentReviewDb(pool, doc);
   inMemoryKycDocs.set(doc.id, doc);
   hydratedRequestDocs.add(doc.requestId);
   saveLocalKycDocsSnapshot();
-  const pool = getActiveDbPool();
-  if (!pool) return false;
-  await upsertKycDocumentReviewDb(pool, doc);
   return true;
 }
 
@@ -360,7 +379,12 @@ async function saveDocBlob(
   content: Buffer
 ): Promise<void> {
   const pool = getActiveDbPool();
-  if (!pool) return;
+  if (!pool) {
+    if (isPostgresOnlyMode()) {
+      throw new Error('PostgreSQL database with RLS is unavailable. Cannot save KYC document binary.');
+    }
+    return;
+  }
   try {
     await upsertKycDocumentBlobDb(pool, {
       docId,
@@ -371,16 +395,21 @@ async function saveDocBlob(
     });
   } catch (err) {
     console.error('[KYC Blob] Failed to persist document binary to PostgreSQL:', (err as Error).message);
+    if (isPostgresOnlyMode()) {
+      throw new Error(`Failed to store KYC document binary in PostgreSQL: ${(err as Error).message}`);
+    }
   }
 }
 
 async function loadDocumentBinary(doc: KycDocumentReviewRow): Promise<{ buffer: Buffer; contentType: string } | null> {
-  const localPath = resolvePrivateStorageFile(doc.privateStorageKey);
-  if (localPath) {
-    return {
-      buffer: readEncryptedBufferFile(localPath),
-      contentType: doc.mimeType || inferMimeType(doc.fileName),
-    };
+  if (!isPostgresOnlyMode()) {
+    const localPath = resolvePrivateStorageFile(doc.privateStorageKey);
+    if (localPath) {
+      return {
+        buffer: readEncryptedBufferFile(localPath),
+        contentType: doc.mimeType || inferMimeType(doc.fileName),
+      };
+    }
   }
   const pool = getActiveDbPool();
   if (pool) {
@@ -558,6 +587,16 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
     if (isReadOnlyAuditorOnly(user)) {
       return res.status(403).json({ error: 'Read-only auditors cannot upload KYC documents.' });
     }
+    if (isPostgresOnlyMode() && !getActiveDbPool()) {
+      return res.status(503).json({
+        error: 'PostgreSQL database with RLS is required to upload KYC documents but is currently disconnected.',
+        code: 'POSTGRESQL_REQUIRED',
+      });
+    }
+    const prevSofFiles = [...(target.kycRecords[0].sofUploadedFiles ?? [])];
+    const prevUpdatedAt = target.updatedAt;
+    const prevArchiveCode = target.nbiArchiveCode;
+    const prevFolderPath = target.sharePointFolderPath;
     try {
       const saved = savePrivateFile(`sof-${target.id}`, String(req.body?.fileName ?? 'document.pdf'), String(req.body?.contentBase64 ?? ''));
       const mimeType = inferMimeType(saved.fileName);
@@ -659,21 +698,33 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       kyc.sofExtractionSummary = undefined;
       target.updatedAt = nowIso;
       // Persist parent request first so kyc_document_reviews FK succeeds even for newly created requests
-      try {
+      if (isPostgresOnlyMode()) {
         await saveRequestDb(user, target);
-      } catch (err) {
-        console.error('[KYC Upload] Failed to persist request to PostgreSQL:', (err as Error).message);
+      } else {
+        try {
+          await saveRequestDb(user, target);
+        } catch (err) {
+          console.error('[KYC Upload] Failed to persist request to PostgreSQL:', (err as Error).message);
+        }
+        saveLocalRequestsSnapshot(state.requests);
       }
-      saveLocalRequestsSnapshot(state.requests);
 
       let docSavedToDb = false;
-      try {
+      if (isPostgresOnlyMode()) {
         docSavedToDb = await saveDocRecord(docRow);
-      } catch (err) {
-        console.error('[KYC Upload] saveDocRecord failed:', (err as Error).message);
-      }
-      if (docSavedToDb) {
+        if (!docSavedToDb) {
+          throw new Error('PostgreSQL database with RLS is unavailable. Cannot store KYC document metadata.');
+        }
         await saveDocBlob(docId, target.id, mimeType, saved.sizeBytes, saved.buffer);
+      } else {
+        try {
+          docSavedToDb = await saveDocRecord(docRow);
+        } catch (err) {
+          console.error('[KYC Upload] saveDocRecord failed:', (err as Error).message);
+        }
+        if (docSavedToDb) {
+          await saveDocBlob(docId, target.id, mimeType, saved.sizeBytes, saved.buffer);
+        }
       }
 
       await recordAudit(req, user, {
@@ -690,7 +741,13 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
         request: sanitizeRequestForRole(user, target),
       });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      target.kycRecords[0].sofUploadedFiles = prevSofFiles;
+      target.updatedAt = prevUpdatedAt;
+      target.nbiArchiveCode = prevArchiveCode;
+      target.sharePointFolderPath = prevFolderPath;
+      const msg = (err as Error).message || 'Failed to upload KYC document.';
+      const isDbErr = /postgresql|database_url|econnrefused|connection|kyc document (binary|metadata)|rls/i.test(msg);
+      res.status(isDbErr ? 503 : 400).json({ error: msg, code: isDbErr ? 'POSTGRESQL_REQUIRED' : undefined });
     }
   });
 
@@ -1273,6 +1330,7 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
         updatedAt: nowIso,
       }).catch((err) => {
         console.error('[Portal Upload] saveDocRecord failed:', (err as Error).message);
+        if (isPostgresOnlyMode()) throw err;
         return false;
       });
       if (docSavedToDb) {
@@ -3762,10 +3820,19 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       privateStorageKey: path.basename(saved.storagePath.replace(/^private:\/\/portal\//, '')),
       hasLocalPreview: true,
     };
-    inMemoryKycDocs.set(kycDoc.id, kycDoc);
-    saveLocalKycDocsSnapshot();
-    await saveDocBlob(kycDoc.id, target.id, kycDoc.mimeType, kycDoc.sizeBytes, saved.buffer);
-    if (pool) await upsertKycDocumentReviewDb(pool, kycDoc).catch(() => {});
+    if (isPostgresOnlyMode()) {
+      await saveRequestDb(user, target);
+      const savedOk = await saveDocRecord(kycDoc);
+      if (!savedOk) {
+        throw new Error('PostgreSQL database with RLS is unavailable. Cannot store renewal document metadata.');
+      }
+      await saveDocBlob(kycDoc.id, target.id, kycDoc.mimeType, kycDoc.sizeBytes, saved.buffer);
+    } else {
+      inMemoryKycDocs.set(kycDoc.id, kycDoc);
+      saveLocalKycDocsSnapshot();
+      if (pool) await upsertKycDocumentReviewDb(pool, kycDoc).catch(() => {});
+      await saveDocBlob(kycDoc.id, target.id, kycDoc.mimeType, kycDoc.sizeBytes, saved.buffer);
+    }
 
     renewal.uploadedByEaId = isEa ? user.id : renewal.uploadedByEaId;
     renewal.sourceDocId = kycDoc.id;
@@ -3776,7 +3843,13 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
     renewal.status = 'uploaded';
     renewal.rejectionReason = undefined;
     renewal.updatedAt = now;
-    if (pool) await upsertDocumentRenewalRequestDb(pool, renewal).catch(() => {});
+    if (pool) {
+      if (isPostgresOnlyMode()) {
+        await upsertDocumentRenewalRequestDb(pool, renewal);
+      } else {
+        await upsertDocumentRenewalRequestDb(pool, renewal).catch(() => {});
+      }
+    }
 
     await recordAudit(req, user, {
       action: 'DOCUMENT_RENEWAL_UPLOADED',

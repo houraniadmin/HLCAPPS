@@ -1,8 +1,10 @@
 import {
   CheckCircle2,
+  Database,
   Download,
   Info,
   KeyRound,
+  Loader2,
   Lock,
   Plus,
   RefreshCw,
@@ -36,11 +38,25 @@ interface RoleCatalogEntry {
   description: string;
 }
 
+interface DirectoryCandidate {
+  id: string;
+  name: string;
+  email: string;
+  office: string;
+  practice: string;
+  jobTitle?: string;
+  role: Role;
+  roleLabel: string;
+  active: boolean;
+  source: 'local_rbac' | 'entra_mirror' | 'elite3e';
+}
+
 interface UsersGroupsPayload {
   canManage: boolean;
   allowedEmailDomains: string[];
   roleCatalog: RoleCatalogEntry[];
   users: UserPersona[];
+  directoryCandidates?: DirectoryCandidate[];
   groups: SecurityGroup[];
   memberships: UserGroupMembership[];
 }
@@ -152,6 +168,43 @@ export function UserGroupManagementView({
 
   // Group filters & selection
   const [groupTypeFilter, setGroupTypeFilter] = useState<'all' | SecurityGroupType>('all');
+  const [syncingPracticesMode, setSyncingPracticesMode] = useState<'force' | 'delta' | null>(null);
+  const [savedPractices, setSavedPractices] = useState<
+    Array<{
+      practiceCode: string;
+      practiceName: string;
+      sourceSet: string;
+      isActive: boolean;
+      syncedAt: string;
+    }>
+  >([]);
+  const [practicesMeta, setPracticesMeta] = useState<{
+    lastSyncedAt: string | null;
+    lastMode: 'force' | 'delta' | null;
+    source: string | null;
+    dbTable?: string;
+  } | null>(null);
+  const [syncingOfficesMode, setSyncingOfficesMode] = useState<'force' | 'delta' | null>(null);
+  const [savedOffices, setSavedOffices] = useState<
+    Array<{
+      officeCode: string;
+      officeName: string;
+      sourceSet: string;
+      isActive: boolean;
+      syncedAt: string;
+    }>
+  >([]);
+  const [officesMeta, setOfficesMeta] = useState<{
+    lastSyncedAt: string | null;
+    lastMode: 'force' | 'delta' | null;
+    source: string | null;
+    dbTable?: string;
+  } | null>(null);
+  const [mappingFromAd, setMappingFromAd] = useState(false);
+  const [confirmPurgeSeeded, setConfirmPurgeSeeded] = useState(false);
+  const [purgingSynthetic, setPurgingSynthetic] = useState(false);
+  const [confirmPurgeSynthetic, setConfirmPurgeSynthetic] = useState(false);
+  const [purgingSeeded, setPurgingSeeded] = useState(false);
   const [groupSearch, setGroupSearch] = useState('');
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
 
@@ -220,12 +273,50 @@ export function UserGroupManagementView({
     setLoading(true);
     setError(null);
     try {
-      const [res, syncStatus] = await Promise.all([
+      const [res, syncStatus, pracRes, offRes] = await Promise.all([
         apiRequest<UsersGroupsPayload>('/api/admin/users-groups', activeUserId),
         apiRequest<EntraSyncStatus>('/api/admin/entra-sync/status', activeUserId).catch(() => null),
+        apiRequest<{
+          practices: Array<{
+            practiceCode: string;
+            practiceName: string;
+            sourceSet: string;
+            isActive: boolean;
+            syncedAt: string;
+          }>;
+          meta: {
+            lastSyncedAt: string | null;
+            lastMode: 'force' | 'delta' | null;
+            source: string | null;
+          };
+          dbTable: string;
+        }>('/api/admin/groups/3e-practices', activeUserId).catch(() => null),
+        apiRequest<{
+          offices: Array<{
+            officeCode: string;
+            officeName: string;
+            sourceSet: string;
+            isActive: boolean;
+            syncedAt: string;
+          }>;
+          meta: {
+            lastSyncedAt: string | null;
+            lastMode: 'force' | 'delta' | null;
+            source: string | null;
+          };
+          dbTable: string;
+        }>('/api/admin/groups/3e-offices', activeUserId).catch(() => null),
       ]);
       setPayload(res);
       if (syncStatus) setEntraStatus(syncStatus);
+      if (pracRes) {
+        setSavedPractices(pracRes.practices ?? []);
+        setPracticesMeta({ ...pracRes.meta, dbTable: pracRes.dbTable });
+      }
+      if (offRes) {
+        setSavedOffices(offRes.offices ?? []);
+        setOfficesMeta({ ...offRes.meta, dbTable: offRes.dbTable });
+      }
       setSelectedGroupId((prev) =>
         prev && res.groups.some((g) => g.id === prev) ? prev : res.groups[0]?.id ?? null
       );
@@ -320,8 +411,61 @@ export function UserGroupManagementView({
   );
 
   const availableUsersToAdd = useMemo(() => {
-    const existing = new Set(selectedGroupMembers.map((m) => m.userId));
-    return (payload?.users ?? []).filter((u) => !existing.has(u.id));
+    const existingIds = new Set(selectedGroupMembers.map((m) => m.userId));
+    const userById = new Map((payload?.users ?? []).map((u) => [u.id, u]));
+    const existingEmails = new Set<string>();
+    const existingNames = new Set<string>();
+    for (const m of selectedGroupMembers) {
+      const existing = userById.get(m.userId);
+      const em = existing?.email?.trim().toLowerCase();
+      if (em && !em.endsWith('@3e-synced.local')) existingEmails.add(em);
+      const nm = existing?.name?.trim().toLowerCase().replace(/\s+/g, ' ');
+      if (nm) existingNames.add(nm);
+    }
+    const rawCandidates: Array<{
+      id: string;
+      name: string;
+      email: string;
+      source?: 'local_rbac' | 'entra_mirror' | 'elite3e';
+    }> =
+      payload?.directoryCandidates && payload.directoryCandidates.length > 0
+        ? payload.directoryCandidates
+        : (payload?.users ?? []).map((u) => ({
+            id: u.id,
+            name: u.name,
+            email: u.email,
+            source: 'local_rbac' as const,
+          }));
+    const seenIds = new Set<string>();
+    const seenEmails = new Set<string>();
+    const seenRealNames = new Set<string>();
+    const seenSynNames = new Set<string>();
+    // Put real-email users before synthetic/empty-email entries when deduplicating
+    const ordered = [...rawCandidates].sort((a, b) => {
+      const aReal = a.email && !a.email.toLowerCase().endsWith('@3e-synced.local') ? 0 : 1;
+      const bReal = b.email && !b.email.toLowerCase().endsWith('@3e-synced.local') ? 0 : 1;
+      return aReal - bReal;
+    });
+    const out: typeof rawCandidates = [];
+    for (const u of ordered) {
+      if (existingIds.has(u.id) || seenIds.has(u.id)) continue;
+      const em = (u.email || '').trim().toLowerCase();
+      const isSynthetic = em.endsWith('@3e-synced.local');
+      const nm = (u.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (em && !isSynthetic && (existingEmails.has(em) || seenEmails.has(em))) continue;
+      if (isSynthetic || !em) {
+        if (nm && (existingNames.has(nm) || seenRealNames.has(nm) || seenSynNames.has(nm))) continue;
+      }
+      seenIds.add(u.id);
+      if (em && !isSynthetic) {
+        seenEmails.add(em);
+        if (nm) seenRealNames.add(nm);
+      } else if (nm) {
+        seenSynNames.add(nm);
+      }
+      out.push(isSynthetic ? { ...u, email: '', source: 'elite3e' } : u);
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name));
   }, [payload, selectedGroupMembers]);
 
   const kpis = useMemo(() => {
@@ -521,6 +665,117 @@ export function UserGroupManagementView({
     }
   }
 
+  async function handleSync3EPractices(mode: 'force' | 'delta') {
+    setSyncingPracticesMode(mode);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        modeUsed: 'force' | 'delta';
+        source: string;
+        warning?: string | null;
+        dbSaved: boolean;
+        dbTable: string;
+        counts: {
+          totalFound: number;
+          totalSavedInTable: number;
+          created: number;
+          updated: number;
+          skippedExisting: number;
+          totalPracticeGroups: number;
+        };
+      }>('/api/admin/groups/sync-3e-practices', activeUserId, {
+        method: 'POST',
+        body: JSON.stringify({ mode }),
+      });
+      setGroupTypeFilter('practice');
+      await loadDirectory();
+      onRefresh();
+      const warnSuffix = res.warning ? ` Note: ${res.warning}` : '';
+      const modeLabel = res.modeUsed === 'delta' ? 'Delta' : 'Force';
+      setNotice(
+        `${modeLabel} synced ${res.counts.totalFound} practice(s) from Elite 3E (${res.source}): ${res.counts.totalSavedInTable} saved in ${res.dbTable}, ${res.counts.created} group(s) added, ${res.counts.updated} updated, ${res.counts.skippedExisting} unchanged. Saved locally${res.dbSaved ? ' and to PostgreSQL' : ''}.${warnSuffix}`
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSyncingPracticesMode(null);
+    }
+  }
+
+  async function handleSync3EOffices(mode: 'force' | 'delta') {
+    setSyncingOfficesMode(mode);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        modeUsed: 'force' | 'delta';
+        source: string;
+        warning?: string | null;
+        dbSaved: boolean;
+        dbTable: string;
+        counts: {
+          totalFound: number;
+          totalSavedInTable: number;
+          created: number;
+          updated: number;
+          skippedExisting: number;
+          removedOffices?: number;
+          officeMembershipsAdded?: number;
+          totalOfficeGroups: number;
+        };
+      }>('/api/admin/groups/sync-3e-offices', activeUserId, {
+        method: 'POST',
+        body: JSON.stringify({ mode }),
+      });
+      setGroupTypeFilter('office');
+      await loadDirectory();
+      onRefresh();
+      const warnSuffix = res.warning ? ` Note: ${res.warning}` : '';
+      const modeLabel = res.modeUsed === 'delta' ? 'Delta' : 'Force';
+      const removedText = res.counts.removedOffices ? `, ${res.counts.removedOffices} non-3E office(s) removed` : '';
+      const membersText = res.counts.officeMembershipsAdded ? `, +${res.counts.officeMembershipsAdded} member(s) added from 3E/Entra` : '';
+      setNotice(
+        `${modeLabel} synced ${res.counts.totalFound} office(s) from Elite 3E (${res.source}): ${res.counts.totalSavedInTable} saved in ${res.dbTable}, ${res.counts.created} group(s) added, ${res.counts.updated} updated, ${res.counts.skippedExisting} unchanged${removedText}${membersText}. Saved locally${res.dbSaved ? ' and to PostgreSQL' : ''}.${warnSuffix}`
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSyncingOfficesMode(null);
+    }
+  }
+
+  async function handleMapPracticesAndEaFromAd() {
+    setMappingFromAd(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        practiceMembershipsAdded: number;
+        officeMembershipsAdded?: number;
+        eaMembershipsAdded: number;
+        eaRolesGranted: number;
+        usersProvisioned: number;
+        matchedUsersCount: number;
+        dbSaved: boolean;
+      }>('/api/admin/groups/sync-practices-ea-from-ad', activeUserId, {
+        method: 'POST',
+      });
+      await loadDirectory();
+      onRefresh();
+      setNotice(
+        `Mapped from AD & 3E: +${res.practiceMembershipsAdded} practice membership(s) (multi-practice preserved), +${res.officeMembershipsAdded ?? 0} office member(s), +${res.eaMembershipsAdded} Executive Assistant/Assistance group member(s), ${res.eaRolesGranted} EA role(s) assigned${res.usersProvisioned > 0 ? `, ${res.usersProvisioned} user(s) provisioned` : ''}. Saved locally${res.dbSaved ? ' and to PostgreSQL tables' : ''}.`
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setMappingFromAd(false);
+    }
+  }
+
   async function handleDeleteGroup(groupId: string) {
     setBusy(true);
     setError(null);
@@ -671,6 +926,74 @@ export function UserGroupManagementView({
     }
   }
 
+  async function handlePurgeSeededIntakes() {
+    setPurgingSeeded(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        dbSaved: boolean;
+        removedRequests: number;
+        removedWalls: number;
+        removedMlroCases: number;
+        removedRenewals: number;
+        remainingRequests: number;
+        remainingPreview?: Array<{
+          id: string;
+          referenceNumber: string;
+          title: string;
+          requesterId: string;
+          responsiblePartnerId: string;
+        }>;
+      }>('/api/admin/requests/purge-seeded', activeUserId, {
+        method: 'POST',
+      });
+      setConfirmPurgeSeeded(false);
+      await loadDirectory();
+      onRefresh();
+      const preview =
+        res.remainingPreview && res.remainingPreview.length > 0
+          ? ` Remaining: ${res.remainingPreview.map((r) => `${r.id} (${r.referenceNumber} · owner=${r.requesterId} · partner=${r.responsiblePartnerId})`).join(', ')}.`
+          : '';
+      setNotice(
+        `Deleted ${res.removedRequests} seeded/synthetic intake(s) (walls: ${res.removedWalls}, MLRO: ${res.removedMlroCases}, renewals: ${res.removedRenewals}). ${res.remainingRequests} intake(s) remain${res.dbSaved ? ' — PostgreSQL cleaned.' : ' locally.'}${preview}`
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPurgingSeeded(false);
+    }
+  }
+
+  async function handlePurgeSyntheticUsers() {
+    setPurgingSynthetic(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        dbSaved: boolean;
+        removedUsers: number;
+        removedMemberships: number;
+        removedMappings: number;
+        remainingUsers: number;
+      }>('/api/admin/users/purge-synthetic', activeUserId, {
+        method: 'POST',
+      });
+      setConfirmPurgeSynthetic(false);
+      await loadDirectory();
+      onRefresh();
+      setNotice(
+        `Removed ${res.removedUsers} @hourani-synthetic.ae user(s) (memberships: ${res.removedMemberships}, Partner–EA links: ${res.removedMappings}). ${res.remainingUsers} user(s) remain${res.dbSaved ? ' — PostgreSQL cleaned.' : ' locally.'}`
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPurgingSynthetic(false);
+    }
+  }
+
   const canManage = payload?.canManage ?? false;
 
   return (
@@ -721,6 +1044,74 @@ export function UserGroupManagementView({
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
           </button>
+          {canManage && (
+            confirmPurgeSeeded ? (
+              <div className="inline-flex items-center gap-1.5 rounded-md border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-2 py-1">
+                <span className="text-[11px] font-medium text-rose-800 dark:text-rose-200">
+                  Delete seeded req-001..005?
+                </span>
+                <button
+                  type="button"
+                  disabled={purgingSeeded}
+                  onClick={() => void handlePurgeSeededIntakes()}
+                  className="px-2 py-1 text-[11px] font-medium rounded bg-rose-700 text-white hover:bg-rose-800 disabled:opacity-50"
+                >
+                  {purgingSeeded ? 'Deleting...' : 'Confirm'}
+                </button>
+                <button
+                  type="button"
+                  disabled={purgingSeeded}
+                  onClick={() => setConfirmPurgeSeeded(false)}
+                  className="px-2 py-1 text-[11px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmPurgeSeeded(true)}
+                className="px-3 py-2 text-xs font-medium rounded-md border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Seeded Intakes</span>
+              </button>
+            )
+          )}
+          {canManage && (
+            confirmPurgeSynthetic ? (
+              <div className="inline-flex items-center gap-1.5 rounded-md border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-2 py-1">
+                <span className="text-[11px] font-medium text-rose-800 dark:text-rose-200">
+                  Remove all @hourani-synthetic.ae users?
+                </span>
+                <button
+                  type="button"
+                  disabled={purgingSynthetic}
+                  onClick={() => void handlePurgeSyntheticUsers()}
+                  className="px-2 py-1 text-[11px] font-medium rounded bg-rose-700 text-white hover:bg-rose-800 disabled:opacity-50"
+                >
+                  {purgingSynthetic ? 'Removing...' : 'Confirm'}
+                </button>
+                <button
+                  type="button"
+                  disabled={purgingSynthetic}
+                  onClick={() => setConfirmPurgeSynthetic(false)}
+                  className="px-2 py-1 text-[11px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmPurgeSynthetic(true)}
+                className="px-3 py-2 text-xs font-medium rounded-md border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Remove Synthetic Users</span>
+              </button>
+            )
+          )}
           {canManage && subTab === 'users' && (
             <button
               type="button"
@@ -1330,6 +1721,7 @@ export function UserGroupManagementView({
 
       {/* SECURITY & ACCESS GROUPS */}
       {subTab === 'groups' && (
+        <div className="space-y-5">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* Left group list */}
           <div className="lg:col-span-5 space-y-3">
@@ -1343,21 +1735,124 @@ export function UserGroupManagementView({
                 className="w-full pl-8 pr-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
               />
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {(['all', 'security', 'compliance', 'committee', 'practice', 'office', 'ethical_wall'] as const).map((t) => (
-                <button
-                  key={t}
-                  type="button"
-                  onClick={() => setGroupTypeFilter(t)}
-                  className={`px-2.5 py-1 text-[11px] rounded border transition-colors ${
-                    groupTypeFilter === t
-                      ? 'bg-[#1E3A5F] text-white border-[#1E3A5F]'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {t === 'all' ? 'All' : GROUP_TYPE_LABELS[t]}
-                </button>
-              ))}
+            <div className="space-y-2">
+              <div className="flex flex-wrap gap-1.5">
+                {(['all', 'security', 'compliance', 'committee', 'practice', 'office', 'ethical_wall'] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setGroupTypeFilter(t)}
+                    className={`px-2.5 py-1 text-[11px] rounded border transition-colors ${
+                      groupTypeFilter === t
+                        ? 'bg-[#1E3A5F] text-white border-[#1E3A5F]'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {t === 'all' ? 'All' : GROUP_TYPE_LABELS[t]}
+                  </button>
+                ))}
+              </div>
+              {canManage && (
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-2.5 py-2">
+                    <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="font-medium text-slate-800 dark:text-slate-200">3E Practices:</span>{' '}
+                      {savedPractices.length} saved
+                      {practicesMeta?.lastSyncedAt && (
+                        <span className="font-mono text-[10px] text-slate-500">
+                          {' '}· {practicesMeta.lastMode === 'delta' ? 'Delta' : 'Force'} {formatGstDateTime(practicesMeta.lastSyncedAt)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={syncingPracticesMode !== null}
+                        onClick={() => void handleSync3EPractices('delta')}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {syncingPracticesMode === 'delta' ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3 h-3" />
+                        )}
+                        Delta Sync
+                      </button>
+                      <button
+                        type="button"
+                        disabled={syncingPracticesMode !== null}
+                        onClick={() => void handleSync3EPractices('force')}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-[#1E3A5F] bg-[#1E3A5F] text-white hover:bg-[#162C49] disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {syncingPracticesMode === 'force' ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Database className="w-3 h-3" />
+                        )}
+                        Force Sync
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-2.5 py-2">
+                    <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="font-medium text-slate-800 dark:text-slate-200">3E Offices:</span>{' '}
+                      {savedOffices.length} saved
+                      {officesMeta?.lastSyncedAt && (
+                        <span className="font-mono text-[10px] text-slate-500">
+                          {' '}· {officesMeta.lastMode === 'delta' ? 'Delta' : 'Force'} {formatGstDateTime(officesMeta.lastSyncedAt)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={syncingOfficesMode !== null}
+                        onClick={() => void handleSync3EOffices('delta')}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {syncingOfficesMode === 'delta' ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3 h-3" />
+                        )}
+                        Delta Sync
+                      </button>
+                      <button
+                        type="button"
+                        disabled={syncingOfficesMode !== null}
+                        onClick={() => void handleSync3EOffices('force')}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-[#1E3A5F] bg-[#1E3A5F] text-white hover:bg-[#162C49] disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {syncingOfficesMode === 'force' ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Database className="w-3 h-3" />
+                        )}
+                        Force Sync
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-2.5 py-2">
+                    <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="font-medium text-slate-800 dark:text-slate-200">AD &amp; 3E Auto-Map:</span>{' '}
+                      Practices (incl. M&amp;A), Offices (3E/Entra) &amp; EA Group
+                    </div>
+                    <button
+                      type="button"
+                      disabled={mappingFromAd}
+                      onClick={() => void handleMapPracticesAndEaFromAd()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {mappingFromAd ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Users className="w-3 h-3" />
+                      )}
+                      Map Practices &amp; EAs from AD
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
             <div className="space-y-2 max-h-[600px] overflow-y-auto pr-1">
               {filteredGroups.map((g) => {
@@ -1529,12 +2024,24 @@ export function UserGroupManagementView({
                         required
                         className="sm:col-span-5 px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                       >
-                        <option value="">Select user...</option>
-                        {availableUsersToAdd.map((u) => (
-                          <option key={u.id} value={u.id}>
-                            {u.name} ({u.email})
-                          </option>
-                        ))}
+                        <option value="">Select user ({availableUsersToAdd.length} available)...</option>
+                        {availableUsersToAdd.map((u) => {
+                          const displayEmail =
+                            u.email && !u.email.toLowerCase().endsWith('@3e-synced.local')
+                              ? u.email
+                              : '';
+                          const srcTag =
+                            u.source === 'entra_mirror'
+                              ? ' [Entra ID]'
+                              : u.source === 'elite3e' || (u.email && !displayEmail)
+                                ? ' [Elite 3E]'
+                                : '';
+                          return (
+                            <option key={u.id} value={u.id}>
+                              {u.name}{displayEmail ? ` (${displayEmail})` : ''}{srcTag}
+                            </option>
+                          );
+                        })}
                       </select>
                       <select
                         value={addMemberRole}
@@ -1610,6 +2117,159 @@ export function UserGroupManagementView({
               </div>
             )}
           </div>
+        </div>
+
+        {/* Saved Elite 3E Practices table */}
+        {(savedPractices.length > 0 || groupTypeFilter === 'practice') && (
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Database className="w-4 h-4 text-[#1E3A5F] dark:text-sky-400" />
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Saved Elite 3E Practices Table
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Persisted in{' '}
+                    <span className="font-mono text-[10px]">
+                      {practicesMeta?.dbTable ?? 'public.elite3e_practices'}
+                    </span>
+                    {practicesMeta?.lastSyncedAt
+                      ? ` · Last ${practicesMeta.lastMode === 'delta' ? 'delta' : 'force'} sync ${formatGstDateTime(practicesMeta.lastSyncedAt)}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+              <span className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                {savedPractices.length} record{savedPractices.length === 1 ? '' : 's'}
+              </span>
+            </div>
+            {savedPractices.length === 0 ? (
+              <div className="px-4 py-6 text-center text-xs text-slate-400">
+                No Elite 3E practices saved yet. Click <span className="font-medium text-slate-600 dark:text-slate-300">Force Sync</span> above to pull and save all practices.
+              </div>
+            ) : (
+              <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-50 dark:bg-slate-950 text-[11px] text-slate-500 dark:text-slate-400 uppercase tracking-wide border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="px-4 py-2 font-medium">Code</th>
+                      <th className="px-4 py-2 font-medium">Practice Name</th>
+                      <th className="px-4 py-2 font-medium">Source Set</th>
+                      <th className="px-4 py-2 font-medium">Status</th>
+                      <th className="px-4 py-2 font-medium text-right">Last Synced</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {savedPractices.map((p) => (
+                      <tr key={p.practiceCode} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
+                        <td className="px-4 py-2 font-mono text-[11px] text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {p.practiceCode}
+                        </td>
+                        <td className="px-4 py-2 font-medium text-slate-900 dark:text-slate-100">
+                          {p.practiceName}
+                        </td>
+                        <td className="px-4 py-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {p.sourceSet || '—'}
+                        </td>
+                        <td className="px-4 py-2 whitespace-nowrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                              p.isActive
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                                : 'bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
+                            }`}
+                          >
+                            {p.isActive ? 'Active' : 'Inactive'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2 font-mono text-[10px] text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
+                          {p.syncedAt ? formatGstDateTime(p.syncedAt) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Saved Elite 3E Offices table */}
+        {(savedOffices.length > 0 || groupTypeFilter === 'office') && (
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Database className="w-4 h-4 text-[#1E3A5F] dark:text-sky-400" />
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Saved Elite 3E Offices Table
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Persisted in{' '}
+                    <span className="font-mono text-[10px]">
+                      {officesMeta?.dbTable ?? 'public.elite3e_offices'}
+                    </span>
+                    {officesMeta?.lastSyncedAt
+                      ? ` · Last ${officesMeta.lastMode === 'delta' ? 'delta' : 'force'} sync ${formatGstDateTime(officesMeta.lastSyncedAt)}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+              <span className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                {savedOffices.length} record{savedOffices.length === 1 ? '' : 's'}
+              </span>
+            </div>
+            {savedOffices.length === 0 ? (
+              <div className="px-4 py-6 text-center text-xs text-slate-400">
+                No Elite 3E offices saved yet. Click <span className="font-medium text-slate-600 dark:text-slate-300">Force Sync</span> above to pull and save all offices.
+              </div>
+            ) : (
+              <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-50 dark:bg-slate-950 text-[11px] text-slate-500 dark:text-slate-400 uppercase tracking-wide border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="px-4 py-2 font-medium">Code</th>
+                      <th className="px-4 py-2 font-medium">Office Name</th>
+                      <th className="px-4 py-2 font-medium">Source Set</th>
+                      <th className="px-4 py-2 font-medium">Status</th>
+                      <th className="px-4 py-2 font-medium text-right">Last Synced</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {savedOffices.map((o) => (
+                      <tr key={o.officeCode} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
+                        <td className="px-4 py-2 font-mono text-[11px] text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {o.officeCode}
+                        </td>
+                        <td className="px-4 py-2 font-medium text-slate-900 dark:text-slate-100">
+                          {o.officeName}
+                        </td>
+                        <td className="px-4 py-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {o.sourceSet || '—'}
+                        </td>
+                        <td className="px-4 py-2 whitespace-nowrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                              o.isActive
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                                : 'bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
+                            }`}
+                          >
+                            {o.isActive ? 'Active' : 'Inactive'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2 font-mono text-[10px] text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
+                          {o.syncedAt ? formatGstDateTime(o.syncedAt) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
         </div>
       )}
 

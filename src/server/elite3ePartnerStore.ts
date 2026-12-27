@@ -99,7 +99,24 @@ export function mapRawTimekeeperToIncoming(raw: Record<string, unknown>): Incomi
     'SMTPAddress',
     'UserEmail',
   ]);
-  const titleRaw = pickPropCI(raw, ['Title', 'TkprTitle', 'Position', 'JobTitle', 'Category']);
+  const titleRaw = pickPropCI(raw, [
+    'Title',
+    'TkprTitle',
+    'TitleDesc',
+    'TitleDescription',
+    'TimekeeperTitle',
+    'Position',
+    'JobTitle',
+    'Category',
+    'TkprCategory',
+    'TkprCategoryDesc',
+    'CategoryDesc',
+    'TkprType',
+    'TkprTypeDesc',
+    'TimekeeperType',
+    'Rank',
+    'Designation',
+  ]);
   const officeRaw = pickPropCI(raw, ['Office', 'OfficeCode', 'PrimaryOffice', 'NxOffice']);
   const practiceRaw = pickPropCI(raw, ['Practice', 'PracticeGroup', 'Department', 'Section']);
   const activeRaw = pickPropCI(raw, ['IsActive', 'Active']);
@@ -245,12 +262,20 @@ export function merge3EPartnersFromSources(params: {
       const prev = byId.get(existingId)!;
       const mergedSource: Elite3EPartnerRecord['source'] =
         prev.source === origin || prev.source === 'both' ? prev.source : 'both';
+      const cleanIncomingTitle = (incoming.title ?? '').trim();
+      const cleanPrevTitle = (prev.title ?? '').trim();
+      const nextTitle =
+        cleanIncomingTitle && !(cleanIncomingTitle.toLowerCase() === 'lawyer' && cleanPrevTitle && cleanPrevTitle.toLowerCase() !== 'lawyer')
+          ? cleanIncomingTitle
+          : origin === 'timekeeper_api' && cleanPrevTitle.toLowerCase() === 'lawyer'
+          ? null
+          : cleanPrevTitle || null;
       const next: Elite3EPartnerRecord = {
         ...prev,
         timekeeperId: prev.timekeeperId || incoming.timekeeperId || null,
         displayName: incoming.displayName || prev.displayName,
         email: prev.manuallyLinked ? prev.email : incoming.email || prev.email || null,
-        title: incoming.title || prev.title || null,
+        title: nextTitle,
         officeCode: incoming.officeCode || prev.officeCode || null,
         practiceCode: incoming.practiceCode || prev.practiceCode || null,
         isActive: origin === 'timekeeper_api' ? incoming.isActive ?? prev.isActive : prev.isActive,
@@ -288,21 +313,23 @@ export function merge3EPartnersFromSources(params: {
     addedCount++;
   };
 
-  for (const tk of params.apiTimekeepers) {
-    upsertIncoming(tk, 'timekeeper_api');
-  }
+  // Process cached catalog timekeepers first so fresh live API timekeepers always take precedence
   for (const ct of params.catalogTimekeepers ?? []) {
+    const rawTitle = (ct.title ?? '').trim();
     upsertIncoming(
       {
         timekeeperId: ct.timekeeperId,
         displayName: ct.displayName || ct.timekeeperId,
-        title: ct.title || null,
+        title: rawTitle && rawTitle.toLowerCase() !== 'lawyer' ? rawTitle : null,
         officeCode: ct.officeCode || null,
         practiceCode: ct.practiceCode || null,
         isActive: ct.active !== false,
       },
       'timekeeper_api'
     );
+  }
+  for (const tk of params.apiTimekeepers) {
+    upsertIncoming(tk, 'timekeeper_api');
   }
   for (const c of params.listingClients) {
     const pName = (c.partner_name ?? '').trim();
@@ -405,6 +432,92 @@ export function promoteMappingsForLinkedPartner(params: {
   return promoted;
 }
 
+const PARTNER_TITLE_FIELD_KEYS = new Set([
+  'title',
+  'tkprtitle',
+  'tkprdatetitle',
+  'titledesc',
+  'titledescription',
+  'timekeepertitle',
+  'position',
+  'jobtitle',
+  'category',
+  'tkprcategory',
+  'tkprcategorydesc',
+  'categorydesc',
+  'tkprtype',
+  'tkprtypedesc',
+  'timekeepertype',
+  'rank',
+  'designation',
+]);
+
+/**
+ * Returns true only when an Elite 3E timekeeper/partner record carries a title or
+ * category indicating Partner (excluding support roles such as "Assistant to Partner").
+ */
+export function isPartnerTitleOrCategory(
+  partner: Pick<Elite3EPartnerRecord, 'title' | 'rawJson'>
+): boolean {
+  const candidates: string[] = [];
+  if (typeof partner.title === 'string' && partner.title.trim()) {
+    candidates.push(partner.title.trim());
+  }
+  const raw = partner.rawJson ?? {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (!PARTNER_TITLE_FIELD_KEYS.has(key.toLowerCase())) continue;
+    if (typeof val === 'string' && val.trim()) {
+      candidates.push(val.trim());
+    }
+  }
+  if (candidates.length === 0) return false;
+  return candidates.some((text) => {
+    const lower = text.toLowerCase();
+    if (/\b(assistant|ea|secretary|paralegal|coordinator|intern|trainee|clerk)\b/.test(lower)) {
+      return false;
+    }
+    if (/\bpartners?\b/.test(lower)) return true;
+    if (/^(ptr|ptnr|part|ptnrship)$/.test(lower)) return true;
+    return false;
+  });
+}
+
+export function summarizeElite3EPartnerTitles(
+  partners: Array<Pick<Elite3EPartnerRecord, 'title' | 'rawJson' | 'source'>>
+): {
+  titleBreakdown: Array<{ label: string; count: number }>;
+  detectedRawFields: string[];
+} {
+  const counts = new Map<string, number>();
+  const rawKeySet = new Set<string>();
+  for (const p of partners) {
+    const raw = p.rawJson ?? {};
+    for (const k of Object.keys(raw)) {
+      if (k === 'emailSource') continue;
+      if (rawKeySet.size < 40) rawKeySet.add(k);
+    }
+    let label = (p.title ?? '').trim();
+    if (!label) {
+      for (const [k, v] of Object.entries(raw)) {
+        if (PARTNER_TITLE_FIELD_KEYS.has(k.toLowerCase()) && typeof v === 'string' && v.trim()) {
+          label = v.trim();
+          break;
+        }
+      }
+    }
+    const key = label || '(blank)';
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const titleBreakdown = Array.from(counts.entries())
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8);
+  return {
+    titleBreakdown,
+    detectedRawFields: Array.from(rawKeySet).sort(),
+  };
+}
+
 export function matchPartnersToUsersByEmail(params: {
   partners: Elite3EPartnerRecord[];
   users: UserPersona[];
@@ -414,6 +527,7 @@ export function matchPartnersToUsersByEmail(params: {
   matchedPartners: Elite3EPartnerRecord[];
   roleAssignedUsers: Array<{ user: UserPersona; partner: Elite3EPartnerRecord; previousRole: Role }>;
   skippedOverrideUsers: Array<{ user: UserPersona; partner: Elite3EPartnerRecord }>;
+  skippedNonPartnerUsers: Array<{ user: UserPersona; partner: Elite3EPartnerRecord }>;
   promotedMappings: PartnerEaMapping[];
 } {
   const userByEmail = new Map<string, UserPersona>();
@@ -428,6 +542,7 @@ export function matchPartnersToUsersByEmail(params: {
   const matchedPartners: Elite3EPartnerRecord[] = [];
   const roleAssignedUsers: Array<{ user: UserPersona; partner: Elite3EPartnerRecord; previousRole: Role }> = [];
   const skippedOverrideUsers: Array<{ user: UserPersona; partner: Elite3EPartnerRecord }> = [];
+  const skippedNonPartnerUsers: Array<{ user: UserPersona; partner: Elite3EPartnerRecord }> = [];
   const promotedMappings: PartnerEaMapping[] = [];
 
   for (const p of params.partners) {
@@ -454,15 +569,19 @@ export function matchPartnersToUsersByEmail(params: {
     p.updatedAt = nowIso;
     if (!wasLinkedToSame) matchedPartners.push(p);
 
-    const roleRes = ensureResponsiblePartnerRoleOnUser(matchedUser);
-    if (roleRes.changed) {
-      roleAssignedUsers.push({
-        user: matchedUser,
-        partner: p,
-        previousRole: roleRes.previousRole,
-      });
-    } else if (roleRes.skippedDueToOverride) {
-      skippedOverrideUsers.push({ user: matchedUser, partner: p });
+    if (isPartnerTitleOrCategory(p)) {
+      const roleRes = ensureResponsiblePartnerRoleOnUser(matchedUser);
+      if (roleRes.changed) {
+        roleAssignedUsers.push({
+          user: matchedUser,
+          partner: p,
+          previousRole: roleRes.previousRole,
+        });
+      } else if (roleRes.skippedDueToOverride) {
+        skippedOverrideUsers.push({ user: matchedUser, partner: p });
+      }
+    } else {
+      skippedNonPartnerUsers.push({ user: matchedUser, partner: p });
     }
 
     const moved = promoteMappingsForLinkedPartner({
@@ -478,6 +597,7 @@ export function matchPartnersToUsersByEmail(params: {
     matchedPartners,
     roleAssignedUsers,
     skippedOverrideUsers,
+    skippedNonPartnerUsers,
     promotedMappings,
   };
 }

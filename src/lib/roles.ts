@@ -116,10 +116,13 @@ export const EA_TASK_SCOPES: ReadonlyArray<{
 export const VALID_EA_TASK_SCOPES = new Set(EA_TASK_SCOPES.map((s) => s.key));
 
 /**
- * Case-insensitive, trimmed check matching "Executive Assistant" job title.
+ * Case-insensitive check matching "Executive Assistant" / "Executive Assistance" job titles
+ * (including Senior / "to <Partner>" variants).
  */
 export function isExecutiveAssistantJobTitle(jobTitle: string | null | undefined): boolean {
   if (typeof jobTitle !== 'string') return false;
-  return jobTitle.trim().toLowerCase() === 'executive assistant';
+  const normalized = jobTitle.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!normalized) return false;
+  return /\b(executive|exec\.?)\s+(assistant|assistance|asst\.?)\b/i.test(normalized);
 }
 

@@ -180,45 +180,6 @@ export const DEFAULT_SECURITY_GROUPS: Array<Omit<SecurityGroup, 'createdAt' | 'u
     active: true,
     createdBy: 'system',
   },
-  {
-    id: 'grp-office-difc',
-    name: 'Dubai DIFC Office',
-    description: 'Staff assigned to the DIFC jurisdiction office.',
-    groupType: 'office',
-    defaultRole: null,
-    entraGroupObjectId: null,
-    mfaRequired: true,
-    restrictedAccess: false,
-    isSystem: false,
-    active: true,
-    createdBy: 'system',
-  },
-  {
-    id: 'grp-office-adgm',
-    name: 'Abu Dhabi ADGM Office',
-    description: 'Staff assigned to the ADGM jurisdiction office.',
-    groupType: 'office',
-    defaultRole: null,
-    entraGroupObjectId: null,
-    mfaRequired: true,
-    restrictedAccess: false,
-    isSystem: false,
-    active: true,
-    createdBy: 'system',
-  },
-  {
-    id: 'grp-office-ruh',
-    name: 'Riyadh KSA Office',
-    description: 'Staff assigned to the Riyadh jurisdiction office.',
-    groupType: 'office',
-    defaultRole: null,
-    entraGroupObjectId: null,
-    mfaRequired: true,
-    restrictedAccess: false,
-    isSystem: false,
-    active: true,
-    createdBy: 'system',
-  },
 ];
 
 export function mapGroupRow(r: Record<string, unknown>): SecurityGroup {
@@ -283,11 +244,6 @@ export function buildDefaultMemberships(users: UserPersona[]): UserGroupMembersh
     const p = u.practice.toLowerCase();
     if (p.includes('corporate') || p.includes('m&a')) add('grp-prac-corp', u.id, 'member');
     if (p.includes('dispute') || p.includes('arbitration')) add('grp-prac-disp', u.id, 'member');
-
-    const o = u.office.toLowerCase();
-    if (o.includes('difc')) add('grp-office-difc', u.id, 'member');
-    if (o.includes('adgm') || o.includes('abu dhabi')) add('grp-office-adgm', u.id, 'member');
-    if (o.includes('riyadh') || o.includes('ksa')) add('grp-office-ruh', u.id, 'member');
   }
   return out;
 }

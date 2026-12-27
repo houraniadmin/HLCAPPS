@@ -168,6 +168,7 @@ export interface BootstrapPayload {
     hasDatabaseUrl: boolean;
     dbConnected?: boolean;
     dbError?: string | null;
+    postgresOnly?: boolean;
     localTableStore?: {
       active: boolean;
       dir: string;
@@ -195,6 +196,7 @@ export interface BootstrapPayload {
 
 let activeDelegateForUserId: string | undefined;
 let activeAccessToken: string | undefined;
+let authTokenRefresher: (() => Promise<string | null>) | undefined;
 
 export function setActiveDelegateForUserId(delegateForId?: string) {
   activeDelegateForUserId = delegateForId || undefined;
@@ -202,6 +204,10 @@ export function setActiveDelegateForUserId(delegateForId?: string) {
 
 export function setActiveAccessToken(token?: string) {
   activeAccessToken = token || undefined;
+}
+
+export function setAuthTokenRefresher(fn?: () => Promise<string | null>) {
+  authTokenRefresher = fn;
 }
 
 export function getAuthHeaders(userId: string, delegateForUserId?: string): Record<string, string> {
@@ -217,37 +223,84 @@ export function getAuthHeaders(userId: string, delegateForUserId?: string): Reco
 export async function apiRequest<T>(
   path: string,
   userId: string,
-  options?: RequestInit & { delegateForUserId?: string }
+  options?: RequestInit & { delegateForUserId?: string; retryOnHtml?: boolean }
 ): Promise<T> {
-  const res = await fetch(path, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...getAuthHeaders(userId, options?.delegateForUserId),
-      ...(options?.headers ?? {}),
-    },
-  });
-  const contentType = res.headers.get('content-type') || '';
-  const isJson = contentType.includes('application/json');
-  const data = isJson ? await res.json().catch(() => ({})) : await res.text().catch(() => '');
-  if (!res.ok) {
-    const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
-    const err = new Error(
-      (typeof obj.error === 'string' && obj.error) || `Request failed (${res.status})`
-    ) as Error & { status?: number; code?: string; data?: unknown };
-    err.status = res.status;
-    err.code = typeof obj.code === 'string' ? obj.code : undefined;
-    err.data = obj;
-    throw err;
+  // All mutating /api/* routes return JSON; a 2xx HTML body means an upstream proxy/session redirect
+  // intercepted the request before it reached Express, so a single retry is safe across all methods.
+  const canRetryHtml = options?.retryOnHtml !== undefined ? options.retryOnHtml : true;
+  const maxAttempts = canRetryHtml ? 2 : 1;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const res = await fetch(path, {
+      credentials: 'same-origin',
+      redirect: 'follow',
+      ...options,
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        ...getAuthHeaders(userId, options?.delegateForUserId),
+        ...(options?.headers ?? {}),
+      },
+    });
+    const contentType = res.headers.get('content-type') || '';
+    const isJson = contentType.includes('application/json');
+    const data = isJson ? await res.json().catch(() => ({})) : await res.text().catch(() => '');
+    if (!res.ok) {
+      const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+      const err = new Error(
+        (typeof obj.error === 'string' && obj.error) || `Request failed (${res.status})`
+      ) as Error & { status?: number; code?: string; data?: unknown };
+      err.status = res.status;
+      err.code = typeof obj.code === 'string' ? obj.code : undefined;
+      err.data = obj;
+      throw err;
+    }
+    if (!isJson) {
+      const rawText = typeof data === 'string' ? data : '';
+      const rawLower = rawText.toLowerCase();
+      const looksLikeHtml = rawLower.includes('<html') || rawLower.includes('<!doctype');
+      if (looksLikeHtml && attempt < maxAttempts) {
+        if (authTokenRefresher) {
+          try {
+            const refreshed = await authTokenRefresher();
+            if (refreshed) activeAccessToken = refreshed;
+          } catch {
+            // Best-effort token refresh before retrying
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        continue;
+      }
+      const looksLikeGatewayError =
+        rawLower.includes('bad gateway') ||
+        rawLower.includes('gateway timeout') ||
+        rawLower.includes('service unavailable') ||
+        rawLower.includes('502') ||
+        rawLower.includes('504');
+      let finalPath = '';
+      try {
+        finalPath = res.url ? new URL(res.url).pathname : '';
+      } catch {
+        finalPath = '';
+      }
+      const titleMatch = rawText.match(/<title[^>]*>([^<]{1,80})<\/title>/i);
+      const htmlTitle = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
+      const detail = `status=${res.status}${res.redirected ? ` redirected→${finalPath || 'other'}` : ''}${contentType ? ` type=${contentType.split(';')[0]}` : ''}${htmlTitle ? ` title="${htmlTitle}"` : ''}`;
+      const err = new Error(
+        looksLikeGatewayError
+          ? `Gateway timeout or server error from ${path} (${detail}). Try again or check server logs.`
+          : looksLikeHtml
+            ? `Received an unexpected HTML response from ${path} (${detail} — session redirect, timeout, or missing route).`
+            : `Unexpected non-JSON response from ${path} (${detail}).`
+      ) as Error & { status?: number; code?: string };
+      err.status = res.status;
+      throw err;
+    }
+    return data as T;
   }
-  if (!isJson) {
-    const err = new Error(
-      `Unexpected non-JSON response from ${path} (the deployed server may be missing this API route).`
-    ) as Error & { status?: number; code?: string };
-    err.status = res.status;
-    throw err;
-  }
-  return data as T;
+
+  throw new Error(`Unexpected request termination for ${path}.`);
 }
 
 export async function fetchApiBlob(

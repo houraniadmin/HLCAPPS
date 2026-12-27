@@ -1557,6 +1557,339 @@ export async function executeODataPreviewGet(params: {
   }
 }
 
+function escapeODataStringLiteral(val: string): string {
+  return val.replace(/'/g, "''");
+}
+
+function toRecordArray(data: unknown): Array<Record<string, unknown>> {
+  if (!data || typeof data !== 'object') return [];
+  const obj = data as Record<string, unknown>;
+  if (Array.isArray(obj.value)) {
+    return obj.value.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'));
+  }
+  return [];
+}
+
+function pickFieldStr(obj: Record<string, unknown> | null | undefined, keys: string[]): string {
+  if (!obj) return '';
+  for (const key of keys) {
+    if (key in obj) {
+      const v = obj[key];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (typeof v === 'number' && Number.isFinite(v)) return String(v).trim();
+    }
+    const lower = key.toLowerCase();
+    for (const k of Object.keys(obj)) {
+      if (k.toLowerCase() === lower) {
+        const v = obj[k];
+        if (typeof v === 'string' && v.trim()) return v.trim();
+        if (typeof v === 'number' && Number.isFinite(v)) return String(v).trim();
+      }
+    }
+  }
+  return '';
+}
+
+/**
+ * Resolves a full read-only Elite 3E person/timekeeper profile by chaining
+ * Entity -> Timekeeper -> TkprDate (+ Title lookup) -> Site -> Address.
+ */
+export async function lookupElite3EFullPersonProfile(params: {
+  query: string;
+  actorName: string;
+}): Promise<{
+  ok: boolean;
+  status: number;
+  error?: string;
+  query: string;
+  summary: {
+    displayName: string | null;
+    entIndex: number | null;
+    entityType: string | null;
+    loadNumber: string | null;
+    tkprIndex: number | null;
+    timekeeperNumber: string | null;
+    email: string | null;
+    rawTitle: string | null;
+    resolvedTitle: string | null;
+    office: string | null;
+    department: string | null;
+    section: string | null;
+    practiceGroup: string | null;
+    status: string | null;
+  } | null;
+  entity: Record<string, unknown> | null;
+  timekeeper: Record<string, unknown> | null;
+  tkprDate: Record<string, unknown> | null;
+  titleLookup: Record<string, unknown> | null;
+  sites: Array<Record<string, unknown>>;
+  addresses: Array<Record<string, unknown>>;
+  matchesFound: number;
+  steps: Array<{ entitySet: string; filter: string; status: number; rows: number; error?: string }>;
+}> {
+  const rawQuery = (params.query ?? '').trim().slice(0, 100);
+  const steps: Array<{ entitySet: string; filter: string; status: number; rows: number; error?: string }> = [];
+  if (!rawQuery) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Enter a display name, EntIndex, or Timekeeper number (e.g. Chadi Hourani, 0009, 17).',
+      query: '',
+      summary: null,
+      entity: null,
+      timekeeper: null,
+      tkprDate: null,
+      titleLookup: null,
+      sites: [],
+      addresses: [],
+      matchesFound: 0,
+      steps,
+    };
+  }
+
+  const runStep = async (entitySet: string, filter: string, top = 10) => {
+    const res = await executeODataPreviewGet({ entitySet, filter, top, actorName: params.actorName });
+    const rows = res.ok ? toRecordArray(res.data) : [];
+    steps.push({
+      entitySet,
+      filter,
+      status: res.status,
+      rows: rows.length,
+      ...(res.ok ? {} : { error: res.error || res.diagnostic }),
+    });
+    return { res, rows };
+  };
+
+  const escaped = escapeODataStringLiteral(rawQuery);
+  const isDigits = /^\d+$/.test(rawQuery);
+
+  let entityRows: Array<Record<string, unknown>> = [];
+  if (isDigits) {
+    const r1 = await runStep('Entity', `EntIndex eq ${Number(rawQuery)}`, 5);
+    entityRows = r1.rows;
+    if (entityRows.length === 0) {
+      const r2 = await runStep('Entity', `LoadNumber eq '${escaped}'`, 5);
+      entityRows = r2.rows;
+    }
+  }
+  if (entityRows.length === 0) {
+    const r3 = await runStep('Entity', `contains(DisplayName,'${escaped}')`, 5);
+    entityRows = r3.rows;
+  }
+
+  const entity =
+    entityRows.find((e) => pickFieldStr(e, ['LoadSource']).toLowerCase() === 'timekeeper') ??
+    entityRows[0] ??
+    null;
+
+  const entIndexRaw = entity ? pickFieldStr(entity, ['EntIndex']) : '';
+  const entIndex = /^\d+$/.test(entIndexRaw) ? Number(entIndexRaw) : null;
+  const loadNumber = entity ? pickFieldStr(entity, ['LoadNumber']) || null : null;
+
+  // Step 2: Timekeeper
+  let tkRows: Array<Record<string, unknown>> = [];
+  if (entIndex !== null) {
+    tkRows = (await runStep('Timekeeper', `Entity eq ${entIndex}`, 5)).rows;
+  }
+  if (tkRows.length === 0 && (loadNumber || isDigits)) {
+    const tkNum = escapeODataStringLiteral(loadNumber || rawQuery);
+    tkRows = (await runStep('Timekeeper', `Number eq '${tkNum}'`, 5)).rows;
+  }
+  if (tkRows.length === 0 && !isDigits) {
+    tkRows = (await runStep('Timekeeper', `contains(DisplayName,'${escaped}')`, 5)).rows;
+  }
+  const timekeeper = tkRows[0] ?? null;
+
+  const tkprIndexRaw = timekeeper ? pickFieldStr(timekeeper, ['TkprIndex', 'TimekeeperIndex']) : '';
+  const tkprIndex = /^\d+$/.test(tkprIndexRaw) ? Number(tkprIndexRaw) : null;
+  const timekeeperNumber = timekeeper ? pickFieldStr(timekeeper, ['Number', 'TimekeeperID']) || null : null;
+
+  // Step 3: Effective-dated TkprDate + optional Title lookup
+  let tkprDate: Record<string, unknown> | null = null;
+  let titleLookup: Record<string, unknown> | null = null;
+  if (tkprIndex !== null) {
+    let dateRows = (await runStep('TkprDate', `TimekeeperLkUp eq ${tkprIndex}`, 20)).rows;
+    if (dateRows.length === 0) {
+      dateRows = (await runStep('TkprDate', `Timekeeper eq ${tkprIndex}`, 20)).rows;
+    }
+    if (dateRows.length > 0) {
+      dateRows.sort((a, b) => {
+        const am = Date.parse(pickFieldStr(a, ['EffStart'])) || 0;
+        const bm = Date.parse(pickFieldStr(b, ['EffStart'])) || 0;
+        return bm - am;
+      });
+      tkprDate = dateRows[0];
+    }
+  }
+
+  const rawTitle =
+    pickFieldStr(tkprDate, ['Title', 'TkprTitle', 'Position', 'Category', 'TkprCategory', 'TkprType']) ||
+    pickFieldStr(timekeeper, ['Title', 'TkprTitle', 'Position', 'Category', 'TkprCategory', 'TkprType']) ||
+    null;
+
+  // Verified against E3E.OData.AllTypes.Title: Title does NOT have TitleIndex; key is string Code.
+  if (rawTitle) {
+    const titleEsc = escapeODataStringLiteral(rawTitle);
+    let tRows = (await runStep('Title', `Code eq '${titleEsc}'`, 5)).rows;
+    if (tRows.length === 0) {
+      const allT = await runStep('Title', '', 50);
+      tRows = allT.rows.filter(
+        (r) =>
+          pickFieldStr(r, ['Code', 'TitleID', 'ID', 'Id']).toLowerCase() === rawTitle.toLowerCase()
+      );
+    }
+    if (tRows.length > 0) {
+      titleLookup = tRows[0];
+    }
+  }
+
+  // Resolve Office and Department code descriptions (best-effort)
+  const rawOffice =
+    pickFieldStr(tkprDate, ['Office', 'OfficeCode']) ||
+    pickFieldStr(timekeeper, ['Office', 'OfficeCode']) ||
+    null;
+  const rawDept =
+    pickFieldStr(tkprDate, ['Department', 'Dept']) ||
+    pickFieldStr(timekeeper, ['Department']) ||
+    null;
+  let officeName: string | null = rawOffice;
+  let deptName: string | null = rawDept;
+  if (rawOffice) {
+    const oRows = (await runStep('Office', `Code eq '${escapeODataStringLiteral(rawOffice)}'`, 5)).rows;
+    const desc = pickFieldStr(oRows[0], ['Description', 'Name']);
+    if (desc) officeName = `${desc} (${rawOffice})`;
+  }
+  if (rawDept) {
+    const dRows = (await runStep('Department', `Code eq '${escapeODataStringLiteral(rawDept)}'`, 5)).rows;
+    const desc = pickFieldStr(dRows[0], ['Description', 'Name']);
+    if (desc) deptName = `${desc} (${rawDept})`;
+  }
+
+  // Step 4: Email resolution — try Timekeeper.WF_User -> NxBaseUser / NxUser first
+  // (Verified: E3E.OData.AllTypes.Site does NOT have an 'Entity' attribute.)
+  let wfUserEmail: string | null = null;
+  const wfUserId = pickFieldStr(timekeeper, ['WF_User', 'NxUser', 'NxBaseUser']);
+  const isGuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(wfUserId);
+  if (wfUserId && isGuid) {
+    const userCandidates: Array<{ set: string; filter: string }> = [
+      { set: 'NxUser', filter: `NxUserID eq ${wfUserId}` },
+      { set: 'NxBaseUser', filter: `NxBaseUserID eq ${wfUserId}` },
+    ];
+    for (const uc of userCandidates) {
+      const uRows = (await runStep(uc.set, uc.filter, 5)).rows;
+      if (uRows.length > 0) {
+        const candidateEmail = pickFieldStr(uRows[0], ['EmailAddr', 'Email', 'EMail', 'EmailAddress', 'SMTPAddress', 'NetworkAlias']);
+        if (candidateEmail.includes('@')) {
+          wfUserEmail = candidateEmail.toLowerCase();
+          break;
+        }
+      }
+    }
+  }
+
+  // Step 5: Read Entity -> Relates (Relationship) -> Sites -> Email (OData $expand)
+  let sites: Array<Record<string, unknown>> = [];
+  const addresses: Array<Record<string, unknown>> = [];
+  const finalEntIndex =
+    entIndex ??
+    (timekeeper && /^\d+$/.test(pickFieldStr(timekeeper, ['Entity']))
+      ? Number(pickFieldStr(timekeeper, ['Entity']))
+      : null);
+
+  if (finalEntIndex !== null && !wfUserEmail) {
+    try {
+      const cfg = ensureLoaded().get('odata_preview')!;
+      const tokenRes = await acquireIndependentToken(cfg, params.actorName);
+      if (tokenRes.ok) {
+        const base = cfg.baseUrl.replace(/\/+$/, '');
+        const hdrs = buildODataPreviewHeaders(cfg, tokenRes.accessToken, 'application/json');
+        const expandUrl = `${base}/Entity?$filter=${encodeURIComponent(`EntIndex eq ${finalEntIndex}`)}&$expand=Relates&$top=1`;
+        const eResp = await fetchSafe(expandUrl, { method: 'GET', headers: hdrs }, cfg.timeoutMs);
+        captureRateLimitHeader(eResp, cfg.id);
+        let foundRows = 0;
+        if (eResp.ok) {
+          const eJson = (await eResp.json().catch(() => null)) as unknown;
+          const eRows = extractListingArray(eJson).rows;
+          const rels = Array.isArray(eRows[0]?.Relates) ? (eRows[0].Relates as Array<Record<string, unknown>>) : [];
+          for (const rel of rels) {
+            const sList = Array.isArray(rel?.Sites)
+              ? (rel.Sites as Array<Record<string, unknown>>)
+              : Array.isArray(rel?.RelateSites)
+              ? (rel.RelateSites as Array<Record<string, unknown>>)
+              : [];
+            for (const s of sList) {
+              if (s && typeof s === 'object') sites.push(s);
+            }
+          }
+          foundRows = sites.length;
+        }
+        steps.push({
+          entitySet: 'Entity($expand=Relates)',
+          filter: `EntIndex eq ${finalEntIndex}`,
+          status: eResp.status,
+          rows: foundRows,
+          ...(eResp.ok ? {} : { error: `HTTP ${eResp.status}` }),
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  const siteEmail =
+    sites
+      .slice()
+      .sort((a, b) => Number(Boolean(b.IsDefault)) - Number(Boolean(a.IsDefault)))
+      .map((s) => pickFieldStr(s, ['Email', 'EmailAddr', 'EmailAddress', 'EMail']))
+      .find((e) => e.includes('@')) ||
+    null;
+
+  const resolvedTitle =
+    pickFieldStr(titleLookup, ['Description', 'Name']) || rawTitle || null;
+  const email =
+    siteEmail ||
+    wfUserEmail ||
+    addresses
+      .map((a) => pickFieldStr(a, ['Email', 'EmailAddress', 'EMail']))
+      .find((e) => e.includes('@')) ||
+    pickFieldStr(timekeeper, ['Email', 'EmailAddress']) ||
+    null;
+
+  const foundAny = Boolean(entity || timekeeper);
+  return {
+    ok: foundAny,
+    status: foundAny ? 200 : 404,
+    ...(foundAny ? {} : { error: `No Elite 3E Entity or Timekeeper matched "${rawQuery}".` }),
+    query: rawQuery,
+    summary: foundAny
+      ? {
+          displayName: pickFieldStr(entity, ['DisplayName']) || pickFieldStr(timekeeper, ['DisplayName']) || null,
+          entIndex: finalEntIndex,
+          entityType: pickFieldStr(entity, ['EntityType']) || null,
+          loadNumber,
+          tkprIndex,
+          timekeeperNumber,
+          email,
+          rawTitle,
+          resolvedTitle,
+          office: officeName,
+          department: deptName,
+          section: pickFieldStr(tkprDate, ['Section']) || null,
+          practiceGroup: pickFieldStr(tkprDate, ['PracticeGroup', 'Practice']) || pickFieldStr(timekeeper, ['PracticeGroup']) || null,
+          status: pickFieldStr(timekeeper, ['TkprStatus', 'Status']) || null,
+        }
+      : null,
+    entity,
+    timekeeper,
+    tkprDate,
+    titleLookup,
+    sites,
+    addresses,
+    matchesFound: Math.max(entityRows.length, tkRows.length),
+    steps,
+  };
+}
+
 /**
  * Read-only REST API Preview GET helper — requires an explicit documented relative path.
  * Never invents REST endpoints and never performs writes.
@@ -2369,7 +2702,7 @@ export async function syncFromElite3EODataPreview(params: {
       return {
         timekeeperId,
         displayName,
-        title: pickRef(r, ['Title', 'TkprType', 'Position'], 'Lawyer'),
+        title: pickRef(r, ['Title', 'TkprTitle', 'TkprType', 'Position', 'JobTitle', 'Category', 'TkprCategory'], ''),
         officeCode: pickRef(r, ['Office', 'OfficeCode', 'OfficeID'], 'DXB-ON'),
         practiceCode: pickRef(r, ['PracticeGroup', 'Department', 'PracticeCode'], 'GENERAL'),
         active: pickBool(r, ['IsActive', 'Active', 'TkprStatus'], true),
@@ -3775,83 +4108,286 @@ export async function fetchElite3ETimekeepersFromPreview(params: {
           .map(mapRawTimekeeperToIncoming)
           .filter((x): x is IncomingTimekeeperRow => x !== null);
 
-        // PDF p.9–10: Timekeeper exposes Entity (Edm.Int32). When Timekeeper omits direct email,
-        // resolve email via Site (Entity -> Address) -> Address (Email) or direct Entity email.
+        // Resolve emails in one batch via Timekeeper.WF_User -> NxBaseUser / NxUser
+        // (Verified: E3E.OData.AllTypes.Site does NOT expose an 'Entity' attribute.)
         let emailsResolvedViaEntity = 0;
         if (att.protocol === 'odata') {
-          const missingEmailEntityIds = Array.from(
-            new Set(
-              mapped
-                .filter((m) => !m.email)
-                .map((m) => {
-                  const ent = m.rawJson?.Entity ?? m.rawJson?.EntIndex;
-                  const n = typeof ent === 'number' ? ent : typeof ent === 'string' && /^\d+$/.test(ent.trim()) ? Number(ent.trim()) : NaN;
-                  return Number.isInteger(n) && n > 0 ? n : null;
-                })
-                .filter((x): x is number => x !== null)
-            )
-          ).slice(0, 150);
-
-          if (missingEmailEntityIds.length > 0) {
+          const missingEmail = mapped.filter((m) => !m.email);
+          if (missingEmail.length > 0) {
             try {
-              const siteToAddr = new Map<number, number>();
-              const entityToAddr = new Map<number, number>();
-              const addrToEmail = new Map<number, string>();
-              const siteHeaders = buildODataPreviewHeaders(att.cfg, activeAccessToken, 'application/json');
-
-              // Bounded batch reads of Site & Address
-              for (let i = 0; i < missingEmailEntityIds.length; i += 25) {
-                const slice = missingEmailEntityIds.slice(i, i + 25);
-                const filter = slice.map((id) => `Entity eq ${id}`).join(' or ');
-                const sUrl = `${base}/Site?$filter=${encodeURIComponent(filter)}&$select=SiteIndex,Entity,Address,IsDefault&$top=100`;
-                const sResp = await fetchSafe(sUrl, { method: 'GET', headers: siteHeaders }, att.cfg.timeoutMs);
-                captureRateLimitHeader(sResp, att.cfg.id);
-                if (!sResp.ok) continue;
-                const sJson = (await sResp.json().catch(() => null)) as unknown;
-                for (const row of extractListingArray(sJson).rows) {
-                  const entId = Number(row.Entity);
-                  const addrId = Number(row.Address);
-                  const siteId = Number(row.SiteIndex);
-                  if (!Number.isInteger(entId) || !Number.isInteger(addrId) || addrId <= 0) continue;
-                  if (Number.isInteger(siteId)) siteToAddr.set(siteId, addrId);
-                  const isDef = row.IsDefault === true || row.IsDefault === 1;
-                  if (!entityToAddr.has(entId) || isDef) entityToAddr.set(entId, addrId);
-                }
-              }
-
-              const uniqueAddrIds = Array.from(new Set(entityToAddr.values())).slice(0, 150);
-              for (let i = 0; i < uniqueAddrIds.length; i += 25) {
-                const slice = uniqueAddrIds.slice(i, i + 25);
-                const filter = slice.map((id) => `AddrIndex eq ${id}`).join(' or ');
-                const aUrl = `${base}/Address?$filter=${encodeURIComponent(filter)}&$select=AddrIndex,Email&$top=100`;
-                const aResp = await fetchSafe(aUrl, { method: 'GET', headers: siteHeaders }, att.cfg.timeoutMs);
-                captureRateLimitHeader(aResp, att.cfg.id);
-                if (!aResp.ok) continue;
-                const aJson = (await aResp.json().catch(() => null)) as unknown;
-                for (const row of extractListingArray(aJson).rows) {
-                  const addrId = Number(row.AddrIndex);
-                  const rawMail = typeof row.Email === 'string' ? row.Email.trim().toLowerCase() : '';
-                  if (Number.isInteger(addrId) && rawMail.includes('@')) {
-                    addrToEmail.set(addrId, rawMail);
+              const lookupHeaders = buildODataPreviewHeaders(att.cfg, activeAccessToken, 'application/json');
+              const emailByUserGuid = new Map<string, string>();
+              for (const userSet of ['NxUser', 'NxBaseUser']) {
+                try {
+                  let uUrl: string | undefined = `${base}/${userSet}?$top=500`;
+                  let uPages = 0;
+                  while (uUrl && uPages < 4) {
+                    uPages++;
+                    const uResp = await fetchSafe(uUrl, { method: 'GET', headers: lookupHeaders }, att.cfg.timeoutMs);
+                    captureRateLimitHeader(uResp, att.cfg.id);
+                    if (!uResp.ok) break;
+                    const uJson = (await uResp.json().catch(() => null)) as unknown;
+                    const ext = extractListingArray(uJson);
+                    for (const row of ext.rows) {
+                      const mail = pickFieldStr(row, ['EmailAddr', 'Email', 'EMail', 'EmailAddress', 'SMTPAddress', 'NetworkAlias']).toLowerCase();
+                      if (!mail.includes('@')) continue;
+                      for (const idKey of ['NxBaseUserID', 'NxUserID', 'ID', 'Id']) {
+                        const rawId = row[idKey];
+                        if (typeof rawId === 'string' && rawId.trim()) {
+                          emailByUserGuid.set(rawId.trim().toLowerCase(), mail);
+                        }
+                      }
+                    }
+                    if (ext.nextLink) {
+                      try {
+                        const resolved = new URL(ext.nextLink, uUrl);
+                        uUrl = resolved.origin === new URL(base).origin ? resolved.toString() : undefined;
+                      } catch {
+                        uUrl = undefined;
+                      }
+                    } else {
+                      uUrl = undefined;
+                    }
                   }
+                  if (emailByUserGuid.size > 0) break;
+                } catch {
+                  // Try next user entity set
                 }
               }
 
-              for (const m of mapped) {
-                if (m.email) continue;
-                const ent = m.rawJson?.Entity ?? m.rawJson?.EntIndex;
-                const entId = typeof ent === 'number' ? ent : typeof ent === 'string' && /^\d+$/.test(ent.trim()) ? Number(ent.trim()) : NaN;
-                if (!Number.isInteger(entId)) continue;
-                const addrId = entityToAddr.get(entId);
-                const resolvedEmail = addrId !== undefined ? addrToEmail.get(addrId) : undefined;
+              for (const m of missingEmail) {
+                const wfRaw = m.rawJson?.WF_User ?? m.rawJson?.NxUser ?? m.rawJson?.NxBaseUser;
+                const wfKey = typeof wfRaw === 'string' ? wfRaw.trim().toLowerCase() : '';
+                if (!wfKey) continue;
+                const resolvedEmail = emailByUserGuid.get(wfKey);
                 if (resolvedEmail) {
                   m.email = resolvedEmail;
-                  m.rawJson = { ...(m.rawJson ?? {}), emailSource: `Entity:${entId}->Address:${addrId}` };
+                  m.rawJson = { ...(m.rawJson ?? {}), emailSource: `WF_User:${wfKey}` };
                   emailsResolvedViaEntity++;
+                }
+              }
+
+              // Fallback for records still missing email: Entity -> Relates -> Sites -> Email
+              const stillMissing = mapped.filter((m) => !m.email);
+              const missingEntIds = Array.from(
+                new Set(
+                  stillMissing
+                    .map((m) => {
+                      const ent = m.rawJson?.Entity ?? m.rawJson?.EntIndex;
+                      const n =
+                        typeof ent === 'number'
+                          ? ent
+                          : typeof ent === 'string' && /^\d+$/.test(ent.trim())
+                          ? Number(ent.trim())
+                          : NaN;
+                      return Number.isInteger(n) && n > 0 ? n : null;
+                    })
+                    .filter((x): x is number => x !== null)
+                )
+              ).slice(0, 150);
+              if (missingEntIds.length > 0) {
+                const emailByEntId = new Map<number, string>();
+                for (let i = 0; i < missingEntIds.length; i += 20) {
+                  const slice = missingEntIds.slice(i, i + 20);
+                  const filter = slice.map((id) => `EntIndex eq ${id}`).join(' or ');
+                  const eUrl = `${base}/Entity?$filter=${encodeURIComponent(filter)}&$expand=Relates&$top=50`;
+                  const eResp = await fetchSafe(eUrl, { method: 'GET', headers: lookupHeaders }, att.cfg.timeoutMs);
+                  captureRateLimitHeader(eResp, att.cfg.id);
+                  if (!eResp.ok) break;
+                  const eJson = (await eResp.json().catch(() => null)) as unknown;
+                  for (const er of extractListingArray(eJson).rows) {
+                    const entId = Number(er.EntIndex);
+                    if (!Number.isInteger(entId)) continue;
+                    const rels = Array.isArray(er.Relates) ? (er.Relates as Array<Record<string, unknown>>) : [];
+                    const allSites: Array<Record<string, unknown>> = [];
+                    for (const rel of rels) {
+                      const sList = Array.isArray(rel?.Sites) ? (rel.Sites as Array<Record<string, unknown>>) : [];
+                      for (const s of sList) {
+                        if (s && typeof s === 'object') allSites.push(s);
+                      }
+                    }
+                    const foundMail = allSites
+                      .slice()
+                      .sort((a, b) => Number(Boolean(b.IsDefault)) - Number(Boolean(a.IsDefault)))
+                      .map((s) => pickFieldStr(s, ['Email', 'EmailAddr', 'EmailAddress', 'EMail']))
+                      .find((e) => e.includes('@'));
+                    if (foundMail) emailByEntId.set(entId, foundMail.toLowerCase());
+                  }
+                }
+                for (const m of stillMissing) {
+                  const ent = m.rawJson?.Entity ?? m.rawJson?.EntIndex;
+                  const entId =
+                    typeof ent === 'number'
+                      ? ent
+                      : typeof ent === 'string' && /^\d+$/.test(ent.trim())
+                      ? Number(ent.trim())
+                      : NaN;
+                  if (!Number.isInteger(entId)) continue;
+                  const foundMail = emailByEntId.get(entId);
+                  if (foundMail) {
+                    m.email = foundMail;
+                    m.rawJson = { ...(m.rawJson ?? {}), emailSource: `Entity.Relates.Sites:${entId}` };
+                    emailsResolvedViaEntity++;
+                  }
                 }
               }
             } catch {
               // Non-fatal: continue with directly extracted emails
+            }
+          }
+        }
+
+        // Elite 3E stores effective-dated Title, Office, Department/PracticeGroup on TkprDate
+        // rather than directly on Timekeeper. Enrich records missing a real title (best-effort).
+        let titlesResolvedViaTkprDate = 0;
+        if (att.protocol === 'odata') {
+          const needsTitle = mapped.some((m) => !m.title || m.title.toLowerCase() === 'lawyer');
+          if (needsTitle) {
+            try {
+              const tkprDateHeaders = buildODataPreviewHeaders(att.cfg, activeAccessToken, 'application/json');
+              const tkprDateRows: Array<Record<string, unknown>> = [];
+              for (const setName of ['TkprDate', 'TkprDates']) {
+                let dUrl: string | undefined = `${base}/${setName}?$top=500`;
+                let dPages = 0;
+                while (dUrl && dPages < 6) {
+                  dPages++;
+                  const dResp = await fetchSafe(dUrl, { method: 'GET', headers: tkprDateHeaders }, att.cfg.timeoutMs);
+                  captureRateLimitHeader(dResp, att.cfg.id);
+                  if (!dResp.ok) break;
+                  const dJson = (await dResp.json().catch(() => null)) as unknown;
+                  const ext = extractListingArray(dJson);
+                  tkprDateRows.push(...ext.rows);
+                  if (ext.nextLink) {
+                    try {
+                      const resolved = new URL(ext.nextLink, dUrl);
+                      dUrl = resolved.origin === new URL(base).origin ? resolved.toString() : undefined;
+                    } catch {
+                      dUrl = undefined;
+                    }
+                  } else {
+                    dUrl = undefined;
+                  }
+                }
+                if (tkprDateRows.length > 0) break;
+              }
+
+              if (tkprDateRows.length > 0) {
+                // Optional Title lookup table to translate Title codes (e.g. "PTR") -> descriptions ("Partner")
+                const titleDescByKey = new Map<string, string>();
+                try {
+                  const tResp = await fetchSafe(
+                    `${base}/Title?$top=500`,
+                    { method: 'GET', headers: tkprDateHeaders },
+                    att.cfg.timeoutMs
+                  );
+                  captureRateLimitHeader(tResp, att.cfg.id);
+                  if (tResp.ok) {
+                    const tJson = (await tResp.json().catch(() => null)) as unknown;
+                    for (const row of extractListingArray(tJson).rows) {
+                      const desc =
+                        typeof row.Description === 'string' && row.Description.trim()
+                          ? row.Description.trim()
+                          : typeof row.Name === 'string' && row.Name.trim()
+                          ? row.Name.trim()
+                          : '';
+                      if (!desc) continue;
+                      for (const idField of ['Code', 'TitleID', 'ID', 'Id']) {
+                        const rawId = row[idField];
+                        if (rawId !== undefined && rawId !== null && String(rawId).trim()) {
+                          titleDescByKey.set(String(rawId).trim().toLowerCase(), desc);
+                        }
+                      }
+                    }
+                  }
+                } catch {
+                  // Non-fatal: fall back to raw Title value
+                }
+
+                // Optional Office & Department lookups to decode codes ("20" -> "Dubai (HLC)", "00" -> "General")
+                const loadCodeDescMap = async (entitySet: string): Promise<Map<string, string>> => {
+                  const out = new Map<string, string>();
+                  try {
+                    const resp = await fetchSafe(
+                      `${base}/${entitySet}?$top=500`,
+                      { method: 'GET', headers: tkprDateHeaders },
+                      att.cfg.timeoutMs
+                    );
+                    captureRateLimitHeader(resp, att.cfg.id);
+                    if (!resp.ok) return out;
+                    const json = (await resp.json().catch(() => null)) as unknown;
+                    for (const row of extractListingArray(json).rows) {
+                      const code = pickFieldStr(row, ['Code']);
+                      const desc = pickFieldStr(row, ['Description', 'Name']);
+                      if (code && desc) out.set(code.toLowerCase(), desc);
+                    }
+                  } catch {
+                    // Non-fatal
+                  }
+                  return out;
+                };
+                const [officeDescByCode, deptDescByCode] = await Promise.all([
+                  loadCodeDescMap('Office'),
+                  loadCodeDescMap('Department'),
+                ]);
+
+                // Keep the latest effective-dated TkprDate row per timekeeper index
+                const latestByTkpr = new Map<string, { effMs: number; row: Record<string, unknown> }>();
+                for (const row of tkprDateRows) {
+                  const rawLk = row.TimekeeperLkUp ?? row.Timekeeper ?? row.TkprIndex ?? row.TimekeeperIndex;
+                  const tkKey =
+                    rawLk !== undefined && rawLk !== null && String(rawLk).trim()
+                      ? String(rawLk).trim().toLowerCase()
+                      : '';
+                  if (!tkKey) continue;
+                  const effRaw = typeof row.EffStart === 'string' ? row.EffStart : '';
+                  const effMs = effRaw ? Date.parse(effRaw) : 0;
+                  const safeMs = Number.isFinite(effMs) ? effMs : 0;
+                  const prevBest = latestByTkpr.get(tkKey);
+                  if (!prevBest || safeMs >= prevBest.effMs) {
+                    latestByTkpr.set(tkKey, { effMs: safeMs, row });
+                  }
+                }
+
+                const pickStr = (obj: Record<string, unknown>, keys: string[]): string => {
+                  for (const k of keys) {
+                    const v = obj[k];
+                    if (typeof v === 'string' && v.trim()) return v.trim();
+                    if (typeof v === 'number' && Number.isFinite(v)) return String(v).trim();
+                  }
+                  return '';
+                };
+
+                for (const m of mapped) {
+                  const rawIdx = m.rawJson?.TkprIndex ?? m.rawJson?.TimekeeperIndex;
+                  const idxKey =
+                    rawIdx !== undefined && rawIdx !== null && String(rawIdx).trim()
+                      ? String(rawIdx).trim().toLowerCase()
+                      : '';
+                  const numKey = m.timekeeperId ? m.timekeeperId.trim().toLowerCase() : '';
+                  const match = (idxKey && latestByTkpr.get(idxKey)) || (numKey && latestByTkpr.get(numKey));
+                  if (!match) continue;
+                  const dr = match.row;
+                  const rawTitleVal = pickStr(dr, ['Title', 'Title_Desc', 'TkprTitle', 'Position', 'Category', 'TkprCategory', 'TkprType']);
+                  if (rawTitleVal) {
+                    const resolvedTitle = titleDescByKey.get(rawTitleVal.toLowerCase()) || rawTitleVal;
+                    if (!m.title || m.title.toLowerCase() === 'lawyer') {
+                      m.title = resolvedTitle;
+                      titlesResolvedViaTkprDate++;
+                    }
+                    m.rawJson = { ...(m.rawJson ?? {}), tkprDateTitle: resolvedTitle };
+                  }
+                  const off = pickStr(dr, ['Office', 'OfficeCode', 'NxOffice']);
+                  if (off) {
+                    m.officeCode = officeDescByCode.get(off.toLowerCase()) || m.officeCode || off;
+                  }
+                  const dept = pickStr(dr, ['Department', 'PracticeGroup', 'Section', 'Practice']);
+                  if (dept) {
+                    m.practiceCode = deptDescByCode.get(dept.toLowerCase()) || m.practiceCode || dept;
+                  }
+                }
+              }
+            } catch {
+              // Non-fatal: continue with direct Timekeeper fields
             }
           }
         }
@@ -3864,7 +4400,7 @@ export async function fetchElite3ETimekeepersFromPreview(params: {
           ok: true,
           httpStatus: 200,
           durationMs: 0,
-          message: `Fetched ${mapped.length} timekeeper/partner record(s) from ${att.protocol.toUpperCase()} /${normPath}${emailsResolvedViaEntity > 0 ? ` (${emailsResolvedViaEntity} email(s) resolved via Timekeeper.Entity→Site→Address)` : ''}.`,
+          message: `Fetched ${mapped.length} timekeeper/partner record(s) from ${att.protocol.toUpperCase()} /${normPath}${emailsResolvedViaEntity > 0 ? ` (${emailsResolvedViaEntity} email(s) resolved via WF_User→NxBaseUser/NxUser)` : ''}${titlesResolvedViaTkprDate > 0 ? ` (${titlesResolvedViaTkprDate} title(s) resolved via TkprDate)` : ''}.`,
         });
         saveSnapshot();
         return {
@@ -3883,6 +4419,537 @@ export async function fetchElite3ETimekeepersFromPreview(params: {
     endpointUsed: null,
     timekeepers: [],
     warning: lastWarning || 'No timekeepers endpoint responded; merged partners from locally synced 3E clients only.',
+  };
+}
+
+export interface IncomingPracticeRow {
+  practiceCode: string;
+  practiceName: string;
+  isActive: boolean;
+  sourceSet: string;
+  e3ChangedAt?: string | null;
+}
+
+/**
+ * Fetches available Practice Groups (falling back to Department if PracticeGroup
+ * is unavailable) from Elite 3E Preview. Supports both full `force` sync and
+ * watermarked `delta` sync (with automatic fallback to full read on HTTP 400).
+ */
+export async function fetchElite3EPracticesFromPreview(params: {
+  actorName: string;
+  mode?: 'force' | 'delta';
+  watermarkIso?: string | null;
+}): Promise<{
+  ok: boolean;
+  protocolUsed: 'odata' | 'rest' | null;
+  endpointUsed: string | null;
+  practices: IncomingPracticeRow[];
+  modeUsed: 'force' | 'delta';
+  deltaFallbackUsed: boolean;
+  newWatermarkIso: string | null;
+  warning?: string;
+}> {
+  const requestedMode: 'force' | 'delta' = params.mode === 'delta' ? 'delta' : 'force';
+  const rawWmMs = params.watermarkIso ? Date.parse(params.watermarkIso) : NaN;
+  const canDelta = requestedMode === 'delta' && Number.isFinite(rawWmMs);
+  const cushionedWmIso = canDelta ? new Date(Math.max(0, rawWmMs - 60_000)).toISOString() : null;
+
+  const map = ensureLoaded();
+  const odataCfg = map.get('odata_preview');
+  const restCfg = map.get('rest_preview');
+
+  const attempts: Array<{ protocol: 'odata' | 'rest'; cfg: StoredConnectionConfig; candidates: string[] }> = [];
+  if (odataCfg && resolveClientSecret(odataCfg) && resolveEffectiveClientId(odataCfg)) {
+    attempts.push({
+      protocol: 'odata',
+      cfg: odataCfg,
+      candidates: ['PracticeGroup', 'PracticeGroups', 'Practice', 'Practices', 'Department', 'Departments'],
+    });
+  }
+  if (restCfg && resolveClientSecret(restCfg) && resolveEffectiveClientId(restCfg)) {
+    attempts.push({
+      protocol: 'rest',
+      cfg: restCfg,
+      candidates: ['practicegroups', 'practices', 'departments'],
+    });
+  }
+
+  if (attempts.length === 0) {
+    return {
+      ok: false,
+      protocolUsed: null,
+      endpointUsed: null,
+      practices: [],
+      modeUsed: requestedMode,
+      deltaFallbackUsed: false,
+      newWatermarkIso: null,
+      warning: 'Elite 3E Preview OAuth credentials are not configured; checking cached 3E catalog practices only.',
+    };
+  }
+
+  let lastWarning = '';
+  let deltaFallbackUsed = false;
+  let maxWmMs = Number.isFinite(rawWmMs) ? rawWmMs : 0;
+
+  for (const att of attempts) {
+    const tokenRes = await acquireIndependentToken(att.cfg, params.actorName);
+    if (!tokenRes.ok) {
+      lastWarning = `${att.protocol.toUpperCase()} auth failed: ${tokenRes.summary}`;
+      continue;
+    }
+
+    const base = att.cfg.baseUrl.replace(/\/+$/, '');
+    const allFound: IncomingPracticeRow[] = [];
+    const setsUsed: string[] = [];
+    let anyEndpointOk = false;
+
+    for (const candidate of att.candidates) {
+      const normPath = candidate.replace(/^\/+/, '');
+      const filterPlans: Array<{ filter?: string; isDelta: boolean }> =
+        att.protocol === 'odata' && canDelta && cushionedWmIso
+          ? [
+              { filter: `TimeStamp gt ${cushionedWmIso}`, isDelta: true },
+              { filter: undefined, isDelta: false },
+            ]
+          : [{ filter: undefined, isDelta: false }];
+
+      let collected: Array<Record<string, unknown>> = [];
+      let setSucceeded = false;
+
+      for (const plan of filterPlans) {
+        const qp = new URLSearchParams();
+        if (att.protocol === 'odata') {
+          qp.set('$top', '500');
+          if (plan.filter) qp.set('$filter', plan.filter);
+        } else {
+          qp.set('limit', '500');
+        }
+        let nextUrl: string | undefined = `${base}/${normPath}?${qp.toString()}`;
+        const runRows: Array<Record<string, unknown>> = [];
+        let firstOk = false;
+        let hit400 = false;
+        let pages = 0;
+        let activeAccessToken = tokenRes.accessToken;
+        let didRefresh401 = false;
+
+        while (nextUrl && pages < 10) {
+          pages++;
+          try {
+            const reqHeaders =
+              att.protocol === 'odata'
+                ? buildODataPreviewHeaders(att.cfg, activeAccessToken, 'application/json')
+                : {
+                    Authorization: `Bearer ${activeAccessToken}`,
+                    Accept: 'application/json',
+                    ...(att.cfg.instanceId ? { 'X-3E-InstanceId': att.cfg.instanceId } : {}),
+                  };
+            let resp = await fetchSafe(nextUrl, { method: 'GET', headers: reqHeaders }, att.cfg.timeoutMs);
+            captureRateLimitHeader(resp, att.cfg.id);
+            if (resp.status === 401 && !didRefresh401) {
+              didRefresh401 = true;
+              const refreshed = await acquireIndependentToken(att.cfg, params.actorName, { forceRefresh: true });
+              if (refreshed.ok) {
+                activeAccessToken = refreshed.accessToken;
+                const retryHeaders =
+                  att.protocol === 'odata'
+                    ? buildODataPreviewHeaders(att.cfg, activeAccessToken, 'application/json')
+                    : {
+                        ...reqHeaders,
+                        Authorization: `Bearer ${activeAccessToken}`,
+                      };
+                resp = await fetchSafe(nextUrl, { method: 'GET', headers: retryHeaders }, att.cfg.timeoutMs);
+                captureRateLimitHeader(resp, att.cfg.id);
+              }
+            }
+            if (!resp.ok) {
+              if (!firstOk) {
+                lastWarning = `HTTP ${resp.status} on /${normPath}`;
+                if (resp.status === 400 && plan.isDelta) hit400 = true;
+              }
+              break;
+            }
+            firstOk = true;
+            const json = (await resp.json().catch(() => null)) as unknown;
+            const extracted = extractListingArray(json);
+            runRows.push(...extracted.rows);
+            if (extracted.nextLink) {
+              try {
+                const resolved = new URL(extracted.nextLink, nextUrl);
+                nextUrl = resolved.origin === new URL(base).origin ? resolved.toString() : undefined;
+              } catch {
+                nextUrl = undefined;
+              }
+            } else {
+              nextUrl = undefined;
+            }
+          } catch (err) {
+            lastWarning = redactSecrets((err as Error).message, [activeAccessToken]);
+            break;
+          }
+        }
+
+        if (firstOk) {
+          if (!plan.isDelta && canDelta && filterPlans.length > 1) deltaFallbackUsed = true;
+          collected = runRows;
+          setSucceeded = true;
+          break;
+        }
+        if (!hit400) break;
+      }
+
+      if (setSucceeded) {
+        anyEndpointOk = true;
+        setsUsed.push(normPath);
+        for (const row of collected) {
+          const code = pickFieldStr(row, ['Code', 'PracticeCode', 'PracticeGroupCode', 'DeptCode', 'SectionCode', 'ID', 'Id']);
+          const name = pickFieldStr(row, ['Description', 'Name', 'PracticeName', 'PracticeGroupName', 'Title']);
+          if (!code && !name) continue;
+          const activeRaw = row.IsActive ?? row.Active;
+          const isActive =
+            activeRaw === undefined || activeRaw === null || activeRaw === ''
+              ? true
+              : activeRaw === true || activeRaw === 1 || activeRaw === '1' || String(activeRaw).toLowerCase() === 'true';
+          const tsRaw = pickFieldStr(row, ['TimeStamp', 'ModifiedDate', 'LastChanged']);
+          const tsMs = tsRaw ? Date.parse(tsRaw) : NaN;
+          if (Number.isFinite(tsMs) && tsMs > maxWmMs) maxWmMs = tsMs;
+          allFound.push({
+            practiceCode: (code || name).trim(),
+            practiceName: (name || code).trim(),
+            isActive,
+            sourceSet: normPath,
+            e3ChangedAt: Number.isFinite(tsMs) ? new Date(tsMs).toISOString() : null,
+          });
+        }
+        // If a primary PracticeGroup/Practice set succeeded, don't fall back to Department
+        if (/^practice/i.test(normPath) && collected.length >= 0) break;
+      }
+    }
+
+    if (anyEndpointOk) {
+      const deduped = new Map<string, IncomingPracticeRow>();
+      for (const p of allFound) {
+        const key = p.practiceName.toLowerCase();
+        if (!deduped.has(key)) deduped.set(key, p);
+      }
+      const practices = Array.from(deduped.values()).sort((a, b) =>
+        a.practiceName.localeCompare(b.practiceName)
+      );
+      const effectiveMode: 'force' | 'delta' = canDelta && !deltaFallbackUsed ? 'delta' : 'force';
+      appendLog({
+        connectionId: att.cfg.id,
+        actor: params.actorName,
+        action: 'odata_query',
+        stage: 'data_retrieval',
+        ok: true,
+        httpStatus: 200,
+        durationMs: 0,
+        message: `Fetched ${practices.length} practice(s) (${effectiveMode}${deltaFallbackUsed ? ', delta fallback' : ''}) from ${att.protocol.toUpperCase()} /${setsUsed.join(', /')}.`,
+      });
+      saveSnapshot();
+      return {
+        ok: true,
+        protocolUsed: att.protocol,
+        endpointUsed: setsUsed.map((s) => `/${s}`).join(', '),
+        practices,
+        modeUsed: effectiveMode,
+        deltaFallbackUsed,
+        newWatermarkIso: maxWmMs > 0 ? new Date(maxWmMs).toISOString() : new Date().toISOString(),
+        ...(deltaFallbackUsed
+          ? { warning: 'Delta $filter on TimeStamp was not supported; fell back to full read.' }
+          : {}),
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    protocolUsed: null,
+    endpointUsed: null,
+    practices: [],
+    modeUsed: requestedMode,
+    deltaFallbackUsed,
+    newWatermarkIso: null,
+    warning: lastWarning || 'No PracticeGroup/Department endpoint returned rows from Elite 3E.',
+  };
+}
+
+export interface IncomingOfficeRow {
+  officeCode: string;
+  officeName: string;
+  isActive: boolean;
+  sourceSet: string;
+  e3ChangedAt?: string | null;
+}
+
+/**
+ * Fetches Office records (falling back to NxUnit/Location when Office is unavailable)
+ * from Elite 3E Preview. Supports full `force` sync and watermarked `delta` sync
+ * (with automatic fallback to full read on HTTP 400).
+ */
+export async function fetchElite3EOfficesFromPreview(params: {
+  actorName: string;
+  mode?: 'force' | 'delta';
+  watermarkIso?: string | null;
+}): Promise<{
+  ok: boolean;
+  protocolUsed: 'odata' | 'rest' | null;
+  endpointUsed: string | null;
+  offices: IncomingOfficeRow[];
+  modeUsed: 'force' | 'delta';
+  deltaFallbackUsed: boolean;
+  newWatermarkIso: string | null;
+  warning?: string;
+}> {
+  const requestedMode: 'force' | 'delta' = params.mode === 'delta' ? 'delta' : 'force';
+  const rawWmMs = params.watermarkIso ? Date.parse(params.watermarkIso) : NaN;
+  const canDelta = requestedMode === 'delta' && Number.isFinite(rawWmMs);
+  const cushionedWmIso = canDelta ? new Date(Math.max(0, rawWmMs - 60_000)).toISOString() : null;
+
+  const map = ensureLoaded();
+  const odataCfg = map.get('odata_preview');
+  const restCfg = map.get('rest_preview');
+
+  const attempts: Array<{ protocol: 'odata' | 'rest'; cfg: StoredConnectionConfig; candidates: string[] }> = [];
+  if (odataCfg && resolveClientSecret(odataCfg) && resolveEffectiveClientId(odataCfg)) {
+    attempts.push({
+      protocol: 'odata',
+      cfg: odataCfg,
+      candidates: ['Office', 'Offices', 'NxUnit', 'Location'],
+    });
+  }
+  if (restCfg && resolveClientSecret(restCfg) && resolveEffectiveClientId(restCfg)) {
+    attempts.push({
+      protocol: 'rest',
+      cfg: restCfg,
+      candidates: ['offices', 'locations'],
+    });
+  }
+
+  if (attempts.length === 0) {
+    return {
+      ok: false,
+      protocolUsed: null,
+      endpointUsed: null,
+      offices: [],
+      modeUsed: requestedMode,
+      deltaFallbackUsed: false,
+      newWatermarkIso: null,
+      warning: 'Elite 3E Preview OAuth credentials are not configured; checking cached 3E catalog offices only.',
+    };
+  }
+
+  let lastWarning = '';
+  const attemptErrors: string[] = [];
+  let deltaFallbackUsed = false;
+  let maxWmMs = Number.isFinite(rawWmMs) ? rawWmMs : 0;
+
+  for (const att of attempts) {
+    const tokenRes = await acquireIndependentToken(att.cfg, params.actorName);
+    if (!tokenRes.ok) {
+      const msg = `${att.protocol.toUpperCase()} auth failed: ${tokenRes.summary}`;
+      lastWarning = msg;
+      attemptErrors.push(msg);
+      continue;
+    }
+
+    const base = att.cfg.baseUrl.replace(/\/+$/, '');
+    const allFound: IncomingOfficeRow[] = [];
+    const setsUsed: string[] = [];
+    let anyEndpointOk = false;
+
+    for (const candidate of att.candidates) {
+      const normPath = candidate.replace(/^\/+/, '');
+      const filterPlans: Array<{ filter?: string; top?: string; isDelta: boolean }> =
+        att.protocol === 'odata'
+          ? canDelta && cushionedWmIso
+            ? [
+                { filter: `TimeStamp gt ${cushionedWmIso}`, top: '500', isDelta: true },
+                { top: '500', isDelta: false },
+                { isDelta: false },
+              ]
+            : [{ top: '500', isDelta: false }, { isDelta: false }]
+          : [{ top: '500', isDelta: false }];
+
+      let collected: Array<Record<string, unknown>> = [];
+      let setSucceeded = false;
+
+      for (const plan of filterPlans) {
+        const qp = new URLSearchParams();
+        if (att.protocol === 'odata') {
+          if (plan.top) qp.set('$top', plan.top);
+          if (plan.filter) qp.set('$filter', plan.filter);
+        } else {
+          if (plan.top) qp.set('limit', plan.top);
+        }
+        const qs = qp.toString();
+        let nextUrl: string | undefined = qs ? `${base}/${normPath}?${qs}` : `${base}/${normPath}`;
+        const runRows: Array<Record<string, unknown>> = [];
+        let firstOk = false;
+        let hit400 = false;
+        let pages = 0;
+        let activeAccessToken = tokenRes.accessToken;
+        let didRefresh401 = false;
+
+        while (nextUrl && pages < 10) {
+          pages++;
+          try {
+            const reqHeaders =
+              att.protocol === 'odata'
+                ? buildODataPreviewHeaders(att.cfg, activeAccessToken, 'application/json')
+                : {
+                    Authorization: `Bearer ${activeAccessToken}`,
+                    Accept: 'application/json',
+                    ...(att.cfg.instanceId ? { 'X-3E-InstanceId': att.cfg.instanceId } : {}),
+                  };
+            let resp = await fetchSafe(nextUrl, { method: 'GET', headers: reqHeaders }, att.cfg.timeoutMs);
+            captureRateLimitHeader(resp, att.cfg.id);
+            if (resp.status === 401 && !didRefresh401) {
+              didRefresh401 = true;
+              const refreshed = await acquireIndependentToken(att.cfg, params.actorName, { forceRefresh: true });
+              if (refreshed.ok) {
+                activeAccessToken = refreshed.accessToken;
+                const retryHeaders =
+                  att.protocol === 'odata'
+                    ? buildODataPreviewHeaders(att.cfg, activeAccessToken, 'application/json')
+                    : {
+                        ...reqHeaders,
+                        Authorization: `Bearer ${activeAccessToken}`,
+                      };
+                resp = await fetchSafe(nextUrl, { method: 'GET', headers: retryHeaders }, att.cfg.timeoutMs);
+                captureRateLimitHeader(resp, att.cfg.id);
+              }
+            }
+            if (!resp.ok) {
+              if (!firstOk) {
+                const bodySnippet = redactSecrets(
+                  (await resp.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 140),
+                  [activeAccessToken]
+                );
+                const label = `${att.protocol.toUpperCase()} /${normPath}${plan.filter ? ' (delta)' : ''}${plan.top ? '' : ' (no $top)'}: HTTP ${resp.status}${bodySnippet ? ` (${bodySnippet})` : ''}`;
+                lastWarning = label;
+                attemptErrors.push(label);
+                if (resp.status === 400) hit400 = true;
+              }
+              break;
+            }
+            firstOk = true;
+            const json = (await resp.json().catch(() => null)) as unknown;
+            const extracted = extractListingArray(json);
+            runRows.push(...extracted.rows);
+            if (extracted.nextLink) {
+              try {
+                const resolved = new URL(extracted.nextLink, nextUrl);
+                nextUrl = resolved.origin === new URL(base).origin ? resolved.toString() : undefined;
+              } catch {
+                nextUrl = undefined;
+              }
+            } else {
+              nextUrl = undefined;
+            }
+          } catch (err) {
+            const msg = `${att.protocol.toUpperCase()} /${normPath}: ${redactSecrets((err as Error).message, [activeAccessToken])}`;
+            lastWarning = msg;
+            attemptErrors.push(msg);
+            break;
+          }
+        }
+
+        if (firstOk) {
+          if (!plan.isDelta && canDelta && filterPlans.length > 1) deltaFallbackUsed = true;
+          collected = runRows;
+          setSucceeded = true;
+          break;
+        }
+        if (!hit400) break;
+      }
+
+      if (setSucceeded) {
+        let addedFromSet = 0;
+        for (const row of collected) {
+          const code = pickFieldStr(row, ['Code', 'OfficeCode', 'UnitCode', 'LocationCode', 'NxUnit', 'OfficeID', 'ID', 'Id']);
+          const name = pickFieldStr(row, ['Description', 'Name', 'OfficeName', 'UnitName', 'DisplayName', 'Title', 'City']);
+          if (!code && !name) continue;
+          const activeRaw = row.IsActive ?? row.Active;
+          const isActive =
+            activeRaw === undefined || activeRaw === null || activeRaw === ''
+              ? true
+              : activeRaw === true || activeRaw === 1 || activeRaw === '1' || String(activeRaw).toLowerCase() === 'true';
+          const tsRaw = pickFieldStr(row, ['TimeStamp', 'ModifiedDate', 'LastChanged']);
+          const tsMs = tsRaw ? Date.parse(tsRaw) : NaN;
+          if (Number.isFinite(tsMs) && tsMs > maxWmMs) maxWmMs = tsMs;
+          allFound.push({
+            officeCode: (code || name).trim(),
+            officeName: (name || code).trim(),
+            isActive,
+            sourceSet: normPath,
+            e3ChangedAt: Number.isFinite(tsMs) ? new Date(tsMs).toISOString() : null,
+          });
+          addedFromSet++;
+        }
+        if (addedFromSet > 0) {
+          anyEndpointOk = true;
+          setsUsed.push(normPath);
+          if (/^office/i.test(normPath)) break;
+        } else if (collected.length === 0) {
+          attemptErrors.push(`${att.protocol.toUpperCase()} /${normPath}: HTTP 200 (0 rows)`);
+          // Remember valid empty response (e.g., delta returned no updates)
+          if (canDelta && !deltaFallbackUsed && /^office/i.test(normPath)) {
+            anyEndpointOk = true;
+            setsUsed.push(normPath);
+            break;
+          }
+        }
+      }
+    }
+
+    if (anyEndpointOk) {
+      const deduped = new Map<string, IncomingOfficeRow>();
+      for (const o of allFound) {
+        const key = (o.officeCode || o.officeName).toLowerCase();
+        if (!deduped.has(key)) deduped.set(key, o);
+      }
+      const offices = Array.from(deduped.values()).sort((a, b) =>
+        a.officeName.localeCompare(b.officeName)
+      );
+      const effectiveMode: 'force' | 'delta' = canDelta && !deltaFallbackUsed ? 'delta' : 'force';
+      appendLog({
+        connectionId: att.cfg.id,
+        actor: params.actorName,
+        action: 'odata_query',
+        stage: 'data_retrieval',
+        ok: true,
+        httpStatus: 200,
+        durationMs: 0,
+        message: `Fetched ${offices.length} office(s) (${effectiveMode}${deltaFallbackUsed ? ', delta fallback' : ''}) from ${att.protocol.toUpperCase()} /${setsUsed.join(', /')}.`,
+      });
+      saveSnapshot();
+      return {
+        ok: true,
+        protocolUsed: att.protocol,
+        endpointUsed: setsUsed.map((s) => `/${s}`).join(', '),
+        offices,
+        modeUsed: effectiveMode,
+        deltaFallbackUsed,
+        newWatermarkIso: maxWmMs > 0 ? new Date(maxWmMs).toISOString() : new Date().toISOString(),
+        ...(deltaFallbackUsed
+          ? { warning: 'Delta $filter on TimeStamp was not supported; fell back to full read.' }
+          : {}),
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    protocolUsed: null,
+    endpointUsed: null,
+    offices: [],
+    modeUsed: requestedMode,
+    deltaFallbackUsed,
+    newWatermarkIso: null,
+    warning:
+      attemptErrors.length > 0
+        ? attemptErrors.slice(0, 6).join(' | ')
+        : lastWarning || 'No Office/NxUnit endpoint returned rows from Elite 3E.',
   };
 }
 

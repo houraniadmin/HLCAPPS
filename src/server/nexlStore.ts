@@ -462,26 +462,38 @@ export async function hydrateNexlStoreFromDb(pool: Pool | null): Promise<{
         const cp = row.payload as Partial<Record<NexlCollectionName, NexlSyncCheckpoint>>;
         if (cp && typeof cp === 'object') {
           const defaults = defaultCheckpoints();
+          let changed = false;
           for (const k of Object.keys(defaults) as NexlCollectionName[]) {
             const incoming = cp[k];
             if (!incoming) continue;
-            // Prefer completed/newer checkpoint from DB when local disk is empty/idle
-            if (
-              mem.checkpoints[k].status === 'idle' ||
-              (incoming.lastSyncedAt && (!mem.checkpoints[k].lastSyncedAt || incoming.lastSyncedAt > mem.checkpoints[k].lastSyncedAt!))
-            ) {
+            const incomingHasData =
+              incoming.status !== 'idle' ||
+              (incoming.rowsStored ?? 0) > 0 ||
+              Boolean(incoming.lastSyncedAt);
+            if (!incomingHasData) continue;
+            const localIsIdle = mem.checkpoints[k].status === 'idle' && (mem.checkpoints[k].rowsStored ?? 0) === 0;
+            const incomingIsNewer = Boolean(
+              incoming.lastSyncedAt &&
+                (!mem.checkpoints[k].lastSyncedAt || incoming.lastSyncedAt > mem.checkpoints[k].lastSyncedAt!)
+            );
+            if (localIsIdle || incomingIsNewer) {
               mem.checkpoints[k] = { ...defaults[k], ...incoming };
+              changed = true;
             }
           }
-          writeJsonFile(FILE_MAP.checkpoints, mem.checkpoints);
-          restored.push('checkpoints');
+          if (changed) {
+            writeJsonFile(FILE_MAP.checkpoints, mem.checkpoints);
+            restored.push('checkpoints');
+          }
         }
         continue;
       }
       if (name === 'whoKnows') {
         const wk = row.payload as Partial<NexlWhoKnowsState>;
         if (wk && typeof wk === 'object') {
-          if (mem.whoKnows.diagnostics.length === 0 || (wk.lastCheckedAt && wk.lastCheckedAt > (mem.whoKnows.lastCheckedAt ?? ''))) {
+          const hasDiagnostics = Array.isArray(wk.diagnostics) && wk.diagnostics.length > 0;
+          const isNewer = Boolean(wk.lastCheckedAt && wk.lastCheckedAt > (mem.whoKnows.lastCheckedAt ?? ''));
+          if ((mem.whoKnows.diagnostics.length === 0 && hasDiagnostics) || isNewer) {
             mem.whoKnows = {
               ...defaultWhoKnows(),
               ...wk,

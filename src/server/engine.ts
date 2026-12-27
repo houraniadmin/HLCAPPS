@@ -863,7 +863,12 @@ export function canUserAccessRequest(
     request.feeEarnerIds.includes(user.id);
   if (isParticipant) return true;
 
-  if (request.confidentialityLevel === 'standard' && request.practice === user.practice) {
+  if (
+    request.confidentialityLevel === 'standard' &&
+    Boolean(request.practice) &&
+    request.practice === user.practice &&
+    userHasAnyRole(user, ['requester', 'fee_earner', 'responsible_partner'])
+  ) {
     return true;
   }
 

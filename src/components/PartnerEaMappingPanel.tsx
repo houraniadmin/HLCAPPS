@@ -13,7 +13,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, formatGstDateTime } from '../lib/api';
 import { EA_TASK_SCOPES } from '../lib/roles';
 import type { EaTaskScope, PartnerEaMapping } from '../types/domain';
@@ -44,6 +44,9 @@ interface PartnerEaUserSummary {
   practice: string;
   jobTitle?: string;
   role?: string;
+  roleLabel?: string;
+  hasEaRole?: boolean;
+  source?: 'local_rbac' | 'entra_mirror' | 'elite3e';
   active: boolean;
 }
 
@@ -67,8 +70,12 @@ interface PartnerEaPayload {
     lastSyncedAt: string | null;
     lastProtocolUsed: string | null;
     total3EPartners: number;
+    raw3ERecordsTotal?: number;
+    hiddenNonPartnerCount?: number;
     matchedCount: number;
     unlinkedCount: number;
+    titleBreakdown?: Array<{ label: string; count: number }>;
+    detectedRawFields?: string[];
   };
   pendingRenewalsByPair: PendingRenewalPair[];
 }
@@ -104,16 +111,31 @@ export function PartnerEaMappingPanel({
   const [payload, setPayload] = useState<PartnerEaPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncing3E, setSyncing3E] = useState(false);
+  const pollTimerRef = useRef<number | null>(null);
+  const onChangedRef = useRef(onChanged);
+  useEffect(() => {
+    onChangedRef.current = onChanged;
+  }, [onChanged]);
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [showInactive, setShowInactive] = useState(false);
+  const [showAll3ERecords, setShowAll3ERecords] = useState(false);
 
   // Add EA Modal
   const [addPartner, setAddPartner] = useState<UnifiedPartnerSummary | null>(null);
   const [eaSearch, setEaSearch] = useState('');
+  const [showAllUsersForEa, setShowAllUsersForEa] = useState(false);
   const [selectedEaId, setSelectedEaId] = useState('');
   const [isPrimary, setIsPrimary] = useState(false);
   const [scopes, setScopes] = useState<EaTaskScope[]>(['intake_drafting', 'kyc_doc_upload', 'expiry_renewals']);
@@ -146,7 +168,10 @@ export function PartnerEaMappingPanel({
     setError(null);
     try {
       const [res, actRes] = await Promise.all([
-        apiRequest<PartnerEaPayload>('/api/admin/partner-ea-mappings', activeUserId),
+        apiRequest<PartnerEaPayload>(
+          `/api/admin/partner-ea-mappings${showAll3ERecords ? '?includeNonPartners=true' : ''}`,
+          activeUserId
+        ),
         apiRequest<{
           activeTimekeepersByIndex?: Array<{
             timekeeperIndex: number;
@@ -175,7 +200,7 @@ export function PartnerEaMappingPanel({
     } finally {
       setLoading(false);
     }
-  }, [activeUserId]);
+  }, [activeUserId, showAll3ERecords]);
 
   useEffect(() => {
     void loadData();
@@ -183,6 +208,7 @@ export function PartnerEaMappingPanel({
 
   const eaById = useMemo(() => {
     const map = new Map<string, PartnerEaUserSummary>();
+    for (const u of payload?.linkableUsers ?? []) map.set(u.id, u);
     for (const ea of payload?.executiveAssistants ?? []) map.set(ea.id, ea);
     return map;
   }, [payload]);
@@ -231,15 +257,20 @@ export function PartnerEaMappingPanel({
 
   const selectableEas = useMemo(() => {
     const q = eaSearch.trim().toLowerCase();
-    const list = payload?.executiveAssistants ?? [];
+    const list =
+      showAllUsersForEa && payload?.linkableUsers && payload.linkableUsers.length > 0
+        ? payload.linkableUsers
+        : (payload?.executiveAssistants ?? []);
     if (!q) return list;
     return list.filter(
       (ea) =>
         ea.name.toLowerCase().includes(q) ||
         ea.email.toLowerCase().includes(q) ||
-        ea.office.toLowerCase().includes(q)
+        ea.office.toLowerCase().includes(q) ||
+        (ea.jobTitle ?? '').toLowerCase().includes(q) ||
+        (ea.roleLabel ?? '').toLowerCase().includes(q)
     );
-  }, [payload, eaSearch]);
+  }, [payload, eaSearch, showAllUsersForEa]);
 
   const selectableLinkUsers = useMemo(() => {
     const q = linkUserSearch.trim().toLowerCase();
@@ -253,39 +284,133 @@ export function PartnerEaMappingPanel({
     );
   }, [payload, linkUserSearch]);
 
+  type PartnerSyncResponse = {
+    ok: boolean;
+    protocolUsed: string;
+    endpointUsed?: string | null;
+    warning?: string | null;
+    dbSaved: boolean;
+    counts: {
+      total: number;
+      partnerTitleMatches?: number;
+      added: number;
+      updated: number;
+      fromTimekeeperApi: number;
+      matchedByEmail: number;
+      newlyMatched: number;
+      rolesAutoAssigned: number;
+      skippedNonPartners?: number;
+      promotedMappings: number;
+    };
+  };
+
+  const formatPartnerSyncNotice = useCallback((res: PartnerSyncResponse) => {
+    const warnText = res.warning ? ` Note: ${res.warning}` : '';
+    const partnerCountText =
+      typeof res.counts.partnerTitleMatches === 'number'
+        ? ` · ${res.counts.partnerTitleMatches} partner-titled`
+        : '';
+    const skipText =
+      typeof res.counts.skippedNonPartners === 'number' && res.counts.skippedNonPartners > 0
+        ? `, skipped non-partner roles: ${res.counts.skippedNonPartners}`
+        : '';
+    return `Synced ${res.counts.total} 3E record(s) (${res.counts.fromTimekeeperApi} from 3E timekeepers endpoint, ${res.counts.added} new${partnerCountText}). Email-matched: ${res.counts.matchedByEmail}, roles auto-assigned: ${res.counts.rolesAutoAssigned}${skipText}, EA mappings promoted: ${res.counts.promotedMappings}. Saved locally${res.dbSaved ? ' and to PostgreSQL' : ''}.${warnText}`;
+  }, []);
+
+  const pollPartnerSyncStatus = useCallback(async () => {
+    try {
+      const status = await apiRequest<{
+        running: boolean;
+        lastError?: string | null;
+        lastResult?: PartnerSyncResponse | null;
+      }>('/api/admin/elite3e-partners/sync/status', activeUserId, { cache: 'no-store' });
+
+      if (status.running) {
+        setSyncing3E(true);
+        if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = window.setTimeout(() => {
+          void pollPartnerSyncStatus();
+        }, 2500);
+        return;
+      }
+
+      setSyncing3E(false);
+      if (status.lastError) {
+        setError(status.lastError);
+      } else if (status.lastResult) {
+        setNotice(formatPartnerSyncNotice(status.lastResult));
+        await loadData();
+        onChangedRef.current();
+      }
+    } catch {
+      if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = window.setTimeout(() => {
+        void pollPartnerSyncStatus();
+      }, 4000);
+    }
+  }, [activeUserId, formatPartnerSyncNotice, loadData]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const status = await apiRequest<{ running: boolean }>(
+          '/api/admin/elite3e-partners/sync/status',
+          activeUserId,
+          { cache: 'no-store' }
+        );
+        if (!cancelled && status.running) {
+          setSyncing3E(true);
+          if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
+          pollTimerRef.current = window.setTimeout(() => {
+            void pollPartnerSyncStatus();
+          }, 2500);
+        }
+      } catch {
+        // Ignore on initial mount
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeUserId, pollPartnerSyncStatus]);
+
   const handleSync3EPartners = async () => {
     setSyncing3E(true);
     setError(null);
     setNotice(null);
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
     try {
-      const res = await apiRequest<{
-        ok: boolean;
-        protocolUsed: string;
-        endpointUsed?: string | null;
-        warning?: string | null;
-        dbSaved: boolean;
-        counts: {
-          total: number;
-          added: number;
-          updated: number;
-          fromTimekeeperApi: number;
-          matchedByEmail: number;
-          newlyMatched: number;
-          rolesAutoAssigned: number;
-          promotedMappings: number;
-        };
-      }>('/api/admin/elite3e-partners/sync', activeUserId, {
+      const res = await apiRequest<
+        Partial<PartnerSyncResponse> & { accepted?: boolean; alreadyRunning?: boolean }
+      >('/api/admin/elite3e-partners/sync', activeUserId, {
         method: 'POST',
+        body: JSON.stringify({ async: true }),
       });
-      const warnText = res.warning ? ` Note: ${res.warning}` : '';
-      setNotice(
-        `Synced ${res.counts.total} partner(s) (${res.counts.fromTimekeeperApi} from 3E timekeepers endpoint, ${res.counts.added} new). Email-matched: ${res.counts.matchedByEmail}, roles auto-assigned: ${res.counts.rolesAutoAssigned}, EA mappings promoted: ${res.counts.promotedMappings}. Saved locally${res.dbSaved ? ' and to PostgreSQL' : ''}.${warnText}`
-      );
+
+      if (res.accepted) {
+        setNotice(
+          res.alreadyRunning
+            ? 'Partner sync is already running in the background — waiting for results…'
+            : 'Elite 3E Partner Sync started in the background (resolving titles via TkprDate → Title and emails via WF_User). Results will appear automatically.'
+        );
+        pollTimerRef.current = window.setTimeout(() => {
+          void pollPartnerSyncStatus();
+        }, 2000);
+        return;
+      }
+
+      if (res.counts) {
+        setNotice(formatPartnerSyncNotice(res as PartnerSyncResponse));
+      }
       await loadData();
       onChanged();
+      setSyncing3E(false);
     } catch (e) {
       setError((e as Error).message);
-    } finally {
       setSyncing3E(false);
     }
   };
@@ -523,7 +648,11 @@ export function PartnerEaMappingPanel({
               <div className="text-[11px] font-mono text-slate-500">
                 Last 3E Partner Sync: {formatGstDateTime(payload.syncMeta.lastSyncedAt)} ·{' '}
                 {payload.syncMeta.total3EPartners} 3E partner(s) ({payload.syncMeta.matchedCount} matched by email,{' '}
-                {payload.syncMeta.unlinkedCount} unlinked)
+                {payload.syncMeta.unlinkedCount} unlinked
+                {(payload.syncMeta.hiddenNonPartnerCount ?? 0) > 0
+                  ? ` · ${payload.syncMeta.hiddenNonPartnerCount} non-partner record(s) hidden`
+                  : ''}
+                )
               </div>
             )}
           </div>
@@ -572,6 +701,34 @@ export function PartnerEaMappingPanel({
         </div>
       )}
 
+      {payload?.canManage && (payload.syncMeta?.hiddenNonPartnerCount ?? 0) > 0 && !showAll3ERecords && (
+        <div className="rounded border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/25 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <div>
+              <strong>{payload.syncMeta?.hiddenNonPartnerCount}</strong> synced Elite 3E record(s) are hidden because they do not carry a Partner title/category.
+              {(payload.syncMeta?.titleBreakdown?.length ?? 0) > 0 && (
+                <span className="ml-1 font-mono text-[11px] text-amber-800 dark:text-amber-300">
+                  Detected titles:{' '}
+                  {payload.syncMeta!.titleBreakdown!.map((t) => `${t.label}: ${t.count}`).join(' · ')}
+                </span>
+              )}
+            </div>
+            {(payload.syncMeta?.detectedRawFields?.length ?? 0) > 0 && (
+              <div className="font-mono text-[10px] text-amber-800/80 dark:text-amber-300/80">
+                3E fields returned: {payload.syncMeta!.detectedRawFields!.join(', ')}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowAll3ERecords(true)}
+            className="px-2.5 py-1 rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-[11px] font-medium text-amber-900 dark:text-amber-200 hover:bg-amber-100/70 shrink-0"
+          >
+            Inspect all {payload.syncMeta?.raw3ERecordsTotal ?? payload.syncMeta?.hiddenNonPartnerCount} 3E records
+          </button>
+        </div>
+      )}
+
       {/* Filters, Status Tabs & Search */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
@@ -610,15 +767,28 @@ export function PartnerEaMappingPanel({
           </div>
         </div>
 
-        <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={showInactive}
-            onChange={(e) => setShowInactive(e.target.checked)}
-            className="rounded border-slate-300"
-          />
-          Show historical (inactive) mappings
-        </label>
+        <div className="flex flex-wrap items-center gap-4">
+          {payload?.canManage && (payload.syncMeta?.hiddenNonPartnerCount ?? 0) > 0 && (
+            <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer whitespace-nowrap">
+              <input
+                type="checkbox"
+                checked={showAll3ERecords}
+                onChange={(e) => setShowAll3ERecords(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              Include non-partner / untitled 3E records ({payload.syncMeta?.hiddenNonPartnerCount})
+            </label>
+          )}
+          <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={showInactive}
+              onChange={(e) => setShowInactive(e.target.checked)}
+              className="rounded border-slate-300"
+            />
+            Show historical (inactive) mappings
+          </label>
+        </div>
       </div>
 
       {/* Unified Partners Table */}
@@ -844,7 +1014,7 @@ export function PartnerEaMappingPanel({
                 </h3>
                 <p className="text-[11px] text-slate-500">
                   {addPartner.partnerUserId
-                    ? 'Only users in the executive_assistant role can be mapped.'
+                    ? 'Includes EA-role, EA-titled, and optional synced Entra/3E users (grants executive_assistant role on save).'
                     : 'Unlinked 3E partner: mapping saves locally now and auto-links once a matching user email exists.'}
                 </p>
               </div>
@@ -854,16 +1024,29 @@ export function PartnerEaMappingPanel({
             </div>
             <div className="p-4 space-y-4 text-xs">
               <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">
-                  Search &amp; Select Executive Assistant
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="font-medium text-slate-700 dark:text-slate-200">
+                    Search &amp; Select Executive Assistant
+                  </label>
+                  {(payload?.linkableUsers?.length ?? 0) > (payload?.executiveAssistants?.length ?? 0) && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={showAllUsersForEa}
+                        onChange={(e) => setShowAllUsersForEa(e.target.checked)}
+                        className="rounded border-slate-300"
+                      />
+                      Show all firm / synced users ({payload?.linkableUsers?.length ?? 0})
+                    </label>
+                  )}
+                </div>
                 <div className="relative mb-2">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     value={eaSearch}
                     onChange={(e) => setEaSearch(e.target.value)}
-                    placeholder="Filter EAs by name, email, or office…"
+                    placeholder="Filter by name, email, title, or office…"
                     className="w-full pl-8 pr-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                   />
                 </div>
@@ -872,12 +1055,19 @@ export function PartnerEaMappingPanel({
                   onChange={(e) => setSelectedEaId(e.target.value)}
                   className="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                 >
-                  <option value="">Select Executive Assistant…</option>
-                  {selectableEas.map((ea) => (
-                    <option key={ea.id} value={ea.id}>
-                      {ea.name} — {ea.email} ({ea.office})
-                    </option>
-                  ))}
+                  <option value="">Select Executive Assistant ({selectableEas.length} available)…</option>
+                  {selectableEas.map((ea) => {
+                    const tags: string[] = [];
+                    if (ea.source === 'entra_mirror') tags.push('Entra ID');
+                    else if (ea.source === 'elite3e') tags.push('Elite 3E');
+                    if (ea.hasEaRole === false) tags.push('grants EA role');
+                    const tagText = tags.length > 0 ? ` [${tags.join(' · ')}]` : '';
+                    return (
+                      <option key={ea.id} value={ea.id}>
+                        {ea.name}{ea.email ? ` — ${ea.email}` : ''} ({ea.office}){tagText}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 

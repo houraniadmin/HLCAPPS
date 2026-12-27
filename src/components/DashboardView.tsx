@@ -152,22 +152,32 @@ export function DashboardView({ data, onOpenRequest, onOpenNewRequest, onRefresh
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">PostgreSQL RLS & Audit</div>
           <div className="mt-2 flex items-baseline justify-between">
-            <span className={`text-2xl font-semibold font-mono tabular-nums ${data.supabaseConfig?.dbConnected ? 'text-emerald-600 dark:text-emerald-400' : 'text-sky-700 dark:text-sky-400'}`}>
+            <span className={`text-2xl font-semibold font-mono tabular-nums ${
+              data.supabaseConfig?.dbConnected
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : data.supabaseConfig?.postgresOnly
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-sky-700 dark:text-sky-400'
+            }`}>
               {data.supabaseConfig?.dbConnected
                 ? 'RLS Active'
-                : data.supabaseConfig?.localTableStore?.active
-                  ? 'Local Store'
-                  : 'Memory'}
+                : data.supabaseConfig?.postgresOnly
+                  ? 'DB Offline'
+                  : data.supabaseConfig?.localTableStore?.active
+                    ? 'Local Store'
+                    : 'Memory'}
             </span>
             <span className="text-xs text-slate-500 dark:text-slate-400">
               {data.auditVerification.valid ? 'Chain verified' : 'Chain mismatch'}
-              {!data.supabaseConfig?.dbConnected && data.supabaseConfig?.localTableStore?.persistedTablesCount
+              {!data.supabaseConfig?.dbConnected && !data.supabaseConfig?.postgresOnly && data.supabaseConfig?.localTableStore?.persistedTablesCount
                 ? ` · ${data.supabaseConfig.localTableStore.persistedTablesCount} tbl`
                 : ''}
             </span>
           </div>
           <div className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-            {data.reconciliation.reconciled3ECount}/{data.reconciliation.openMattersCount} open matters synced to 3E
+            {!data.supabaseConfig?.dbConnected && data.supabaseConfig?.postgresOnly
+              ? `PostgreSQL required — writes paused${data.supabaseConfig?.dbError ? ` (${data.supabaseConfig.dbError})` : ''}`
+              : `${data.reconciliation.reconciled3ECount}/${data.reconciliation.openMattersCount} open matters synced to 3E`}
           </div>
         </div>
       </div>

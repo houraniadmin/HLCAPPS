@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 /**
@@ -239,31 +240,100 @@ export function readEncryptedBufferFile(filePath: string): Buffer {
   return decryptBufferWithKeys(raw, keys);
 }
 
+let cachedStorageKey: string | null = null;
+let cachedStorageRoot: string | null = null;
+
+function tryEnsureWritableDir(dirPath: string): { ok: true } | { ok: false; error: string } {
+  let probePath: string | null = null;
+  try {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK);
+    probePath = path.join(dirPath, `.write-probe-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(probePath, 'ok', { mode: 0o600 });
+    safeChmod(dirPath, 0o700);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: (err as Error)?.message || String(err) };
+  } finally {
+    if (probePath) {
+      try {
+        if (fs.existsSync(probePath)) fs.unlinkSync(probePath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+}
+
 /**
  * Resolves the persistent root directory for encrypted runtime state.
+ * Probes writability once per process and falls back safely if a candidate
+ * throws EACCES/EPERM/EROFS (e.g., restricted `/home/data` on Azure App Service).
+ *
  * Priority:
  *  1. Explicit `PRIVATE_STORAGE_DIR` environment variable
- *  2. Azure App Service persistent `/home/data/.private-storage` (survives Git/ZIP redeploys)
+ *  2. Azure App Service persistent dirs outside `wwwroot`:
+ *     `/home/data/.private-storage`, `/home/site/.private-storage`, `/home/.private-storage`
  *  3. Local `<cwd>/.private-storage` (AI Studio / local dev)
+ *  4. OS temp dir `<tmpdir>/hlc-private-storage` (last-resort writable fallback)
  */
 export function resolvePrivateStorageRoot(): string {
   const custom = cleanEnv(process.env.PRIVATE_STORAGE_DIR);
-  if (custom) {
-    return path.resolve(custom);
+  const siteName = cleanEnv(process.env.WEBSITE_SITE_NAME);
+  const instanceId = cleanEnv(process.env.WEBSITE_INSTANCE_ID);
+  const cacheKey = `${custom}|${siteName}|${instanceId}|${process.cwd()}`;
+
+  if (cachedStorageRoot && cachedStorageKey === cacheKey) {
+    return cachedStorageRoot;
   }
-  const isAzureAppService = Boolean(
-    cleanEnv(process.env.WEBSITE_SITE_NAME) || cleanEnv(process.env.WEBSITE_INSTANCE_ID)
-  );
+
+  const candidates: string[] = [];
+  const addUnique = (p: string) => {
+    const resolved = path.resolve(p);
+    if (!candidates.includes(resolved)) candidates.push(resolved);
+  };
+
+  if (custom) {
+    addUnique(custom);
+  }
+
+  const isAzureAppService = Boolean(siteName || instanceId);
   if (isAzureAppService) {
     try {
       if (fs.existsSync('/home')) {
-        return path.resolve('/home', 'data', '.private-storage');
+        addUnique(path.join('/home', 'data', '.private-storage'));
+        if (fs.existsSync('/home/site')) {
+          addUnique(path.join('/home', 'site', '.private-storage'));
+        }
+        addUnique(path.join('/home', '.private-storage'));
       }
     } catch {
-      // Fall through to cwd fallback
+      // Ignore stat errors and fall through to cwd / tmpdir
     }
   }
-  return path.resolve(process.cwd(), '.private-storage');
+
+  addUnique(path.join(process.cwd(), '.private-storage'));
+  addUnique(path.join(os.tmpdir(), 'hlc-private-storage'));
+
+  let chosen = candidates[candidates.length - 1];
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    const check = tryEnsureWritableDir(candidate);
+    if (check.ok) {
+      chosen = candidate;
+      if (i > 0) {
+        console.warn(`[cryptoVault] Using fallback private storage directory: ${chosen}`);
+      }
+      break;
+    }
+    console.warn(
+      `[cryptoVault] Storage directory "${candidate}" is not writable (${check.error}); trying fallback.`
+    );
+  }
+
+  cachedStorageKey = cacheKey;
+  cachedStorageRoot = chosen;
+  return chosen;
 }
 
 /**

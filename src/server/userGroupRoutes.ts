@@ -21,6 +21,7 @@ import type {
   UserGroupMembership,
   UserPersona,
 } from '../types/domain.ts';
+import { redactAllSecrets } from './cryptoVault.ts';
 import { getActiveDbPool } from './db.ts';
 import {
   DEFAULT_SECURITY_GROUPS,
@@ -54,9 +55,14 @@ import {
   upsertPartnerEaMappingDb,
 } from './dbPartnerEa.ts';
 import { getListingStoreSnapshot } from './elite3eListingStore.ts';
-import { fetchElite3ETimekeepersFromPreview } from './elite3eManager.ts';
+import {
+  fetchElite3EOfficesFromPreview,
+  fetchElite3EPracticesFromPreview,
+  fetchElite3ETimekeepersFromPreview,
+} from './elite3eManager.ts';
 import {
   ensureResponsiblePartnerRoleOnUser,
+  isPartnerTitleOrCategory,
   loadLocalElite3EPartnersSnapshot,
   matchPartnersToUsersByEmail,
   merge3EPartnersFromSources,
@@ -65,8 +71,24 @@ import {
   saveElite3EPartnersDb,
   saveLocalElite3EPartnersSnapshot,
   saveLocalPartnerEaMappingsSnapshot,
+  summarizeElite3EPartnerTitles,
   upsertElite3EPartnerDb,
 } from './elite3ePartnerStore.ts';
+import {
+  loadElite3EPracticesDb,
+  loadLocalElite3EPracticesSnapshot,
+  mergePracticesRecords,
+  saveElite3EPracticesDb,
+  saveLocalElite3EPracticesSnapshot,
+} from './elite3ePracticeStore.ts';
+import {
+  loadElite3EOfficesDb,
+  loadLocalElite3EOfficesSnapshot,
+  mergeOfficesRecords,
+  replaceElite3EOfficesDb,
+  saveElite3EOfficesDb,
+  saveLocalElite3EOfficesSnapshot,
+} from './elite3eOfficeStore.ts';
 import type { ThreeESyncResponse } from '../../supabase/functions/integration-3e-sync/index.ts';
 
 const USER_GROUP_READ_ROLES = new Set<Role>([
@@ -155,17 +177,381 @@ export function registerUserGroupRoutes(
     return user;
   }
 
-  app.get('/api/admin/users-groups', (req: Request, res: Response) => {
+  type DirectoryCandidate = {
+    id: string;
+    name: string;
+    email: string;
+    office: string;
+    practice: string;
+    jobTitle: string;
+    role: Role;
+    roleLabel: string;
+    hasEaRole: boolean;
+    active: boolean;
+    source: 'local_rbac' | 'entra_mirror' | 'elite3e';
+  };
+
+  function normalizePersonNameKey(name: string | null | undefined): string {
+    return (name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+
+  function isSynthetic3EEmail(email: string | null | undefined): boolean {
+    return (email || '').trim().toLowerCase().endsWith('@3e-synced.local');
+  }
+
+  function isHouraniSyntheticEmail(email: string | null | undefined): boolean {
+    return (email || '').trim().toLowerCase().endsWith('@hourani-synthetic.ae');
+  }
+
+  function compute3EUserId(partnerId: string): string {
+    return `usr-3e-${crypto.createHash('sha256').update(partnerId).digest('hex').slice(0, 12)}`;
+  }
+
+  function computeEntraUserId(entraObjectId: string): string {
+    return `usr-entra-${crypto.createHash('sha256').update(entraObjectId.toLowerCase()).digest('hex').slice(0, 12)}`;
+  }
+
+  /**
+   * Removes duplicate UserPersona entries from state.personas (preferring real non-synthetic
+   * emails over @3e-synced.local placeholders) and re-points any group memberships onto the
+   * canonical user id. Returns the list of removed duplicate user IDs.
+   */
+  function deduplicatePersonasInMemory(): { removedIds: string[]; remappedIds: Map<string, string> } {
+    const keptById = new Map<string, UserPersona>();
+    const keptByRealEmail = new Map<string, UserPersona>();
+    const keptBySyntheticEmail = new Map<string, UserPersona>();
+    const remappedIds = new Map<string, string>();
+    const removedIds: string[] = [];
+    const nextPersonas: UserPersona[] = [];
+
+    // Sort so non-synthetic (real RBAC / Entra) accounts always win over @3e-synced.local placeholders
+    const ordered = [...state.personas].sort((a, b) => {
+      const aSyn = isSynthetic3EEmail(a.email) ? 1 : 0;
+      const bSyn = isSynthetic3EEmail(b.email) ? 1 : 0;
+      return aSyn - bSyn;
+    });
+
+    for (const u of ordered) {
+      const emailLow = (u.email || '').trim().toLowerCase();
+      if (isHouraniSyntheticEmail(emailLow)) {
+        removedIds.push(u.id);
+        continue;
+      }
+      const synthetic = isSynthetic3EEmail(emailLow);
+      const dupById = keptById.get(u.id);
+      if (dupById) {
+        removedIds.push(u.id);
+        continue;
+      }
+      const dupByEmail = emailLow
+        ? synthetic
+          ? keptBySyntheticEmail.get(emailLow)
+          : keptByRealEmail.get(emailLow)
+        : undefined;
+      if (dupByEmail) {
+        remappedIds.set(u.id, dupByEmail.id);
+        removedIds.push(u.id);
+        continue;
+      }
+      keptById.set(u.id, u);
+      if (emailLow) {
+        if (synthetic) keptBySyntheticEmail.set(emailLow, u);
+        else keptByRealEmail.set(emailLow, u);
+      }
+      nextPersonas.push(u);
+    }
+
+    if (removedIds.length > 0) {
+      state.personas.length = 0;
+      state.personas.push(...nextPersonas);
+
+      if (remappedIds.size > 0) {
+        const seenMemberKey = new Set<string>();
+        const nextMemberships: UserGroupMembership[] = [];
+        for (const m of state.userGroupMemberships) {
+          const targetUserId = remappedIds.get(m.userId) ?? m.userId;
+          const key = `${m.groupId}::${targetUserId}`;
+          if (seenMemberKey.has(key)) continue;
+          seenMemberKey.add(key);
+          nextMemberships.push(targetUserId === m.userId ? m : { ...m, userId: targetUserId });
+        }
+        state.userGroupMemberships.length = 0;
+        state.userGroupMemberships.push(...nextMemberships);
+      }
+    }
+
+    return { removedIds, remappedIds };
+  }
+
+  async function buildDirectoryCandidates(): Promise<DirectoryCandidate[]> {
+    deduplicatePersonasInMemory();
+    const out: DirectoryCandidate[] = [];
+    const seenEmails = new Set<string>();
+    const seenIds = new Set<string>();
+    const seenRealNames = new Set<string>();
+    const seenAnyNames = new Set<string>();
+
+    const pool = getActiveDbPool();
+    const entraSnaps = pool ? await loadEntraSyncedSnapshotsDb(pool).catch(() => null) : null;
+    const entraRealNames = new Set<string>();
+    if (entraSnaps) {
+      for (const snap of entraSnaps.values()) {
+        if (!snap.accountEnabled) continue;
+        const nameKey = normalizePersonNameKey(snap.displayName);
+        if (nameKey && snap.email && !isSynthetic3EEmail(snap.email)) {
+          entraRealNames.add(nameKey);
+        }
+      }
+    }
+
+    // 1. Local RBAC / real non-synthetic accounts first
+    const orderedPersonas = [...state.personas].sort((a, b) => {
+      const aSyn = isSynthetic3EEmail(a.email) ? 1 : 0;
+      const bSyn = isSynthetic3EEmail(b.email) ? 1 : 0;
+      return aSyn - bSyn;
+    });
+
+    for (const u of orderedPersonas) {
+      const emailKey = (u.email || '').trim().toLowerCase();
+      if (isHouraniSyntheticEmail(emailKey)) continue;
+      const synthetic = isSynthetic3EEmail(emailKey);
+      const nameKey = normalizePersonNameKey(u.name);
+      if (seenIds.has(u.id)) continue;
+      if (emailKey && seenEmails.has(emailKey)) continue;
+      // Hide synthetic @3e-synced.local rows if a real RBAC or Entra user shares the exact same name
+      if (synthetic && nameKey && (seenRealNames.has(nameKey) || entraRealNames.has(nameKey))) continue;
+      // Collapse duplicate synthetic rows sharing the same display name
+      if (synthetic && nameKey && seenAnyNames.has(nameKey)) continue;
+
+      seenIds.add(u.id);
+      if (emailKey) seenEmails.add(emailKey);
+      if (nameKey) {
+        seenAnyNames.add(nameKey);
+        if (!synthetic) seenRealNames.add(nameKey);
+      }
+      out.push({
+        id: u.id,
+        name: u.name,
+        email: synthetic ? '' : u.email,
+        office: u.office,
+        practice: u.practice,
+        jobTitle: u.jobTitle ?? u.roleLabel,
+        role: u.role,
+        roleLabel: u.roleLabel,
+        hasEaRole: userHasRole(u, 'executive_assistant'),
+        active: u.active,
+        source: synthetic ? 'elite3e' : 'local_rbac',
+      });
+    }
+
+    // 2. Entra ID active mirror users
+    if (entraSnaps) {
+      for (const snap of entraSnaps.values()) {
+        if (!snap.accountEnabled) continue;
+        const emailKey = (snap.email || '').trim().toLowerCase();
+        if (isHouraniSyntheticEmail(emailKey)) continue;
+        const nameKey = normalizePersonNameKey(snap.displayName || snap.email);
+        const id = `entra:${snap.entraObjectId}`;
+        const provisionedId = computeEntraUserId(snap.entraObjectId);
+        if (emailKey && seenEmails.has(emailKey)) continue;
+        if (snap.localUserId && seenIds.has(snap.localUserId)) continue;
+        if (seenIds.has(id) || seenIds.has(provisionedId)) continue;
+        if (emailKey) seenEmails.add(emailKey);
+        seenIds.add(id);
+        seenIds.add(provisionedId);
+        if (nameKey) {
+          seenAnyNames.add(nameKey);
+          if (emailKey && !isSynthetic3EEmail(emailKey)) seenRealNames.add(nameKey);
+        }
+        out.push({
+          id,
+          name: snap.displayName || snap.email,
+          email: snap.email,
+          office: snap.officeLocation || '—',
+          practice: snap.department || '—',
+          jobTitle: snap.jobTitle || 'Entra ID User',
+          role: 'none',
+          roleLabel: 'Synced (Entra ID)',
+          hasEaRole: false,
+          active: true,
+          source: 'entra_mirror',
+        });
+      }
+    }
+
+    // 3. Elite 3E synced people not already represented via RBAC, provisioned usr-3e-*, or Entra ID
+    for (const p of state.elite3ePartners) {
+      if (p.linkedUserId && seenIds.has(p.linkedUserId)) continue;
+      const provisionedId = compute3EUserId(p.id);
+      if (seenIds.has(provisionedId)) continue;
+      const emailKey = (p.email || '').trim().toLowerCase();
+      const syntheticEmail = `${p.id.replace(/[^a-z0-9]/gi, '').toLowerCase()}@3e-synced.local`;
+      if (emailKey && seenEmails.has(emailKey)) continue;
+      if (seenEmails.has(syntheticEmail)) continue;
+      const nameKey = normalizePersonNameKey(p.displayName);
+      if (!p.displayName && !emailKey) continue;
+      if (nameKey && (seenRealNames.has(nameKey) || (!emailKey && seenAnyNames.has(nameKey)))) continue;
+      const id = `3e:${p.id}`;
+      if (seenIds.has(id)) continue;
+      if (emailKey) seenEmails.add(emailKey);
+      seenIds.add(id);
+      seenIds.add(provisionedId);
+      if (nameKey) seenAnyNames.add(nameKey);
+      out.push({
+        id,
+        name: p.displayName || p.email || p.id,
+        email: emailKey && !isSynthetic3EEmail(emailKey) ? (p.email ?? '') : '',
+        office: p.officeCode || '—',
+        practice: p.practiceCode || '—',
+        jobTitle: p.title || 'Elite 3E User',
+        role: 'none',
+        roleLabel: 'Synced (Elite 3E)',
+        hasEaRole: false,
+        active: p.isActive !== false,
+        source: 'elite3e',
+      });
+    }
+
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async function resolveOrProvisionDirectoryUser(
+    req: Request,
+    actor: UserPersona,
+    rawUserId: string,
+    grantRole?: Role
+  ): Promise<UserPersona | null> {
+    const existing = state.personas.find((u) => u.id === rawUserId);
+    if (existing) return existing;
+
+    const pool = getActiveDbPool();
+    let newUser: UserPersona | null = null;
+    let sourceLabel = '';
+
+    if (rawUserId.startsWith('entra:')) {
+      const oid = rawUserId.slice('entra:'.length).trim().toLowerCase();
+      if (!pool || !oid) return null;
+      const snaps = await loadEntraSyncedSnapshotsDb(pool).catch(() => null);
+      const snap = snaps?.get(oid);
+      if (!snap) return null;
+      const byEmail = state.personas.find(
+        (u) => u.email.toLowerCase() === (snap.email || '').toLowerCase()
+      );
+      if (byEmail) return byEmail;
+      const initialRole: Role = grantRole && grantRole !== 'none' ? grantRole : 'none';
+      newUser = {
+        id: `usr-entra-${crypto.createHash('sha256').update(oid).digest('hex').slice(0, 12)}`,
+        name: snap.displayName || snap.email,
+        email: snap.email,
+        role: initialRole,
+        roles: initialRole === 'none' ? [] : [initialRole],
+        roleLabel: initialRole === 'none' ? getDefaultRoleLabel('none') : getDefaultRoleLabel(initialRole),
+        office: snap.officeLocation || 'Dubai Onshore',
+        practice: snap.department || 'General',
+        department: snap.department || 'General',
+        entraObjectId: snap.entraObjectId,
+        jobTitle: snap.jobTitle || '',
+        roleManuallyOverridden: initialRole !== 'none',
+        mfaVerified: false,
+        active: Boolean(snap.accountEnabled),
+      };
+      sourceLabel = 'Entra ID mirror';
+    } else if (rawUserId.startsWith('3e:')) {
+      const pid = rawUserId.slice('3e:'.length).trim();
+      const partner = state.elite3ePartners.find((p) => p.id === pid);
+      if (!partner) return null;
+      if (partner.linkedUserId) {
+        const linked = state.personas.find((u) => u.id === partner.linkedUserId);
+        if (linked) return linked;
+      }
+      const computedId = compute3EUserId(partner.id);
+      const existingByComputedId = state.personas.find((u) => u.id === computedId);
+      if (existingByComputedId) return existingByComputedId;
+      const normalizedPartnerEmail = (partner.email || '').trim().toLowerCase();
+      if (normalizedPartnerEmail) {
+        const byEmail = state.personas.find((u) => u.email.toLowerCase() === normalizedPartnerEmail);
+        if (byEmail) return byEmail;
+      }
+      const syntheticEmail = `${partner.id.replace(/[^a-z0-9]/gi, '').toLowerCase()}@3e-synced.local`;
+      const bySyntheticEmail = state.personas.find((u) => u.email.toLowerCase() === syntheticEmail);
+      if (bySyntheticEmail) return bySyntheticEmail;
+
+      // Prefer an unambiguous real RBAC or Entra ID match by full display name over a fake email
+      const nameKey = normalizePersonNameKey(partner.displayName);
+      if (nameKey) {
+        const nameMatches = state.personas.filter(
+          (u) => normalizePersonNameKey(u.name) === nameKey && !isSynthetic3EEmail(u.email)
+        );
+        if (nameMatches.length === 1) return nameMatches[0];
+        if (pool) {
+          const snaps = await loadEntraSyncedSnapshotsDb(pool).catch(() => null);
+          if (snaps) {
+            const entraMatches = Array.from(snaps.values()).filter(
+              (s) => s.accountEnabled && normalizePersonNameKey(s.displayName) === nameKey
+            );
+            if (entraMatches.length === 1) {
+              return resolveOrProvisionDirectoryUser(req, actor, `entra:${entraMatches[0].entraObjectId}`, grantRole);
+            }
+          }
+        }
+      }
+
+      const initialRole: Role = grantRole && grantRole !== 'none' ? grantRole : 'none';
+      newUser = {
+        id: computedId,
+        name: partner.displayName || partner.email || partner.id,
+        email: normalizedPartnerEmail || syntheticEmail,
+        role: initialRole,
+        roles: initialRole === 'none' ? [] : [initialRole],
+        roleLabel: initialRole === 'none' ? getDefaultRoleLabel('none') : getDefaultRoleLabel(initialRole),
+        office: partner.officeCode || 'Dubai Onshore',
+        practice: partner.practiceCode || 'General',
+        department: partner.practiceCode || 'General',
+        entraObjectId: '',
+        jobTitle: partner.title || '',
+        roleManuallyOverridden: initialRole !== 'none',
+        mfaVerified: false,
+        active: partner.isActive !== false,
+      };
+      sourceLabel = 'Elite 3E directory';
+    }
+
+    if (!newUser) return null;
+    if (pool) {
+      await upsertUserDb(pool, newUser);
+    }
+    state.personas.push(newUser);
+    saveLocalUsersSnapshot({
+      users: state.personas,
+      groups: state.securityGroups,
+      memberships: state.userGroupMemberships,
+    });
+    await recordAudit(req, actor, {
+      action: 'USER_PROVISIONED_FROM_DIRECTORY',
+      objectType: 'User',
+      objectId: newUser.email,
+      afterValue: `source=${sourceLabel} role=${newUser.role} office=${newUser.office}`,
+      reason: `Auto-provisioned from ${sourceLabel} during admin assignment.`,
+    });
+    return newUser;
+  }
+
+  app.get('/api/admin/users-groups', async (req: Request, res: Response) => {
     const user = requireRead(req, res);
     if (!user) return;
+    deduplicatePersonasInMemory();
+    const directoryCandidates = await buildDirectoryCandidates();
     res.json({
       canManage: userHasAnyRole(user, USER_GROUP_ADMIN_ROLES),
       allowedEmailDomains: getAllowedEmailDomains(),
       roleCatalog: ROLE_CATALOG,
-      users: state.personas.map((u) => ({
-        ...u,
-        roles: getUserRoles(u),
-      })),
+      users: state.personas
+        .filter((u) => !isHouraniSyntheticEmail(u.email))
+        .map((u) => ({
+          ...u,
+          roles: getUserRoles(u),
+        })),
+      directoryCandidates,
       groups: state.securityGroups,
       memberships: state.userGroupMemberships,
     });
@@ -509,6 +895,1137 @@ export function registerUserGroupRoutes(
     res.status(201).json({ group: newGroup });
   });
 
+  app.get('/api/admin/groups/3e-practices', async (req: Request, res: Response) => {
+    const actor = requireRead(req, res);
+    if (!actor) return;
+    const pool = getActiveDbPool();
+    const localSnap = loadLocalElite3EPracticesSnapshot();
+    const dbRows = await loadElite3EPracticesDb(pool);
+    const practices = dbRows && dbRows.length > 0 ? dbRows : localSnap.practices;
+    res.json({
+      practices,
+      meta: localSnap.meta,
+      dbTable: 'public.elite3e_practices',
+      sourceStorage: dbRows ? 'postgresql' : 'local_encrypted',
+    });
+  });
+
+  app.post('/api/admin/groups/sync-3e-practices', async (req: Request, res: Response) => {
+    const actor = requireAdmin(req, res);
+    if (!actor) return;
+
+    try {
+      const mode: 'force' | 'delta' = req.body?.mode === 'delta' ? 'delta' : 'force';
+      const prevSnap = loadLocalElite3EPracticesSnapshot();
+      const pool = getActiveDbPool();
+      const existingTableRows =
+        (await loadElite3EPracticesDb(pool)) ?? prevSnap.practices;
+
+      const liveRes = await fetchElite3EPracticesFromPreview({
+        actorName: actor.name,
+        mode,
+        watermarkIso: mode === 'delta' ? prevSnap.meta.watermarkIso : null,
+      });
+
+      const incomingMap = new Map<
+        string,
+        {
+          practiceCode: string;
+          practiceName: string;
+          isActive: boolean;
+          sourceSet: string;
+          e3ChangedAt?: string | null;
+        }
+      >();
+
+      for (const p of liveRes.practices) {
+        const key = (p.practiceCode || p.practiceName).trim().toLowerCase();
+        if (key && !incomingMap.has(key)) incomingMap.set(key, p);
+      }
+      // On force sync (or first sync with no live rows), also fold in cached catalog practices
+      if (mode === 'force' || (!liveRes.ok && existingTableRows.length === 0)) {
+        for (const cp of state.threeECatalog?.practices ?? []) {
+          const pName = (cp.practiceName || cp.practiceCode || '').trim();
+          const pCode = (cp.practiceCode || pName).trim();
+          const key = (pCode || pName).toLowerCase();
+          if (key && !incomingMap.has(key)) {
+            incomingMap.set(key, {
+              practiceCode: pCode,
+              practiceName: pName,
+              isActive: true,
+              sourceSet: 'Cached3ECatalog',
+              e3ChangedAt: null,
+            });
+          }
+        }
+      }
+
+      const incoming = Array.from(incomingMap.values()).sort((a, b) =>
+        a.practiceName.localeCompare(b.practiceName)
+      );
+
+      if (!liveRes.ok && incoming.length === 0 && existingTableRows.length === 0) {
+        return res.status(502).json({
+          ok: false,
+          error: liveRes.warning || 'No practices were returned from Elite 3E or the local 3E catalog.',
+          counts: {
+            totalFound: 0,
+            totalSavedInTable: 0,
+            created: 0,
+            updated: 0,
+            skippedExisting: 0,
+            totalPracticeGroups: state.securityGroups.filter((g) => g.groupType === 'practice').length,
+          },
+        });
+      }
+
+      const now = new Date().toISOString();
+      const mergedTableRows =
+        liveRes.modeUsed === 'force' && !liveRes.deltaFallbackUsed && liveRes.ok && incoming.length > 0
+          ? mergePracticesRecords([], incoming, now)
+          : mergePracticesRecords(existingTableRows, incoming, now);
+
+      const practicesTableDbSaved = await saveElite3EPracticesDb(pool, mergedTableRows);
+      const nextMeta = {
+        lastSyncedAt: now,
+        lastMode: liveRes.modeUsed,
+        watermarkIso: liveRes.newWatermarkIso ?? prevSnap.meta.watermarkIso,
+        source: liveRes.endpointUsed ?? prevSnap.meta.source ?? 'cached_catalog',
+        deltaFallbackUsed: liveRes.deltaFallbackUsed,
+      };
+      saveLocalElite3EPracticesSnapshot({
+        meta: nextMeta,
+        practices: mergedTableRows,
+      });
+
+      let created = 0;
+      let updated = 0;
+      let skippedExisting = 0;
+      const toPersistGroups: SecurityGroup[] = [];
+
+      for (const pr of mergedTableRows) {
+        const name = sanitizeText(pr.practiceName, 100);
+        if (!name || name.length < 2) continue;
+        const codeClean = pr.practiceCode.toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 36) || 'item';
+        const detId = `grp-3e-prac-${codeClean}`;
+        const desc = `Synced from Elite 3E (${pr.sourceSet}, code: ${pr.practiceCode})`;
+
+        const byId = state.securityGroups.find((g) => g.id === detId);
+        if (byId && !byId.isSystem) {
+          const changed = byId.name !== name || byId.description !== desc || byId.active !== pr.isActive;
+          if (changed) {
+            byId.name = name;
+            byId.description = desc;
+            byId.active = pr.isActive;
+            byId.updatedAt = now;
+            toPersistGroups.push(byId);
+            updated++;
+          } else {
+            skippedExisting++;
+          }
+          continue;
+        }
+
+        const byName = state.securityGroups.find(
+          (g) => g.name.toLowerCase() === name.toLowerCase()
+        );
+        if (byName) {
+          skippedExisting++;
+          continue;
+        }
+
+        const newGroup: SecurityGroup = {
+          id: state.securityGroups.some((g) => g.id === detId)
+            ? `grp-3e-prac-${crypto.randomUUID().slice(0, 8)}`
+            : detId,
+          name,
+          description: desc,
+          groupType: 'practice',
+          defaultRole: null,
+          entraGroupObjectId: null,
+          mfaRequired: true,
+          restrictedAccess: false,
+          isSystem: false,
+          active: pr.isActive,
+          createdBy: actor.name,
+          createdAt: now,
+          updatedAt: now,
+        };
+        state.securityGroups.push(newGroup);
+        toPersistGroups.push(newGroup);
+        created++;
+      }
+
+      let groupsDbSaved = false;
+      if (pool && toPersistGroups.length > 0) {
+        try {
+          for (const g of toPersistGroups) {
+            await upsertGroupDb(pool, g);
+          }
+          groupsDbSaved = true;
+        } catch (err) {
+          console.warn('[sync-3e-practices] DB save warning:', (err as Error).message);
+        }
+      } else if (pool) {
+        groupsDbSaved = true;
+      }
+
+      saveLocalUsersSnapshot({
+        users: state.personas,
+        groups: state.securityGroups,
+        memberships: state.userGroupMemberships,
+      });
+
+      // Keep in-memory 3E catalog practices aligned when catalog is present
+      if (state.threeECatalog && mergedTableRows.length > 0) {
+        const existingCodes = new Set(
+          state.threeECatalog.practices.map((x) => x.practiceCode.toLowerCase())
+        );
+        for (const pr of mergedTableRows) {
+          if (!existingCodes.has(pr.practiceCode.toLowerCase())) {
+            state.threeECatalog.practices.push({
+              practiceCode: pr.practiceCode,
+              practiceName: pr.practiceName,
+              amlDefaultInScope: true,
+            });
+            existingCodes.add(pr.practiceCode.toLowerCase());
+          }
+        }
+      }
+
+      const dbSaved = practicesTableDbSaved && groupsDbSaved;
+      await recordAudit(req, actor, {
+        action: 'ELITE3E_PRACTICES_SYNCED_TO_GROUPS',
+        objectType: 'SecurityGroup',
+        objectId: nextMeta.source ?? 'cached_catalog',
+        afterValue: `mode=${liveRes.modeUsed} incoming=${incoming.length} savedTable=${mergedTableRows.length} created=${created} updated=${updated} skipped=${skippedExisting} dbSaved=${dbSaved}`,
+        reason: liveRes.warning
+          ? `Synced 3E practices (${liveRes.modeUsed}) to public.elite3e_practices & Security Groups (warning: ${liveRes.warning})`
+          : `Synced 3E practices (${liveRes.modeUsed}) to public.elite3e_practices & Security Groups.`,
+      });
+
+      res.json({
+        ok: true,
+        modeUsed: liveRes.modeUsed,
+        deltaFallbackUsed: liveRes.deltaFallbackUsed,
+        source: nextMeta.source,
+        warning: liveRes.warning ?? null,
+        dbSaved,
+        dbTable: 'public.elite3e_practices',
+        meta: nextMeta,
+        counts: {
+          totalFound: incoming.length,
+          totalSavedInTable: mergedTableRows.length,
+          created,
+          updated,
+          skippedExisting,
+          totalPracticeGroups: state.securityGroups.filter((g) => g.groupType === 'practice').length,
+        },
+        practices: mergedTableRows,
+      });
+    } catch (err) {
+      const msg = redactAllSecrets((err as Error)?.message || 'Failed to sync practices from Elite 3E.');
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.get('/api/admin/groups/3e-offices', async (req: Request, res: Response) => {
+    const actor = requireRead(req, res);
+    if (!actor) return;
+    const pool = getActiveDbPool();
+    const localSnap = loadLocalElite3EOfficesSnapshot();
+    const dbRows = await loadElite3EOfficesDb(pool);
+    const rawOffices = dbRows && dbRows.length > 0 ? dbRows : localSnap.offices;
+    const offices = rawOffices.filter((o) => o.sourceSet !== 'Cached3ECatalog');
+    res.json({
+      offices,
+      meta: localSnap.meta,
+      dbTable: 'public.elite3e_offices',
+      sourceStorage: dbRows ? 'postgresql' : 'local_encrypted',
+    });
+  });
+
+  app.post('/api/admin/groups/sync-3e-offices', async (req: Request, res: Response) => {
+    const actor = requireAdmin(req, res);
+    if (!actor) return;
+
+    try {
+      const mode: 'force' | 'delta' = req.body?.mode === 'delta' ? 'delta' : 'force';
+      const prevSnap = loadLocalElite3EOfficesSnapshot();
+      const pool = getActiveDbPool();
+      const existingTableRows = ((await loadElite3EOfficesDb(pool)) ?? prevSnap.offices).filter(
+        (o) => o.sourceSet !== 'Cached3ECatalog'
+      );
+
+      const liveRes = await fetchElite3EOfficesFromPreview({
+        actorName: actor.name,
+        mode,
+        watermarkIso: mode === 'delta' ? prevSnap.meta.watermarkIso : null,
+      });
+
+      if (!liveRes.ok) {
+        return res.status(502).json({
+          ok: false,
+          error: liveRes.warning || 'Elite 3E did not return any office records. Existing saved offices were not overwritten with mock/cached values.',
+          counts: {
+            totalFound: 0,
+            totalSavedInTable: existingTableRows.length,
+            created: 0,
+            updated: 0,
+            skippedExisting: 0,
+            removedOffices: 0,
+            totalOfficeGroups: state.securityGroups.filter((g) => g.groupType === 'office').length,
+          },
+        });
+      }
+
+      const incomingMap = new Map<
+        string,
+        {
+          officeCode: string;
+          officeName: string;
+          isActive: boolean;
+          sourceSet: string;
+          e3ChangedAt?: string | null;
+        }
+      >();
+      for (const o of liveRes.offices) {
+        const key = (o.officeCode || o.officeName).trim().toLowerCase();
+        if (key && !incomingMap.has(key)) incomingMap.set(key, o);
+      }
+      const incoming = Array.from(incomingMap.values()).sort((a, b) =>
+        a.officeName.localeCompare(b.officeName)
+      );
+
+      const now = new Date().toISOString();
+      const shouldReplaceAll =
+        liveRes.modeUsed === 'force' || liveRes.deltaFallbackUsed;
+      const mergedTableRows = shouldReplaceAll
+        ? mergeOfficesRecords([], incoming, now)
+        : mergeOfficesRecords(existingTableRows, incoming, now);
+
+      let officesTableDbSaved = false;
+      let removedOfficesTable = 0;
+      if (shouldReplaceAll) {
+        const rep = await replaceElite3EOfficesDb(pool, mergedTableRows);
+        officesTableDbSaved = rep.ok;
+        removedOfficesTable = rep.removed;
+      } else {
+        officesTableDbSaved = await saveElite3EOfficesDb(pool, mergedTableRows);
+      }
+
+      const nextMeta = {
+        lastSyncedAt: now,
+        lastMode: liveRes.modeUsed,
+        watermarkIso: liveRes.newWatermarkIso ?? prevSnap.meta.watermarkIso,
+        source: liveRes.endpointUsed ?? prevSnap.meta.source ?? '/Office',
+        deltaFallbackUsed: liveRes.deltaFallbackUsed,
+      };
+      saveLocalElite3EOfficesSnapshot({
+        meta: nextMeta,
+        offices: mergedTableRows,
+      });
+
+      let created = 0;
+      let updated = 0;
+      let skippedExisting = 0;
+      let removedOfficeGroups = 0;
+      const toPersistGroups: SecurityGroup[] = [];
+      const keepOfficeGroupIds = new Set<string>();
+
+      for (const off of mergedTableRows) {
+        const name = sanitizeText(off.officeName, 100);
+        if (!name || name.length < 2) continue;
+        const codeClean = off.officeCode.toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 36) || 'item';
+        const detId = `grp-3e-off-${codeClean}`;
+        const desc = `Synced from Elite 3E (${off.sourceSet}, code: ${off.officeCode})`;
+        keepOfficeGroupIds.add(detId);
+
+        const byId = state.securityGroups.find((g) => g.id === detId);
+        if (byId && !byId.isSystem) {
+          const changed =
+            byId.name !== name ||
+            byId.description !== desc ||
+            byId.active !== off.isActive ||
+            byId.groupType !== 'office';
+          if (changed) {
+            byId.name = name;
+            byId.description = desc;
+            byId.active = off.isActive;
+            byId.groupType = 'office';
+            byId.updatedAt = now;
+            toPersistGroups.push(byId);
+            updated++;
+          } else {
+            skippedExisting++;
+          }
+          continue;
+        }
+
+        const newGroup: SecurityGroup = {
+          id: state.securityGroups.some((g) => g.id === detId)
+            ? `grp-3e-off-${crypto.randomUUID().slice(0, 8)}`
+            : detId,
+          name,
+          description: desc,
+          groupType: 'office',
+          defaultRole: null,
+          entraGroupObjectId: null,
+          mfaRequired: true,
+          restrictedAccess: false,
+          isSystem: false,
+          active: off.isActive,
+          createdBy: actor.name,
+          createdAt: now,
+          updatedAt: now,
+        };
+        keepOfficeGroupIds.add(newGroup.id);
+        state.securityGroups.push(newGroup);
+        toPersistGroups.push(newGroup);
+        created++;
+      }
+
+      // Remove ALL office security groups NOT synced from Elite 3E (including legacy seeded offices)
+      const groupsToRemove = state.securityGroups.filter(
+        (g) => g.groupType === 'office' && !g.isSystem && !keepOfficeGroupIds.has(g.id)
+      );
+      const removedGroupIds = new Set(groupsToRemove.map((g) => g.id));
+      if (groupsToRemove.length > 0) {
+        state.securityGroups = state.securityGroups.filter((g) => !removedGroupIds.has(g.id));
+        const membershipsToRemove = state.userGroupMemberships.filter((m) =>
+          removedGroupIds.has(m.groupId)
+        );
+        state.userGroupMemberships = state.userGroupMemberships.filter(
+          (m) => !removedGroupIds.has(m.groupId)
+        );
+        removedOfficeGroups = groupsToRemove.length;
+        if (pool) {
+          for (const m of membershipsToRemove) {
+            await deleteMembershipDb(pool, m.groupId, m.userId).catch(() => {});
+          }
+          for (const g of groupsToRemove) {
+            await deleteGroupDb(pool, g.id).catch(() => {});
+          }
+        }
+      }
+
+      let groupsDbSaved = false;
+      if (pool && toPersistGroups.length > 0) {
+        try {
+          for (const g of toPersistGroups) {
+            await upsertGroupDb(pool, g);
+          }
+          groupsDbSaved = true;
+        } catch (err) {
+          console.warn('[sync-3e-offices] DB save warning:', (err as Error).message);
+        }
+      } else if (pool) {
+        groupsDbSaved = true;
+      }
+
+      saveLocalUsersSnapshot({
+        users: state.personas,
+        groups: state.securityGroups,
+        memberships: state.userGroupMemberships,
+      });
+
+      // Replace in-memory 3E catalog offices strictly with live 3E offices (no mock offices kept)
+      if (state.threeECatalog) {
+        state.threeECatalog.offices = mergedTableRows.map((off) => ({
+          officeCode: off.officeCode,
+          officeName: off.officeName,
+          jurisdiction: off.officeName,
+        }));
+      }
+
+      // Populate matched members from Elite 3E & Entra ID into the synced 3E Office groups
+      const officeMapRes = await syncPracticesAndEaFromAd(req, actor, pool).catch(() => null);
+      const dbSaved = officesTableDbSaved && groupsDbSaved && (officeMapRes ? officeMapRes.dbSaved : true);
+      await recordAudit(req, actor, {
+        action: 'ELITE3E_OFFICES_SYNCED_TO_GROUPS',
+        objectType: 'SecurityGroup',
+        objectId: nextMeta.source,
+        afterValue: `mode=${liveRes.modeUsed} incoming=${incoming.length} savedTable=${mergedTableRows.length} created=${created} updated=${updated} skipped=${skippedExisting} removedTable=${removedOfficesTable} removedGroups=${removedOfficeGroups} officeMembersAdded=${officeMapRes?.officeMembershipsAdded ?? 0} dbSaved=${dbSaved}`,
+        reason: liveRes.warning
+          ? `Kept only live Elite 3E offices (${liveRes.modeUsed}); removed ${removedOfficeGroups} non-3E office group(s) (warning: ${liveRes.warning})`
+          : `Kept only live Elite 3E offices (${liveRes.modeUsed}); removed ${removedOfficeGroups} non-3E office group(s).`,
+      });
+
+      res.json({
+        ok: true,
+        modeUsed: liveRes.modeUsed,
+        deltaFallbackUsed: liveRes.deltaFallbackUsed,
+        source: nextMeta.source,
+        warning: liveRes.warning ?? null,
+        dbSaved,
+        dbTable: 'public.elite3e_offices',
+        meta: nextMeta,
+        counts: {
+          totalFound: incoming.length,
+          totalSavedInTable: mergedTableRows.length,
+          created,
+          updated,
+          skippedExisting,
+          removedOffices: Math.max(removedOfficesTable, removedOfficeGroups),
+          officeMembershipsAdded: officeMapRes?.officeMembershipsAdded ?? 0,
+          totalOfficeGroups: state.securityGroups.filter((g) => g.groupType === 'office').length,
+        },
+        offices: mergedTableRows,
+      });
+    } catch (err) {
+      const msg = redactAllSecrets((err as Error)?.message || 'Failed to sync offices from Elite 3E.');
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  async function syncPracticesAndEaFromAd(
+    req: Request,
+    actor: UserPersona,
+    pool: ReturnType<typeof getActiveDbPool>
+  ): Promise<{
+    practiceMembershipsAdded: number;
+    officeMembershipsAdded: number;
+    eaMembershipsAdded: number;
+    eaRolesGranted: number;
+    usersProvisioned: number;
+    matchedUsersCount: number;
+    eaGroupId: string;
+    dbSaved: boolean;
+  }> {
+    const nowIso = new Date().toISOString();
+    const normPracticeText = (val: string): string =>
+      val
+        .toLowerCase()
+        .replace(/\s*&\s*/g, ' and ')
+        .replace(/\b(practice\s*group|practice|department|dept|group|team)\b/g, ' ')
+        .replace(/[^a-z0-9]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const GENERIC_TOKENS = new Set([
+      '',
+      'general',
+      'all',
+      'staff',
+      'admin',
+      'administration',
+      'management',
+      'operations',
+      'legal',
+      'support',
+      'corporate services',
+      'n a',
+      'na',
+      'none',
+    ]);
+
+    const MA_PATTERN = /\b(m\s*&\s*a|m\s+and\s+a|mergers?\s*(?:&|and)\s*acquisitions?)\b/i;
+
+    const splitDeptTokens = (raw: string): string[] => {
+      if (!raw) return [];
+      return Array.from(
+        new Set(
+          raw
+            .split(/[;,|/\n]+/)
+            .map((t) => t.trim())
+            .filter(Boolean)
+        )
+      );
+    };
+
+    // Ensure Executive Assistants group exists
+    let eaGroup = state.securityGroups.find(
+      (g) => g.id === 'grp-executive-assistants' || g.defaultRole === 'executive_assistant'
+    );
+    if (!eaGroup) {
+      eaGroup = {
+        id: 'grp-executive-assistants',
+        name: 'Executive Assistants',
+        description: 'Auto-assigned group for synced Executive Assistants performing scoped Partner support tasks.',
+        groupType: 'security',
+        defaultRole: 'executive_assistant',
+        entraGroupObjectId: null,
+        mfaRequired: true,
+        restrictedAccess: false,
+        isSystem: true,
+        active: true,
+        createdBy: 'system',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      state.securityGroups.push(eaGroup);
+      if (pool) await upsertGroupDb(pool, eaGroup).catch(() => {});
+    }
+
+    // Load AD mirror snapshots and saved 3E practices table for accurate matching
+    const entraSnaps = pool
+      ? await loadEntraSyncedSnapshotsDb(pool).catch(() => null)
+      : null;
+    const saved3EPractices =
+      (await loadElite3EPracticesDb(pool)) ?? loadLocalElite3EPracticesSnapshot().practices;
+    const practiceCodeNameByGroupId = new Map<string, string[]>();
+    for (const p of saved3EPractices) {
+      const codeClean = p.practiceCode.toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 36) || 'item';
+      const detId = `grp-3e-prac-${codeClean}`;
+      practiceCodeNameByGroupId.set(detId, [p.practiceCode, p.practiceName]);
+    }
+
+    const practiceGroups = state.securityGroups.filter((g) => g.groupType === 'practice' && g.active);
+    const groupMatchers = practiceGroups.map((g) => {
+      const aliases = new Set<string>();
+      aliases.add(g.name.toLowerCase().trim());
+      aliases.add(normPracticeText(g.name));
+      for (const extra of practiceCodeNameByGroupId.get(g.id) ?? []) {
+        aliases.add(extra.toLowerCase().trim());
+        aliases.add(normPracticeText(extra));
+      }
+      return {
+        group: g,
+        exactSet: new Set(Array.from(aliases).filter(Boolean)),
+        normNames: Array.from(aliases).filter((a) => a.length >= 4 && !GENERIC_TOKENS.has(a)),
+        isStandaloneMa: /\bmergers?\s*(?:&|and)\s*acquisitions?\b/i.test(g.name),
+        isAnyMa: MA_PATTERN.test(g.name),
+      };
+    });
+
+    const maStandaloneGroups = groupMatchers.filter((gm) => gm.isStandaloneMa).map((gm) => gm.group);
+    const maFallbackGroups = groupMatchers.filter((gm) => gm.isAnyMa).map((gm) => gm.group);
+    const maTargetGroups = maStandaloneGroups.length > 0 ? maStandaloneGroups : maFallbackGroups;
+
+    const matchPracticeGroups = (rawDept: string): SecurityGroup[] => {
+      const tokens = splitDeptTokens(rawDept);
+      const matchedById = new Map<string, SecurityGroup>();
+
+      // Explicit M&A alias check (handles 3-char "M&A", "M & A", "Corporate M&A", etc.)
+      if (MA_PATTERN.test(rawDept)) {
+        for (const grp of maTargetGroups) {
+          matchedById.set(grp.id, grp);
+        }
+      }
+
+      for (const tok of tokens) {
+        const low = tok.toLowerCase();
+        const norm = normPracticeText(tok);
+        if (!norm || GENERIC_TOKENS.has(norm)) continue;
+
+        if (MA_PATTERN.test(tok)) {
+          for (const grp of maTargetGroups) {
+            matchedById.set(grp.id, grp);
+          }
+        }
+
+        // Pass 1: exact match on token or normalized token
+        let foundExact = false;
+        for (const gm of groupMatchers) {
+          if (gm.exactSet.has(low) || gm.exactSet.has(norm)) {
+            matchedById.set(gm.group.id, gm.group);
+            foundExact = true;
+          }
+        }
+        if (foundExact) continue;
+        // Pass 2: clear substring match for tokens >= 4 chars
+        if (norm.length >= 4) {
+          for (const gm of groupMatchers) {
+            if (gm.normNames.some((n) => n.includes(norm) || (n.length >= 5 && norm.includes(n)))) {
+              matchedById.set(gm.group.id, gm.group);
+            }
+          }
+        }
+      }
+      return Array.from(matchedById.values());
+    };
+
+    const existingMembershipKey = new Set(
+      state.userGroupMemberships.map((m) => `${m.groupId}::${m.userId}`)
+    );
+
+    const addMembershipIfMissing = async (
+      grp: SecurityGroup,
+      user: UserPersona,
+      reason: string
+    ): Promise<boolean> => {
+      const key = `${grp.id}::${user.id}`;
+      if (existingMembershipKey.has(key)) return false;
+      const membership: UserGroupMembership = {
+        id: `ugm-${crypto.createHash('sha256').update(`${grp.id}:${user.id}`).digest('hex').slice(0, 12)}`,
+        groupId: grp.id,
+        userId: user.id,
+        memberRole: 'member',
+        addedBy: actor.name,
+        reason,
+        createdAt: nowIso,
+      };
+      if (pool) {
+        await upsertMembershipDb(pool, membership);
+      }
+      state.userGroupMemberships.push(membership);
+      existingMembershipKey.add(key);
+      return true;
+    };
+
+    // Build matchers for synced Elite 3E Office groups ONLY
+    const saved3EOffices = (
+      (await loadElite3EOfficesDb(pool)) ?? loadLocalElite3EOfficesSnapshot().offices
+    ).filter((o) => o.sourceSet !== 'Cached3ECatalog');
+    const officeAliasesByGroupId = new Map<string, { codes: Set<string>; names: Set<string> }>();
+    for (const o of saved3EOffices) {
+      const codeClean = o.officeCode.toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 36) || 'item';
+      const detId = `grp-3e-off-${codeClean}`;
+      const entry = officeAliasesByGroupId.get(detId) ?? { codes: new Set<string>(), names: new Set<string>() };
+      if (o.officeCode.trim()) entry.codes.add(o.officeCode.trim().toLowerCase());
+      if (o.officeName.trim()) {
+        entry.names.add(o.officeName.trim().toLowerCase());
+        const normName = o.officeName.toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\b(office|hlc|branch)\b/g, ' ').replace(/\s+/g, ' ').trim();
+        if (normName.length >= 3) entry.names.add(normName);
+      }
+      officeAliasesByGroupId.set(detId, entry);
+    }
+    const officeGroups = state.securityGroups.filter(
+      (g) => g.groupType === 'office' && g.active && g.id.startsWith('grp-3e-off-')
+    );
+    const matchOfficeGroups = (rawValues: Array<string | null | undefined>): SecurityGroup[] => {
+      const matched = new Map<string, SecurityGroup>();
+      for (const raw of rawValues) {
+        if (!raw) continue;
+        const low = raw.trim().toLowerCase();
+        if (!low || low === '—') continue;
+        // Extract trailing code in parens e.g. "Dubai (HLC) (20)" -> "20"
+        const parenCodeMatch = low.match(/\(([^()]{1,20})\)\s*$/);
+        const parenCode = parenCodeMatch ? parenCodeMatch[1].trim() : '';
+        const normVal = low.replace(/[^a-z0-9]+/g, ' ').replace(/\b(office|hlc|branch)\b/g, ' ').replace(/\s+/g, ' ').trim();
+        for (const og of officeGroups) {
+          const meta = officeAliasesByGroupId.get(og.id);
+          const ogNameLow = og.name.toLowerCase().trim();
+          const ogNorm = ogNameLow.replace(/[^a-z0-9]+/g, ' ').replace(/\b(office|hlc|branch)\b/g, ' ').replace(/\s+/g, ' ').trim();
+          if (
+            meta?.codes.has(low) ||
+            (parenCode && meta?.codes.has(parenCode)) ||
+            low === ogNameLow ||
+            meta?.names.has(low) ||
+            (normVal.length >= 3 && (meta?.names.has(normVal) || normVal === ogNorm)) ||
+            (normVal.length >= 4 && ogNorm.length >= 4 && (ogNorm.includes(normVal) || normVal.includes(ogNorm)))
+          ) {
+            matched.set(og.id, og);
+          }
+        }
+      }
+      return Array.from(matched.values());
+    };
+
+    const partnerByEmail = new Map<string, Elite3EPartnerRecord>();
+    const partnerByLinkedUser = new Map<string, Elite3EPartnerRecord>();
+    for (const p of state.elite3ePartners) {
+      if (p.email) partnerByEmail.set(p.email.toLowerCase(), p);
+      if (p.linkedUserId) partnerByLinkedUser.set(p.linkedUserId, p);
+    }
+
+    let practiceMembershipsAdded = 0;
+    let officeMembershipsAdded = 0;
+    let eaMembershipsAdded = 0;
+    let eaRolesGranted = 0;
+    let usersProvisioned = 0;
+    const matchedUserIds = new Set<string>();
+    let dbSaved = Boolean(pool);
+
+    // Clean any in-memory duplicate personas before matching
+    deduplicatePersonasInMemory();
+
+    const snapByEmail = new Map<string, { department: string; jobTitle: string; officeLocation: string; displayName: string; email: string; entraObjectId: string; accountEnabled: boolean }>();
+    const snapNameCounts = new Map<string, number>();
+    const snapByUniqueName = new Map<string, { department: string; jobTitle: string; officeLocation: string; displayName: string; email: string; entraObjectId: string; accountEnabled: boolean }>();
+    if (entraSnaps) {
+      for (const s of entraSnaps.values()) {
+        if (s.email) snapByEmail.set(s.email.toLowerCase(), s);
+        if (s.accountEnabled && s.displayName) {
+          const nk = normalizePersonNameKey(s.displayName);
+          if (nk) snapNameCounts.set(nk, (snapNameCounts.get(nk) ?? 0) + 1);
+        }
+      }
+      for (const s of entraSnaps.values()) {
+        if (!s.accountEnabled || !s.displayName) continue;
+        const nk = normalizePersonNameKey(s.displayName);
+        if (nk && snapNameCounts.get(nk) === 1) {
+          snapByUniqueName.set(nk, s);
+        }
+      }
+    }
+
+    // 1. Evaluate all existing state.personas users (Practices + Offices from AD/3E + EA)
+    for (const user of state.personas) {
+      const emailLow = (user.email || '').toLowerCase();
+      const snap = snapByEmail.get(emailLow);
+      const partner = partnerByLinkedUser.get(user.id) ?? (emailLow ? partnerByEmail.get(emailLow) : undefined);
+      const combinedDept = [user.department, user.practice, snap?.department]
+        .filter((x): x is string => Boolean(x && x.trim()))
+        .join('; ');
+      const matchedPractices = matchPracticeGroups(combinedDept);
+      for (const pg of matchedPractices) {
+        try {
+          const added = await addMembershipIfMissing(
+            pg,
+            user,
+            `Auto-matched from AD department (${snap?.department || user.department || user.practice})`
+          );
+          if (added) {
+            practiceMembershipsAdded++;
+            matchedUserIds.add(user.id);
+          }
+        } catch (err) {
+          dbSaved = false;
+          console.warn('[sync-practices-ea-from-ad] Practice membership save warning:', (err as Error).message);
+        }
+      }
+
+      const matchedOffices = matchOfficeGroups([partner?.officeCode, snap?.officeLocation, user.office]);
+      for (const og of matchedOffices) {
+        try {
+          const srcHint = partner?.officeCode
+            ? `3E office ${partner.officeCode}`
+            : snap?.officeLocation
+              ? `AD office ${snap.officeLocation}`
+              : `profile office ${user.office}`;
+          const added = await addMembershipIfMissing(og, user, `Auto-matched from ${srcHint}`);
+          if (added) {
+            officeMembershipsAdded++;
+            matchedUserIds.add(user.id);
+          }
+        } catch (err) {
+          dbSaved = false;
+          console.warn('[sync-practices-ea-from-ad] Office membership save warning:', (err as Error).message);
+        }
+      }
+
+      const jobTitleCandidate = `${snap?.jobTitle ?? ''} ${user.jobTitle ?? ''} ${user.roleLabel ?? ''}`;
+      const isEa =
+        userHasRole(user, 'executive_assistant') ||
+        isExecutiveAssistantJobTitle(jobTitleCandidate);
+      if (isEa) {
+        if (!userHasRole(user, 'executive_assistant')) {
+          const nextPrimary: Role = !user.role || user.role === 'none' ? 'executive_assistant' : user.role;
+          user.role = nextPrimary;
+          user.roles = normalizeUserRoles(
+            nextPrimary,
+            [...(user.roles ?? []), 'executive_assistant'],
+            VALID_ROLES
+          );
+          if (nextPrimary === 'executive_assistant') {
+            user.roleLabel = getDefaultRoleLabel('executive_assistant');
+          }
+          user.roleManuallyOverridden = false;
+          if (pool) {
+            await upsertUserDb(pool, user).catch((err) => {
+              dbSaved = false;
+              console.warn('[sync-practices-ea-from-ad] EA role save warning:', (err as Error).message);
+            });
+          }
+          eaRolesGranted++;
+        }
+        try {
+          const added = await addMembershipIfMissing(
+            eaGroup,
+            user,
+            `Auto-assigned from Executive Assistant/Assistance title or role (${(snap?.jobTitle || user.jobTitle || user.roleLabel || 'executive_assistant').trim()})`
+          );
+          if (added) {
+            eaMembershipsAdded++;
+            matchedUserIds.add(user.id);
+          }
+        } catch (err) {
+          dbSaved = false;
+          console.warn('[sync-practices-ea-from-ad] EA membership save warning:', (err as Error).message);
+        }
+      }
+    }
+
+    // 2. Also evaluate active AD mirror users not yet in state.personas (Practices + Offices + EA)
+    if (entraSnaps) {
+      for (const snap of entraSnaps.values()) {
+        if (!snap.accountEnabled) continue;
+        const emailLow = (snap.email || '').toLowerCase();
+        const oidLow = (snap.entraObjectId || '').toLowerCase();
+        const candidateId = computeEntraUserId(snap.entraObjectId);
+        if (emailLow && state.personas.some((u) => u.email.toLowerCase() === emailLow)) continue;
+        if (snap.localUserId && state.personas.some((u) => u.id === snap.localUserId)) continue;
+        if (state.personas.some((u) => u.id === candidateId || (oidLow && u.entraObjectId?.toLowerCase() === oidLow))) continue;
+
+        const partner = emailLow ? partnerByEmail.get(emailLow) : undefined;
+        const matchedPractices = matchPracticeGroups(snap.department || '');
+        const matchedOffices = matchOfficeGroups([partner?.officeCode, snap.officeLocation]);
+        const isEa = isExecutiveAssistantJobTitle(snap.jobTitle);
+        if (matchedPractices.length === 0 && matchedOffices.length === 0 && !isEa) continue;
+
+        const initialRole: Role = isEa ? 'executive_assistant' : 'none';
+        const newUser: UserPersona = {
+          id: candidateId,
+          name: snap.displayName || snap.email,
+          email: snap.email,
+          role: initialRole,
+          roles: initialRole === 'none' ? [] : [initialRole],
+          roleLabel: getDefaultRoleLabel(initialRole),
+          office: snap.officeLocation || partner?.officeCode || '—',
+          practice: snap.department || 'General',
+          department: snap.department || 'General',
+          entraObjectId: snap.entraObjectId,
+          jobTitle: snap.jobTitle || '',
+          roleManuallyOverridden: false,
+          mfaVerified: false,
+          active: true,
+        };
+        if (pool) {
+          await upsertUserDb(pool, newUser).catch((err) => {
+            dbSaved = false;
+            console.warn('[sync-practices-ea-from-ad] Provision warning:', (err as Error).message);
+          });
+        }
+        state.personas.push(newUser);
+        usersProvisioned++;
+        if (isEa) eaRolesGranted++;
+        matchedUserIds.add(newUser.id);
+
+        for (const pg of matchedPractices) {
+          try {
+            const added = await addMembershipIfMissing(
+              pg,
+              newUser,
+              `Auto-matched from AD department (${snap.department})`
+            );
+            if (added) practiceMembershipsAdded++;
+          } catch {
+            dbSaved = false;
+          }
+        }
+        for (const og of matchedOffices) {
+          try {
+            const added = await addMembershipIfMissing(
+              og,
+              newUser,
+              `Auto-matched from ${partner?.officeCode ? `3E office ${partner.officeCode}` : `AD office ${snap.officeLocation}`}`
+            );
+            if (added) officeMembershipsAdded++;
+          } catch {
+            dbSaved = false;
+          }
+        }
+        if (isEa) {
+          try {
+            const added = await addMembershipIfMissing(
+              eaGroup,
+              newUser,
+              `Auto-assigned from Executive Assistant/Assistance AD title (${snap.jobTitle})`
+            );
+            if (added) eaMembershipsAdded++;
+          } catch {
+            dbSaved = false;
+          }
+        }
+      }
+    }
+
+    // 3. Also evaluate Elite 3E synced people (Offices from 3E) — never duplicate existing users
+    //    and always prefer matching real RBAC / Entra ID users over synthetic @3e-synced.local rows.
+    const personaNameCounts = new Map<string, number>();
+    for (const u of state.personas) {
+      if (isSynthetic3EEmail(u.email)) continue;
+      const nk = normalizePersonNameKey(u.name);
+      if (nk) personaNameCounts.set(nk, (personaNameCounts.get(nk) ?? 0) + 1);
+    }
+
+    for (const p of state.elite3ePartners) {
+      const matchedOffices = matchOfficeGroups([p.officeCode]);
+      if (matchedOffices.length === 0) continue;
+
+      const emailLow = (p.email || '').trim().toLowerCase();
+      const syntheticEmail = `${p.id.replace(/[^a-z0-9]/gi, '').toLowerCase()}@3e-synced.local`;
+      const computedId = compute3EUserId(p.id);
+      const nameKey = normalizePersonNameKey(p.displayName);
+
+      // Try reusing an existing user first (linked ID, email, deterministic ID, synthetic email, or unambiguous real name)
+      let targetUser: UserPersona | undefined =
+        (p.linkedUserId ? state.personas.find((u) => u.id === p.linkedUserId) : undefined) ??
+        (emailLow ? state.personas.find((u) => u.email.toLowerCase() === emailLow) : undefined) ??
+        state.personas.find((u) => u.id === computedId || u.email.toLowerCase() === syntheticEmail);
+
+      if (!targetUser && nameKey && personaNameCounts.get(nameKey) === 1) {
+        targetUser = state.personas.find(
+          (u) => !isSynthetic3EEmail(u.email) && normalizePersonNameKey(u.name) === nameKey
+        );
+      }
+
+      // If still unmatched, check unambiguous Entra ID mirror user by display name before falling back
+      if (!targetUser && nameKey) {
+        const entraMatch = snapByUniqueName.get(nameKey);
+        if (entraMatch) {
+          const entraEmailLow = (entraMatch.email || '').toLowerCase();
+          const entraId = computeEntraUserId(entraMatch.entraObjectId);
+          targetUser =
+            state.personas.find(
+              (u) =>
+                u.id === entraId ||
+                (entraEmailLow && u.email.toLowerCase() === entraEmailLow) ||
+                (entraMatch.entraObjectId && u.entraObjectId?.toLowerCase() === entraMatch.entraObjectId.toLowerCase())
+            );
+          if (!targetUser) {
+            const isEa = isExecutiveAssistantJobTitle(entraMatch.jobTitle);
+            const initialRole: Role = isEa ? 'executive_assistant' : 'none';
+            targetUser = {
+              id: entraId,
+              name: entraMatch.displayName || entraMatch.email,
+              email: entraMatch.email,
+              role: initialRole,
+              roles: initialRole === 'none' ? [] : [initialRole],
+              roleLabel: getDefaultRoleLabel(initialRole),
+              office: matchedOffices[0].name,
+              practice: entraMatch.department || p.practiceCode || 'General',
+              department: entraMatch.department || p.practiceCode || 'General',
+              entraObjectId: entraMatch.entraObjectId,
+              jobTitle: entraMatch.jobTitle || p.title || '',
+              roleManuallyOverridden: false,
+              mfaVerified: false,
+              active: true,
+            };
+            if (pool) {
+              await upsertUserDb(pool, targetUser).catch((err) => {
+                dbSaved = false;
+                console.warn('[sync-practices-ea-from-ad] Entra link provision warning:', (err as Error).message);
+              });
+            }
+            state.personas.push(targetUser);
+            personaNameCounts.set(nameKey, 1);
+            usersProvisioned++;
+            if (isEa) eaRolesGranted++;
+          }
+        }
+      }
+
+      if (!targetUser) {
+        targetUser = {
+          id: computedId,
+          name: p.displayName || p.email || p.id,
+          email: emailLow || syntheticEmail,
+          role: 'none',
+          roles: [],
+          roleLabel: getDefaultRoleLabel('none'),
+          office: matchedOffices[0].name,
+          practice: p.practiceCode || 'General',
+          department: p.practiceCode || 'General',
+          entraObjectId: '',
+          jobTitle: p.title || '',
+          roleManuallyOverridden: false,
+          mfaVerified: false,
+          active: p.isActive !== false,
+        };
+        if (pool) {
+          await upsertUserDb(pool, targetUser).catch((err) => {
+            dbSaved = false;
+            console.warn('[sync-practices-ea-from-ad] 3E provision warning:', (err as Error).message);
+          });
+        }
+        state.personas.push(targetUser);
+        usersProvisioned++;
+      }
+
+      matchedUserIds.add(targetUser.id);
+      for (const og of matchedOffices) {
+        try {
+          const added = await addMembershipIfMissing(og, targetUser, `Auto-matched from Elite 3E office (${p.officeCode})`);
+          if (added) officeMembershipsAdded++;
+        } catch {
+          dbSaved = false;
+        }
+      }
+    }
+
+    // Cleanup any obsolete synthetic @3e-synced.local users that duplicate a real RBAC/Entra user by display name
+    const realUserByName = new Map<string, UserPersona>();
+    for (const u of state.personas) {
+      if (isSynthetic3EEmail(u.email)) continue;
+      const nk = normalizePersonNameKey(u.name);
+      if (nk && personaNameCounts.get(nk) === 1) realUserByName.set(nk, u);
+    }
+    const syntheticToRemove = new Map<string, UserPersona>();
+    const seenSyntheticNames = new Map<string, UserPersona>();
+    for (const u of state.personas) {
+      if (!isSynthetic3EEmail(u.email)) continue;
+      const nk = normalizePersonNameKey(u.name);
+      const realMatch = nk ? realUserByName.get(nk) : undefined;
+      if (realMatch) {
+        syntheticToRemove.set(u.id, realMatch);
+      } else if (nk) {
+        const firstSyn = seenSyntheticNames.get(nk);
+        if (firstSyn && firstSyn.id !== u.id) {
+          syntheticToRemove.set(u.id, firstSyn);
+        } else {
+          seenSyntheticNames.set(nk, u);
+        }
+      }
+    }
+    if (syntheticToRemove.size > 0) {
+      for (const m of [...state.userGroupMemberships]) {
+        const canonical = syntheticToRemove.get(m.userId);
+        if (!canonical) continue;
+        const grp = state.securityGroups.find((g) => g.id === m.groupId);
+        if (grp) {
+          try {
+            await addMembershipIfMissing(grp, canonical, m.reason || 'Migrated from duplicate 3E record');
+          } catch {
+            // non-fatal
+          }
+        }
+        if (pool) {
+          await deleteMembershipDb(pool, m.groupId, m.userId).catch(() => {});
+        }
+      }
+      const rmSet = new Set(syntheticToRemove.keys());
+      const keepMemberships = state.userGroupMemberships.filter((m) => !rmSet.has(m.userId));
+      state.userGroupMemberships.length = 0;
+      state.userGroupMemberships.push(...keepMemberships);
+      const keepPersonas = state.personas.filter((u) => !rmSet.has(u.id));
+      state.personas.length = 0;
+      state.personas.push(...keepPersonas);
+      if (pool) {
+        await deleteSyncedUsersDb(pool, Array.from(rmSet)).catch(() => {});
+      }
+    }
+
+    saveLocalUsersSnapshot({
+      users: state.personas,
+      groups: state.securityGroups,
+      memberships: state.userGroupMemberships,
+    });
+
+    await recordAudit(req, actor, {
+      action: 'AD_PRACTICES_AND_EA_SYNCED',
+      objectType: 'SecurityGroup',
+      objectId: 'entra-3e-auto-map',
+      afterValue: `practiceAdded=${practiceMembershipsAdded} officeAdded=${officeMembershipsAdded} eaAdded=${eaMembershipsAdded} eaRolesGranted=${eaRolesGranted} usersProvisioned=${usersProvisioned} matchedUsers=${matchedUserIds.size} dbSaved=${dbSaved}`,
+      reason: 'Mapped AD departments to multiple practices (incl. M&A -> Mergers & Acquisitions), 3E/Entra users to 3E offices, and Executive Assistant/Assistance users into Executive Assistants group.',
+    });
+
+    return {
+      practiceMembershipsAdded,
+      officeMembershipsAdded,
+      eaMembershipsAdded,
+      eaRolesGranted,
+      usersProvisioned,
+      matchedUsersCount: matchedUserIds.size,
+      eaGroupId: eaGroup.id,
+      dbSaved,
+    };
+  }
+
+  app.post('/api/admin/groups/sync-practices-ea-from-ad', async (req: Request, res: Response) => {
+    const actor = requireAdmin(req, res);
+    if (!actor) return;
+    try {
+      const pool = getActiveDbPool();
+      const result = await syncPracticesAndEaFromAd(req, actor, pool);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      const msg = redactAllSecrets((err as Error)?.message || 'Failed to map practices and EAs from AD.');
+      res.status(500).json({ error: msg });
+    }
+  });
+
   app.patch('/api/admin/groups/:id', async (req: Request, res: Response) => {
     const actor = requireAdmin(req, res);
     if (!actor) return;
@@ -622,8 +2139,8 @@ export function registerUserGroupRoutes(
     const memberRole = (sanitizeText(req.body?.memberRole, 20) === 'owner' ? 'owner' : 'member') as GroupMemberRole;
     const reason = sanitizeText(req.body?.reason, 300);
 
-    const targetUser = state.personas.find((u) => u.id === userId);
-    if (!targetUser) return res.status(404).json({ error: 'User not found.' });
+    const targetUser = await resolveOrProvisionDirectoryUser(req, actor, userId);
+    if (!targetUser) return res.status(404).json({ error: 'User not found in firm directory, Entra ID mirror, or Elite 3E records.' });
     if (grp.restrictedAccess && reason.length < 6) {
       return res.status(400).json({
         error: 'An audit reason (min 6 characters) is required when granting membership in a restricted security group.',
@@ -888,11 +2405,14 @@ export function registerUserGroupRoutes(
           }
         }
 
+        // Auto-map AD departments -> multiple practice groups & Executive Assistant/Assistance -> EA group + tables
+        const adAutoMap = await syncPracticesAndEaFromAd(req, actor, pool);
+
         await recordAudit(req, actor, {
           action: 'ENTRA_DIRECTORY_SYNCED',
           objectType: 'DirectorySync',
           objectId: 'microsoft-graph',
-          afterValue: `newUsersOnly=${newUsersOnly} includeAuthorizedGuests=${includeAuthorizedGuests} guestsIncluded=${plan.guestsIncluded} source=${plan.sourceUserCount} created=${actuallyInserted} updated=${newUsersOnly ? 0 : plan.usersToUpdate.length} unchanged=${plan.unchangedCount} eaAutoAssigned=${plan.autoAssignedEaUsers.length} grpAdded=${plan.membershipsToAdd.length} grpRemoved=${newUsersOnly ? 0 : plan.membershipsToRemove.length} defaultRole=${defaultRole}`,
+          afterValue: `newUsersOnly=${newUsersOnly} includeAuthorizedGuests=${includeAuthorizedGuests} guestsIncluded=${plan.guestsIncluded} source=${plan.sourceUserCount} created=${actuallyInserted} updated=${newUsersOnly ? 0 : plan.usersToUpdate.length} unchanged=${plan.unchangedCount} eaAutoAssigned=${plan.autoAssignedEaUsers.length} grpAdded=${plan.membershipsToAdd.length} grpRemoved=${newUsersOnly ? 0 : plan.membershipsToRemove.length} practiceMapped=${adAutoMap.practiceMembershipsAdded} eaGroupMapped=${adAutoMap.eaMembershipsAdded} defaultRole=${defaultRole}`,
           reason: newUsersOnly
             ? `Microsoft 365 Entra ID add-only sync executed by ${actor.name} (existing users, roles & gate access preserved)`
             : `Microsoft 365 Entra ID differential sync executed by ${actor.name}`,
@@ -1050,10 +2570,45 @@ export function registerUserGroupRoutes(
   // -------------------------------------------------------------------------
   // Elite 3E Partner Sync & Email-Based RBAC Mapping
   // -------------------------------------------------------------------------
-  app.post('/api/admin/elite3e-partners/sync', async (req: Request, res: Response) => {
-    const actor = requirePartnerEaAdmin(req, res);
-    if (!actor) return;
+  interface PartnerSyncResultPayload {
+    ok: true;
+    protocolUsed: 'odata' | 'rest' | 'clients_only';
+    endpointUsed: string | null;
+    warning: string | null;
+    dbSaved: boolean;
+    syncedAt: string;
+    counts: {
+      total: number;
+      partnerTitleMatches: number;
+      added: number;
+      updated: number;
+      fromTimekeeperApi: number;
+      matchedByEmail: number;
+      newlyMatched: number;
+      rolesAutoAssigned: number;
+      skippedOverrides: number;
+      skippedNonPartners: number;
+      promotedMappings: number;
+    };
+  }
 
+  const partnerSyncStatus: {
+    running: boolean;
+    startedAt: string | null;
+    finishedAt: string | null;
+    triggeredBy: string | null;
+    lastError: string | null;
+    lastResult: PartnerSyncResultPayload | null;
+  } = {
+    running: false,
+    startedAt: null,
+    finishedAt: null,
+    triggeredBy: null,
+    lastError: null,
+    lastResult: null,
+  };
+
+  async function executeElite3EPartnerSync(req: Request, actor: UserPersona): Promise<PartnerSyncResultPayload> {
     const tkRes = await fetchElite3ETimekeepersFromPreview({ actorName: actor.name });
     const listingSnap = getListingStoreSnapshot();
 
@@ -1106,7 +2661,7 @@ export function registerUserGroupRoutes(
         objectId: ra.user.email,
         beforeValue: `role=${ra.previousRole}`,
         afterValue: `role+=responsible_partner (3e=${ra.partner.timekeeperId ?? ra.partner.displayName})`,
-        reason: 'Matched Elite 3E partner email address during Partner Sync.',
+        reason: `Matched Elite 3E partner email address with Partner title/category (${ra.partner.title ?? 'Partner'}) during Partner Sync.`,
       });
     }
 
@@ -1129,13 +2684,13 @@ export function registerUserGroupRoutes(
       action: 'ELITE3E_PARTNERS_SYNCED',
       objectType: 'Elite3EPartner',
       objectId: protocolUsed,
-      afterValue: `total=${state.elite3ePartners.length} added=${merged.addedCount} updated=${merged.updatedCount} apiTk=${tkRes.timekeepers.length} autoMatched=${matchRes.matchedPartners.length} rolesAssigned=${matchRes.roleAssignedUsers.length} promotedMappings=${matchRes.promotedMappings.length} dbSaved=${dbSaved}`,
+      afterValue: `total=${state.elite3ePartners.length} added=${merged.addedCount} updated=${merged.updatedCount} apiTk=${tkRes.timekeepers.length} autoMatched=${matchRes.matchedPartners.length} rolesAssigned=${matchRes.roleAssignedUsers.length} skippedNonPartners=${matchRes.skippedNonPartnerUsers.length} promotedMappings=${matchRes.promotedMappings.length} dbSaved=${dbSaved}`,
       reason: tkRes.warning
         ? `Dual-source 3E partner sync (fallback warning: ${tkRes.warning})`
-        : 'Synced partners from Elite 3E timekeepers endpoint and local synced 3E clients.',
+        : 'Synced partners from Elite 3E timekeepers endpoint and local synced 3E clients; auto-role restricted to Partner titles/categories.',
     });
 
-    res.json({
+    return {
       ok: true,
       protocolUsed,
       endpointUsed: tkRes.endpointUsed,
@@ -1144,6 +2699,7 @@ export function registerUserGroupRoutes(
       syncedAt: nowIso,
       counts: {
         total: state.elite3ePartners.length,
+        partnerTitleMatches: state.elite3ePartners.filter((p) => isPartnerTitleOrCategory(p)).length,
         added: merged.addedCount,
         updated: merged.updatedCount,
         fromTimekeeperApi: tkRes.timekeepers.length,
@@ -1151,9 +2707,75 @@ export function registerUserGroupRoutes(
         newlyMatched: matchRes.matchedPartners.length,
         rolesAutoAssigned: matchRes.roleAssignedUsers.length,
         skippedOverrides: matchRes.skippedOverrideUsers.length,
+        skippedNonPartners: matchRes.skippedNonPartnerUsers.length,
         promotedMappings: matchRes.promotedMappings.length,
       },
-    });
+    };
+  }
+
+  app.get('/api/admin/elite3e-partners/sync/status', (req: Request, res: Response) => {
+    const actor = requirePartnerEaAdmin(req, res);
+    if (!actor) return;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ...partnerSyncStatus });
+  });
+
+  app.post('/api/admin/elite3e-partners/sync', async (req: Request, res: Response) => {
+    const actor = requirePartnerEaAdmin(req, res);
+    if (!actor) return;
+
+    if (partnerSyncStatus.running) {
+      return res.status(202).json({
+        accepted: true,
+        alreadyRunning: true,
+        status: { ...partnerSyncStatus },
+      });
+    }
+
+    const useAsync = req.body?.async === true;
+    partnerSyncStatus.running = true;
+    partnerSyncStatus.startedAt = new Date().toISOString();
+    partnerSyncStatus.finishedAt = null;
+    partnerSyncStatus.triggeredBy = actor.name;
+    partnerSyncStatus.lastError = null;
+    partnerSyncStatus.lastResult = null;
+
+    if (useAsync) {
+      void (async () => {
+        try {
+          const result = await executeElite3EPartnerSync(req, actor);
+          partnerSyncStatus.lastResult = result;
+          partnerSyncStatus.lastError = null;
+        } catch (err) {
+          const msg = redactAllSecrets((err as Error)?.message || 'Unexpected error during Elite 3E Partner Sync.');
+          console.error('[Elite 3E Partner Sync] Background sync failed:', msg);
+          partnerSyncStatus.lastError = msg;
+          partnerSyncStatus.lastResult = null;
+        } finally {
+          partnerSyncStatus.running = false;
+          partnerSyncStatus.finishedAt = new Date().toISOString();
+        }
+      })();
+
+      return res.status(202).json({
+        accepted: true,
+        status: { ...partnerSyncStatus },
+      });
+    }
+
+    try {
+      const result = await executeElite3EPartnerSync(req, actor);
+      partnerSyncStatus.lastResult = result;
+      return res.json(result);
+    } catch (err) {
+      const msg = redactAllSecrets((err as Error)?.message || 'Unexpected error during Elite 3E Partner Sync.');
+      console.error('[Elite 3E Partner Sync] Sync failed:', msg);
+      partnerSyncStatus.lastError = msg;
+      return res.status(502).json({ error: msg });
+    } finally {
+      partnerSyncStatus.running = false;
+      partnerSyncStatus.finishedAt = new Date().toISOString();
+    }
   });
 
   app.post('/api/admin/elite3e-partners/:id/link-user', async (req: Request, res: Response) => {
@@ -1241,7 +2863,7 @@ export function registerUserGroupRoutes(
     });
   });
 
-  app.get('/api/admin/partner-ea-mappings', (req: Request, res: Response) => {
+  app.get('/api/admin/partner-ea-mappings', async (req: Request, res: Response) => {
     const user = getActiveUser(req);
     const canAdmin = userHasAnyRole(user, PARTNER_EA_ADMIN_ROLES);
     const canViewAll =
@@ -1262,7 +2884,21 @@ export function registerUserGroupRoutes(
     const userById = new Map(state.personas.map((u) => [u.id, u]));
     const coveredUserIds = new Set<string>();
 
-    // Unified partner rows: every synced 3E partner (linked OR unlinked) + any local responsible_partner user not yet in 3E
+    const includeNonPartners = canAdmin && req.query.includeNonPartners === 'true';
+
+    // Unified partner rows: only Partner-titled 3E records (plus manually linked / actively mapped records)
+    // and local responsible_partner users not covered by any 3E record.
+    // Admins may explicitly pass ?includeNonPartners=true to inspect untitled/non-partner 3E records.
+    const activeMappingPartnerIds = new Set<string>();
+    for (const m of state.partnerEaMappings) {
+      if (m.status === 'active' && m.elite3ePartnerId) {
+        activeMappingPartnerIds.add(m.elite3ePartnerId);
+      }
+    }
+
+    let visible3EPartnerCount = 0;
+    let hiddenNonPartnerCount = 0;
+
     const unifiedPartners: Array<{
       key: string;
       id: string;
@@ -1284,6 +2920,21 @@ export function registerUserGroupRoutes(
     for (const p of state.elite3ePartners) {
       const linkedUser = p.linkedUserId ? userById.get(p.linkedUserId) : undefined;
       if (linkedUser) coveredUserIds.add(linkedUser.id);
+
+      const isTitlePartner = isPartnerTitleOrCategory(p);
+      const isLinkedUserTitlePartner = Boolean(
+        linkedUser?.jobTitle && isPartnerTitleOrCategory({ title: linkedUser.jobTitle, rawJson: {} })
+      );
+      const keepManualOrMapped =
+        (p.manuallyLinked && Boolean(p.linkedUserId)) || activeMappingPartnerIds.has(p.id);
+
+      if (!isTitlePartner && !isLinkedUserTitlePartner && !keepManualOrMapped) {
+        hiddenNonPartnerCount++;
+        if (!includeNonPartners) continue;
+      } else {
+        visible3EPartnerCount++;
+      }
+
       unifiedPartners.push({
         key: `3e:${p.id}`,
         id: p.id,
@@ -1296,7 +2947,7 @@ export function registerUserGroupRoutes(
         linkedUserName: linkedUser?.name ?? null,
         office: p.officeCode ?? linkedUser?.office ?? '—',
         practice: p.practiceCode ?? linkedUser?.practice ?? '—',
-        title: p.title ?? linkedUser?.jobTitle ?? 'Partner (3E)',
+        title: p.title ?? linkedUser?.jobTitle ?? '—',
         source: p.source,
         linkStatus: linkedUser
           ? p.linkMethod === 'manual_admin'
@@ -1331,34 +2982,26 @@ export function registerUserGroupRoutes(
 
     unifiedPartners.sort((a, b) => a.name.localeCompare(b.name));
 
-    const executiveAssistants = state.personas
-      .filter((u) => userHasRole(u, 'executive_assistant'))
-      .map((u) => ({
-        id: u.id,
-        name: u.name,
-        email: u.email,
-        office: u.office,
-        practice: u.practice,
-        jobTitle: u.jobTitle ?? u.roleLabel,
-        active: u.active,
-      }));
+    const EA_TITLE_RE =
+      /\b(executive\s+assistant|executive\s+assistance|exec\.?\s+assistant|exec\.?\s+assistance|legal\s+assistant|personal\s+assistant|administrative\s+assistant|admin\s+assistant|senior\s+ea|ea\s+to|ea\b|p\.?a\.?\s+to|secretary|legal\s+secretary|office\s+coordinator|practice\s+assistant)\b/i;
 
-    const linkableUsers = canAdmin
-      ? state.personas
-          .slice()
-          .sort((a, b) => a.name.localeCompare(b.name))
-          .map((u) => ({
-            id: u.id,
-            name: u.name,
-            email: u.email,
-            office: u.office,
-            practice: u.practice,
-            role: u.role,
-            active: u.active,
-          }))
-      : [];
+    const allDirectoryCandidates = await buildDirectoryCandidates();
+    const mappedEaIds = new Set(mappings.map((m) => m.eaUserId));
+    const executiveAssistants = allDirectoryCandidates
+      .filter((u) => {
+        if (u.hasEaRole) return true;
+        if (mappedEaIds.has(u.id)) return true;
+        return EA_TITLE_RE.test(`${u.jobTitle ?? ''} ${u.roleLabel ?? ''}`);
+      })
+      .sort((a, b) => {
+        if (a.hasEaRole !== b.hasEaRole) return a.hasEaRole ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+
+    const linkableUsers = canAdmin ? allDirectoryCandidates : [];
 
     const snapMeta = loadLocalElite3EPartnersSnapshot();
+    const titleDiagnostics = canAdmin ? summarizeElite3EPartnerTitles(state.elite3ePartners) : undefined;
     res.json({
       canManage: canAdmin,
       mappings,
@@ -1368,9 +3011,13 @@ export function registerUserGroupRoutes(
       syncMeta: {
         lastSyncedAt: snapMeta.lastSyncedAt,
         lastProtocolUsed: snapMeta.lastProtocolUsed,
-        total3EPartners: state.elite3ePartners.length,
+        total3EPartners: visible3EPartnerCount,
+        raw3ERecordsTotal: state.elite3ePartners.length,
+        hiddenNonPartnerCount,
         matchedCount: unifiedPartners.filter((p) => p.linkStatus === 'matched_auto' || p.linkStatus === 'matched_manual').length,
         unlinkedCount: unifiedPartners.filter((p) => p.linkStatus === 'unlinked_3e').length,
+        titleBreakdown: titleDiagnostics?.titleBreakdown ?? [],
+        detectedRawFields: titleDiagnostics?.detectedRawFields ?? [],
       },
       pendingRenewalsByPair: state.documentRenewalRequests
         .filter((dr) => dr.status === 'pending' || dr.status === 'rejected_reupload')
@@ -1416,10 +3063,11 @@ export function registerUserGroupRoutes(
       });
     }
 
-    const ea = state.personas.find((u) => u.id === eaUserId && userHasRole(u, 'executive_assistant'));
+    const ea = await resolveOrProvisionDirectoryUser(req, actor, eaUserId, 'executive_assistant');
     if (!ea) {
-      return res.status(400).json({ error: 'Selected user must hold the executive_assistant role.' });
+      return res.status(400).json({ error: 'Selected user was not found in the firm directory, Entra ID mirror, or Elite 3E records.' });
     }
+    let eaRoleGranted = !userHasRole(ea, 'executive_assistant');
     if (partnerUser && partnerUser.id === ea.id) {
       return res.status(400).json({ error: 'Partner and Executive Assistant must be different users.' });
     }
@@ -1475,6 +3123,32 @@ export function registerUserGroupRoutes(
     };
 
     const pool = getActiveDbPool();
+    if (!userHasRole(ea, 'executive_assistant')) {
+      const nextPrimary: Role = !ea.role || ea.role === 'none' ? 'executive_assistant' : ea.role;
+      const nextRoles = normalizeUserRoles(
+        nextPrimary,
+        [...(ea.roles ?? []), 'executive_assistant'],
+        VALID_ROLES
+      );
+      ea.role = nextPrimary;
+      ea.roles = nextRoles;
+      if (nextPrimary === 'executive_assistant' && !ea.roleLabel) {
+        ea.roleLabel = getDefaultRoleLabel('executive_assistant');
+      }
+      ea.roleManuallyOverridden = true;
+      eaRoleGranted = true;
+      if (pool) {
+        await upsertUserDb(pool, ea).catch((err) => {
+          console.warn('[partner-ea-mappings] Failed to persist granted EA role:', (err as Error).message);
+        });
+      }
+      saveLocalUsersSnapshot({
+        users: state.personas,
+        groups: state.securityGroups,
+        memberships: state.userGroupMemberships,
+      });
+    }
+
     if (pool) {
       try {
         await upsertPartnerEaMappingDb(pool, mapping);
@@ -1490,11 +3164,11 @@ export function registerUserGroupRoutes(
       objectType: 'PartnerEaMapping',
       objectId: mapping.id,
       delegateForUserId: effectivePartnerUserId ?? undefined,
-      afterValue: `partner=${partnerLabel} 3ePartnerId=${effective3EPartnerId ?? 'none'} ea=${ea.name} primary=${isPrimary} scopes=${taskScopes.join(',')}`,
+      afterValue: `partner=${partnerLabel} 3ePartnerId=${effective3EPartnerId ?? 'none'} ea=${ea.name} primary=${isPrimary} scopes=${taskScopes.join(',')}${eaRoleGranted ? ' grantedRole=executive_assistant' : ''}`,
       reason,
     });
 
-    res.status(201).json({ mapping });
+    res.status(201).json({ mapping, eaRoleGranted });
   });
 
   app.patch('/api/admin/partner-ea-mappings/:id', async (req: Request, res: Response) => {

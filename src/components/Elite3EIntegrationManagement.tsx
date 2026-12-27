@@ -184,6 +184,39 @@ export function Elite3EIntegrationManagement({
     error?: string;
   } | null>(null);
 
+  // Full linked person/timekeeper lookup (Entity -> Timekeeper -> TkprDate -> Site -> Address)
+  const [profileQuery, setProfileQuery] = useState('');
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [profileCopied, setProfileCopied] = useState(false);
+  const [profileResult, setProfileResult] = useState<{
+    ok: boolean;
+    status: number;
+    error?: string;
+    summary: {
+      displayName: string | null;
+      entIndex: number | null;
+      entityType: string | null;
+      loadNumber: string | null;
+      tkprIndex: number | null;
+      timekeeperNumber: string | null;
+      email: string | null;
+      rawTitle: string | null;
+      resolvedTitle: string | null;
+      office: string | null;
+      department: string | null;
+      section: string | null;
+      practiceGroup: string | null;
+      status: string | null;
+    } | null;
+    entity: Record<string, unknown> | null;
+    timekeeper: Record<string, unknown> | null;
+    tkprDate: Record<string, unknown> | null;
+    titleLookup: Record<string, unknown> | null;
+    sites: Array<Record<string, unknown>>;
+    addresses: Array<Record<string, unknown>>;
+    steps: Array<{ entitySet: string; filter: string; status: number; rows: number; error?: string }>;
+  } | null>(null);
+
   // Live $metadata EntitySet discovery state
   const [discoverBusy, setDiscoverBusy] = useState(false);
   const [discoveredSets, setDiscoveredSets] = useState<string[]>([]);
@@ -359,6 +392,40 @@ export function Elite3EIntegrationManagement({
       });
     } finally {
       setQBusy(false);
+    }
+  }
+
+  async function runFullProfileLookup() {
+    if (!profileQuery.trim()) return;
+    setProfileBusy(true);
+    setProfileCopied(false);
+    setProfileResult(null);
+    try {
+      const res = await apiRequest<NonNullable<typeof profileResult>>(
+        '/api/admin/elite3e/connections/odata_preview/person-profile',
+        activeUserId,
+        {
+          method: 'POST',
+          body: JSON.stringify({ query: profileQuery.trim() }),
+        }
+      );
+      setProfileResult(res);
+    } catch (err) {
+      setProfileResult({
+        ok: false,
+        status: 400,
+        error: (err as Error).message,
+        summary: null,
+        entity: null,
+        timekeeper: null,
+        tkprDate: null,
+        titleLookup: null,
+        sites: [],
+        addresses: [],
+        steps: [],
+      });
+    } finally {
+      setProfileBusy(false);
     }
   }
 
@@ -726,7 +793,127 @@ export function Elite3EIntegrationManagement({
           </button>
 
           {queryOpen && (
-            <div className="space-y-3 pt-3 border-t border-slate-200 dark:border-slate-800 text-xs">
+            <div className="space-y-4 pt-3 border-t border-slate-200 dark:border-slate-800 text-xs">
+              <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded space-y-2.5">
+                <div>
+                  <div className="font-semibold text-slate-800 dark:text-slate-100">
+                    Full Person / Timekeeper Profile Lookup
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Chains Entity → Timekeeper → TkprDate (+ Title) → Site → Address (email) in one read-only lookup.
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={profileQuery}
+                    onChange={(e) => setProfileQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && profileQuery.trim() && !profileBusy) {
+                        void runFullProfileLookup();
+                      }
+                    }}
+                    placeholder="Name, EntIndex, or Tkpr # (e.g. Chadi Hourani, 0009, 17)"
+                    className="flex-1 min-w-[240px] px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded font-mono"
+                  />
+                  <button
+                    type="button"
+                    disabled={!profileQuery.trim() || profileBusy}
+                    onClick={() => void runFullProfileLookup()}
+                    className="px-3.5 py-1.5 bg-[#1E3A5F] text-white rounded font-medium disabled:opacity-50"
+                  >
+                    {profileBusy ? 'Fetching Profile…' : 'Fetch Full Profile'}
+                  </button>
+                </div>
+                {profileResult && (
+                  <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                    {profileResult.error && (
+                      <div className="text-red-700 dark:text-red-400 font-mono text-[11px]">{profileResult.error}</div>
+                    )}
+                    {profileResult.summary && (
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[11px]">
+                        <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
+                          <div className="text-slate-400">Display Name</div>
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">{profileResult.summary.displayName ?? '—'}</div>
+                        </div>
+                        <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
+                          <div className="text-slate-400">Email (Address)</div>
+                          <div className="font-mono text-slate-900 dark:text-slate-100 break-all">{profileResult.summary.email ?? '—'}</div>
+                        </div>
+                        <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
+                          <div className="text-slate-400">Title (raw / resolved)</div>
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">
+                            {profileResult.summary.resolvedTitle ?? '—'}
+                            {profileResult.summary.rawTitle &&
+                              profileResult.summary.rawTitle !== profileResult.summary.resolvedTitle && (
+                                <span className="ml-1 font-mono font-normal text-slate-500">({profileResult.summary.rawTitle})</span>
+                              )}
+                          </div>
+                        </div>
+                        <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
+                          <div className="text-slate-400">Office / Department</div>
+                          <div className="font-mono text-slate-900 dark:text-slate-100">
+                            {profileResult.summary.office ?? '—'} · {profileResult.summary.department ?? profileResult.summary.practiceGroup ?? '—'}
+                          </div>
+                        </div>
+                        <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
+                          <div className="text-slate-400">EntIndex / EntityType</div>
+                          <div className="font-mono text-slate-900 dark:text-slate-100">
+                            {profileResult.summary.entIndex ?? '—'} · {profileResult.summary.entityType ?? '—'}
+                          </div>
+                        </div>
+                        <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
+                          <div className="text-slate-400">TkprIndex / Number</div>
+                          <div className="font-mono text-slate-900 dark:text-slate-100">
+                            {profileResult.summary.tkprIndex ?? '—'} · {profileResult.summary.timekeeperNumber ?? profileResult.summary.loadNumber ?? '—'}
+                          </div>
+                        </div>
+                        <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
+                          <div className="text-slate-400">Section / Practice</div>
+                          <div className="font-mono text-slate-900 dark:text-slate-100">
+                            {profileResult.summary.section ?? '—'} · {profileResult.summary.practiceGroup ?? '—'}
+                          </div>
+                        </div>
+                        <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
+                          <div className="text-slate-400">Timekeeper Status</div>
+                          <div className="font-mono text-slate-900 dark:text-slate-100">{profileResult.summary.status ?? '—'}</div>
+                        </div>
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap gap-1.5 font-mono text-[10px] text-slate-500">
+                        {profileResult.steps.map((st, idx) => (
+                          <span
+                            key={`${st.entitySet}-${idx}`}
+                            className={`px-1.5 py-0.5 rounded border ${
+                              st.status >= 200 && st.status < 300
+                                ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-300'
+                                : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300'
+                            }`}
+                          >
+                            {st.entitySet}: HTTP {st.status} ({st.rows} row{st.rows === 1 ? '' : 's'})
+                          </span>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(JSON.stringify(profileResult, null, 2));
+                          setProfileCopied(true);
+                          window.setTimeout(() => setProfileCopied(false), 2000);
+                        }}
+                        className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium text-slate-700 dark:text-slate-200"
+                      >
+                        {profileCopied ? 'Copied JSON' : 'Copy Full JSON'}
+                      </button>
+                    </div>
+                    <pre className="text-[11px] font-mono overflow-x-auto max-h-72 whitespace-pre-wrap break-words p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded text-slate-700 dark:text-slate-300">
+                      {JSON.stringify(profileResult, null, 2)}
+                    </pre>
+                  </div>
+                )}
+              </div>
+
               {discoveredSets.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-[11px] text-slate-500">

@@ -11,6 +11,7 @@ import {
   getActiveDbPool,
   getDbStatus,
   initSupabaseDatabase,
+  isPostgresOnlyMode,
   insertAuditEventDb,
   insertConflictSnapshotDb,
   insertPartyRelationshipDb,
@@ -159,6 +160,7 @@ import {
   getElite3EOverview,
   getElite3EPreviewReadiness,
   isValidElite3EConnectionId,
+  lookupElite3EFullPersonProfile,
   searchElite3EODataPreviewParties,
   syncElite3EListingFromPreview,
   syncFromElite3EODataPreview,
@@ -203,6 +205,7 @@ import {
 import { csvCell } from './src/server/renewalLookupHelper.ts';
 import {
   hardenPrivateStorage,
+  redactAllSecrets,
   resolvePrivateStorageRoot,
   writeEncryptedBufferFileAtomic,
 } from './src/server/cryptoVault.ts';
@@ -260,6 +263,7 @@ import type {
   RequestPartyLink,
   RiskBand,
   RiskModelVersion,
+  Role,
   SecurityGroup,
   StructuredCondition,
   SynonymEntry,
@@ -337,7 +341,7 @@ for (const req of state.requests) {
 }
 
 appendAuditEvent(state.auditLog, {
-  actor: state.personas.find((u) => u.role === 'compliance_mlro')!,
+  actor: state.personas.find((u) => u.role === 'compliance_mlro') ?? state.personas[0],
   action: 'SYSTEM_CONFIG_PUBLISHED',
   objectType: 'RiskModelVersion',
   objectId: publishedModel.version,
@@ -346,7 +350,7 @@ appendAuditEvent(state.auditLog, {
 });
 
 appendAuditEvent(state.auditLog, {
-  actor: state.personas.find((u) => u.role === 'conflicts_counsel')!,
+  actor: state.personas.find((u) => u.role === 'conflicts_counsel') ?? state.personas[0],
   action: 'ETHICAL_WALL_ENFORCED',
   objectType: 'EthicalWall',
   objectId: 'wall-001',
@@ -355,7 +359,7 @@ appendAuditEvent(state.auditLog, {
 });
 
 appendAuditEvent(state.auditLog, {
-  actor: state.personas.find((u) => u.role === 'compliance_mlro')!,
+  actor: state.personas.find((u) => u.role === 'compliance_mlro') ?? state.personas[0],
   action: 'MLRO_RESTRICTED_CASE_OPENED',
   objectType: 'MlroRestrictedCase',
   objectId: 'mlro-001',
@@ -375,7 +379,7 @@ function getActiveUser(req: Request): UserPersona {
   if (isM365SsoRequired()) {
     throw new Error('Unauthorized: Microsoft 365 SSO authentication required.');
   }
-  const userId = (req.headers['x-user-id'] as string) || 'usr-ca-01';
+  const userId = (req.headers['x-user-id'] as string) || 'usr-sjamal-01';
   return state.personas.find((u) => u.id === userId) ?? state.personas[0];
 }
 
@@ -525,22 +529,54 @@ async function startServer() {
         if (dbInit.hydrated.workflowConfigs.length > 0) state.workflowConfigs = dbInit.hydrated.workflowConfigs;
         if (dbInit.hydrated.synonyms.length > 0) state.synonyms = dbInit.hydrated.synonyms;
         const seedReqIds = new Set(['req-001', 'req-002', 'req-003', 'req-004', 'req-005']);
+        const seedRefNums = new Set([
+          'NBI-2026-0104',
+          'NBI-2026-0105',
+          'NBI-2026-0106',
+          'NBI-2026-0107',
+          'NBI-2026-0108',
+        ]);
+        const seedSyntheticUserIds = new Set([
+          'usr-req-01',
+          'usr-fe-01',
+          'usr-rp-01',
+          'usr-rp-02',
+          'usr-ca-01',
+          'usr-cc-01',
+          'usr-kyc-01',
+          'usr-mlro-01',
+          'usr-fin-01',
+          'usr-gc-01',
+          'usr-mc-01',
+          'usr-it-01',
+          'usr-aud-01',
+          'usr-ea-01',
+          'usr-ea-02',
+          'usr-ea-03',
+        ]);
+        const isSeededBootReq = (r: IntakeRequest) =>
+          seedReqIds.has(r.id) ||
+          seedRefNums.has(r.referenceNumber) ||
+          seedSyntheticUserIds.has(r.requesterId) ||
+          seedSyntheticUserIds.has(r.responsiblePartnerId) ||
+          (r.requesterEmail || '').trim().toLowerCase().endsWith('@hourani-synthetic.ae');
         const localReqSnap = loadLocalRequestsSnapshot();
         const dbRequests = dbInit.hydrated.requests ?? [];
         const dbReqIds = new Set(dbRequests.map((r) => r.id));
         const inMemoryOnly = state.requests.filter(
-          (r) => !dbReqIds.has(r.id) && !seedReqIds.has(r.id)
+          (r) => !dbReqIds.has(r.id) && !isSeededBootReq(r)
         );
         const snapOnly = (localReqSnap?.requests ?? []).filter(
           (r) =>
             !dbReqIds.has(r.id) &&
-            !seedReqIds.has(r.id) &&
+            !isSeededBootReq(r) &&
             !inMemoryOnly.some((m) => m.id === r.id)
         );
         if (dbRequests.length > 0) {
           state.requests = [...inMemoryOnly, ...snapOnly, ...dbRequests];
-        } else if (snapOnly.length > 0) {
-          state.requests = [...inMemoryOnly, ...snapOnly, ...state.requests.filter((r) => seedReqIds.has(r.id))];
+        } else {
+          // Do not resurrect old seeded demo intakes if PostgreSQL has been cleared
+          state.requests = [...inMemoryOnly, ...snapOnly];
         }
         console.info(
           `[Requests] Hydrated ${dbRequests.length} request(s) from PostgreSQL (${snapOnly.length} restored from local snapshot, total active: ${state.requests.length}).`
@@ -680,12 +716,17 @@ async function startServer() {
             console.warn('hydrateNexlStoreFromDb warning:', (e as Error).message);
           }
         }
-        saveLocalUsersSnapshot({
-          users: state.personas,
-          groups: state.securityGroups,
-          memberships: state.userGroupMemberships,
-        });
-      } else {
+        await purgeHouraniSyntheticUsers(activePool).catch((err) =>
+          console.warn('[purge-synthetic] startup cleanup warning:', (err as Error).message)
+        );
+        if (!isPostgresOnlyMode()) {
+          saveLocalUsersSnapshot({
+            users: state.personas,
+            groups: state.securityGroups,
+            memberships: state.userGroupMemberships,
+          });
+        }
+      } else if (!isPostgresOnlyMode()) {
         // DB unreachable during boot: hydrate ALL persisted local encrypted tables so edits to users, requests, parties, walls, settings, risk models, etc. stay intact!
         const restoredTables = hydrateStateFromLocalTables(
           state as unknown as Record<string, unknown>,
@@ -693,7 +734,7 @@ async function startServer() {
         );
         if (restoredTables.tablesRestored > 0) {
           console.info(
-            `[LocalStore] Restored ${restoredTables.tablesRestored} encrypted table(s) from .private-storage/tables (${restoredTables.names.join(', ')}).`
+            `[LocalStore] Restored ${restoredTables.tablesRestored} encrypted table(s) from persistent encrypted storage (${restoredTables.names.join(', ')}).`
           );
         } else {
           // Legacy snapshot fallback for pre-migration environments
@@ -730,6 +771,10 @@ async function startServer() {
             console.info(`[Partner–EA] Restored ${localMappingsSnap.length} mapping(s) from encrypted local snapshot.`);
           }
         }
+      } else {
+        console.error(
+          `[PostgreSQL-only] Database is required but unreachable at boot (${getDbStatus().lastError || 'DATABASE_URL not configured'}). Local JSON fallback is disabled.`
+        );
       }
       // Always hydrate integration settings (even when PostgreSQL is offline) so TEST/PROD & vendor toggles survive restarts
       await initIntegrationSettingsStore().catch((err) =>
@@ -743,26 +788,32 @@ async function startServer() {
         ...state.vendorStatus,
         ...persistedIntFinal.vendorStatus,
       };
-      // Ensure local encrypted tables exist & match current hydrated state
-      persistDirtyLocalTables(state, phase567Extra, {
-        onPersonasChanged: () =>
-          saveLocalUsersSnapshot({
-            users: state.personas,
-            groups: state.securityGroups,
-            memberships: state.userGroupMemberships,
-          }),
-        onRequestsChanged: () => saveLocalRequestsSnapshot(state.requests),
-        onPartnerEaChanged: () => saveLocalPartnerEaMappingsSnapshot(state.partnerEaMappings),
-      });
+      // Remove any leftover @hourani-synthetic.ae users restored from local snapshots
+      await purgeHouraniSyntheticUsers(null).catch(() => null);
+      // Ensure local encrypted tables exist & match current hydrated state (disabled in PostgreSQL-only mode)
+      if (!isPostgresOnlyMode()) {
+        persistDirtyLocalTables(state, phase567Extra, {
+          onPersonasChanged: () =>
+            saveLocalUsersSnapshot({
+              users: state.personas,
+              groups: state.securityGroups,
+              memberships: state.userGroupMemberships,
+            }),
+          onRequestsChanged: () => saveLocalRequestsSnapshot(state.requests),
+          onPartnerEaChanged: () => saveLocalPartnerEaMappingsSnapshot(state.partnerEaMappings),
+        });
+      }
       dbHydrated = true;
       return dbInit;
     })
     .catch(async (err) => {
       console.error('Background Supabase init error:', err);
-      hydrateStateFromLocalTables(
-        state as unknown as Record<string, unknown>,
-        phase567Extra
-      );
+      if (!isPostgresOnlyMode()) {
+        hydrateStateFromLocalTables(
+          state as unknown as Record<string, unknown>,
+          phase567Extra
+        );
+      }
       await initIntegrationSettingsStore().catch(() => {});
       const persistedIntErr = getCachedIntegrationSettings();
       if (persistedIntErr.bridgerEnvironment) {
@@ -848,9 +899,12 @@ async function startServer() {
     next();
   });
 
-  // Auto-persist any changed table to its dedicated encrypted local file after every successful mutating API call
+  // Auto-persist any changed table to its dedicated encrypted local file after every successful mutating API call (disabled in PostgreSQL-only mode)
   app.use('/api', (req, res, next) => {
-    if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') {
+    if (
+      !isPostgresOnlyMode() &&
+      (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE')
+    ) {
       res.on('finish', () => {
         if (res.statusCode >= 200 && res.statusCode < 400) {
           persistDirtyLocalTables(state, phase567Extra, {
@@ -902,21 +956,25 @@ async function startServer() {
       if (dbUser) {
         if (!state.personas.some((u) => u.id === dbUser.id || u.email.toLowerCase() === dbUser.email.toLowerCase())) {
           state.personas.push(dbUser);
-          saveLocalUsersSnapshot({
-            users: state.personas,
-            groups: state.securityGroups,
-            memberships: state.userGroupMemberships,
-          });
+          if (!isPostgresOnlyMode()) {
+            saveLocalUsersSnapshot({
+              users: state.personas,
+              groups: state.securityGroups,
+              memberships: state.userGroupMemberships,
+            });
+          }
         }
         return dbUser;
       }
-      const localSnap = loadLocalUsersSnapshot();
-      const snapUser = localSnap?.users.find((u) => u.email.toLowerCase() === email);
-      if (snapUser) {
-        if (!state.personas.some((u) => u.id === snapUser.id || u.email.toLowerCase() === snapUser.email.toLowerCase())) {
-          state.personas.push(snapUser);
+      if (!isPostgresOnlyMode()) {
+        const localSnap = loadLocalUsersSnapshot();
+        const snapUser = localSnap?.users.find((u) => u.email.toLowerCase() === email);
+        if (snapUser) {
+          if (!state.personas.some((u) => u.id === snapUser.id || u.email.toLowerCase() === snapUser.email.toLowerCase())) {
+            state.personas.push(snapUser);
+          }
+          return snapUser;
         }
-        return snapUser;
       }
       return null;
     });
@@ -961,11 +1019,13 @@ async function startServer() {
           ])
           .catch(() => {});
       }
-      saveLocalUsersSnapshot({
-        users: state.personas,
-        groups: state.securityGroups,
-        memberships: state.userGroupMemberships,
-      });
+      if (!isPostgresOnlyMode()) {
+        saveLocalUsersSnapshot({
+          users: state.personas,
+          groups: state.securityGroups,
+          memberships: state.userGroupMemberships,
+        });
+      }
     }
     if (result.mfaVerified) {
       result.persona.mfaVerified = true;
@@ -979,6 +1039,30 @@ async function startServer() {
       mfaVerified: result.mfaVerified,
       provider: 'azure',
     };
+    next();
+  });
+
+  // Fail-closed PostgreSQL-only guard: block mutating API writes when PostgreSQL + RLS is required but disconnected
+  app.use('/api', (req: Request, res: Response, next) => {
+    const subPath = req.path || '';
+    const isMutating =
+      req.method === 'POST' ||
+      req.method === 'PUT' ||
+      req.method === 'PATCH' ||
+      req.method === 'DELETE';
+    if (
+      isMutating &&
+      isPostgresOnlyMode() &&
+      !getDbStatus().connected &&
+      !subPath.startsWith('/auth/') &&
+      subPath !== '/integrations/sanctions/uae-push'
+    ) {
+      const dbStatus = getDbStatus();
+      return res.status(503).json({
+        error: `PostgreSQL database with RLS is required but currently disconnected (${dbStatus.lastError || 'DATABASE_URL not configured'}). Local fallback storage is disabled.`,
+        code: 'POSTGRESQL_REQUIRED',
+      });
+    }
     next();
   });
 
@@ -1213,6 +1297,7 @@ async function startServer() {
         dbConnected: dbStatus.connected,
         dbError: dbStatus.lastError,
         dbDiagnostics: dbStatus.diagnostics,
+        postgresOnly: dbStatus.postgresOnly,
         localTableStore: getLocalTableStoreStatus(),
       },
       reconciliation: buildReconciliationReport(state.requests, state.integrationJobs),
@@ -1534,12 +1619,26 @@ async function startServer() {
   });
 
   app.post('/api/requests', async (req: Request, res: Response) => {
-    const user = getActiveUser(req);
-    const body = req.body ?? {};
-    const allocated = await allocateNextRequestIdentifiers(state.requests, state.parties);
-    const newId = allocated.requestId;
-    const refNo = allocated.referenceNumber;
-    let nextPartySeq = allocated.nextPartyNum;
+    try {
+      const user = getActiveUser(req);
+      const body = req.body ?? {};
+      const clientSubmissionId = String(
+        body.clientSubmissionId || req.headers['x-idempotency-key'] || ''
+      ).trim();
+      if (clientSubmissionId) {
+        const existingDup = state.requests.find(
+          (r) =>
+            (r.dynamicFields as Record<string, unknown> | undefined)?._clientSubmissionId ===
+            clientSubmissionId
+        );
+        if (existingDup) {
+          return res.status(200).json(sanitizeRequestForRole(user, existingDup));
+        }
+      }
+      const allocated = await allocateNextRequestIdentifiers(state.requests, state.parties);
+      const newId = allocated.requestId;
+      const refNo = allocated.referenceNumber;
+      let nextPartySeq = allocated.nextPartyNum;
 
     // Create or link client party (also materialize 3E live/catalog prefill parties not yet in state.parties)
     let clientPartyId = body.clientPartyId as string | undefined;
@@ -1709,21 +1808,16 @@ async function startServer() {
     const activeWorkflow = state.workflowConfigs.find((w) => w.status === 'published') ?? state.workflowConfigs[0];
     const isSubmit = Boolean(body.submitNow);
     const reqRpId = typeof body.responsiblePartnerId === 'string' ? body.responsiblePartnerId.trim() : '';
-    const matchedPersonaPartner = reqRpId ? state.personas.find((p) => p.id === reqRpId) : undefined;
-    const matchedThreeETkpr = reqRpId.startsWith('3e-tk:')
-      ? state.threeECatalog?.timekeepers?.find(
-          (tk) => tk.timekeeperId?.toLowerCase() === reqRpId.slice('3e-tk:'.length).toLowerCase()
-        )
-      : undefined;
-    const fallbackPartner = state.personas.find((p) => p.role === 'responsible_partner') ?? user;
-    const partner = matchedPersonaPartner ?? (matchedThreeETkpr
-      ? {
-          id: `3e-tk:${matchedThreeETkpr.timekeeperId}`,
-          name: `${matchedThreeETkpr.displayName} (${matchedThreeETkpr.timekeeperId})`,
-        }
-      : body.responsiblePartnerName && reqRpId
-        ? { id: reqRpId, name: String(body.responsiblePartnerName).trim() }
-        : fallbackPartner);
+    const activePartnerUsers = state.personas.filter(
+      (p) => p.active !== false && userHasRole(p, 'responsible_partner')
+    );
+    const matchedPersonaPartner = reqRpId ? activePartnerUsers.find((p) => p.id === reqRpId) : undefined;
+    if (reqRpId && !matchedPersonaPartner) {
+      return res.status(400).json({
+        error: 'Responsible Partner must be an active user with the responsible_partner role.',
+      });
+    }
+    const partner = matchedPersonaPartner ?? activePartnerUsers[0] ?? user;
 
     const allClientParties = [...(clientParty ? [clientParty] : []), ...extraClientParties];
     const fastTrackEligible =
@@ -1812,7 +1906,10 @@ async function startServer() {
         : body.dynamicFields?.existingMatterNumber
           ? String(body.dynamicFields.existingMatterNumber).trim()
           : undefined,
-      dynamicFields: typeof body.dynamicFields === 'object' && body.dynamicFields ? body.dynamicFields : {},
+      dynamicFields: {
+        ...(typeof body.dynamicFields === 'object' && body.dynamicFields ? body.dynamicFields : {}),
+        ...(clientSubmissionId ? { _clientSubmissionId: clientSubmissionId } : {}),
+      },
       structuredConditions: [],
       briefDocuments: Array.isArray(body.briefDocuments) ? body.briefDocuments : [],
       duplicateCheckCompletedAt: body.duplicateCheckCompletedAt || (isSubmit ? now : undefined),
@@ -1909,7 +2006,15 @@ async function startServer() {
       reason: 'New business intake capture',
     });
 
-    res.status(201).json(sanitizeRequestForRole(user, newReq));
+      res.status(201).json(sanitizeRequestForRole(user, newReq));
+    } catch (err) {
+      console.error('POST /api/requests unhandled error:', (err as Error)?.message ?? err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: (err as Error)?.message || 'Failed to create intake request.',
+        });
+      }
+    }
   });
 
   app.post('/api/requests/:id/transition', async (req: Request, res: Response) => {
@@ -5964,26 +6069,92 @@ async function startServer() {
     res.json({ candidate, survivor, absorbed });
   });
 
-  app.post('/api/integrations/3e-sync', async (req: Request, res: Response) => {
-    const user = getActiveUser(req);
-    if (
-      !userHasAnyRole(user, [
-        'it_admin',
-        'compliance_mlro',
-        'general_counsel',
-        'finance',
-        'conflicts_analyst',
-        'conflicts_counsel',
-        'kyc_analyst',
-        'responsible_partner',
-      ])
-    ) {
-      return res.status(403).json({ error: 'Not authorized to trigger Elite 3E catalog sync.' });
-    }
-    const body = (req.body ?? {}) as { idempotencyKey?: string; scope?: string; sinceUtc?: string; mode?: 'auto' | 'delta' | 'full' };
-    const idempotencyKey = body.idempotencyKey?.trim() || `idem-3e-sync-${Date.now()}`;
-    const correlationId = `corr-${crypto.randomUUID().slice(0, 8)}`;
+  interface ThreeESyncSummaryPayload {
+    runRecord: ThreeESyncRunRecord;
+    newlyImportedParties: number;
+    discoveredEntitySets?: string[];
+    liveFallbackReason?: string;
+    syncType: 'full' | 'delta';
+    localSyncMeta: ReturnType<typeof getLocalElite3ESyncMeta>;
+    deltaStats?: {
+      clientsInserted: number;
+      clientsUpdated: number;
+      mattersInserted: number;
+      mattersUpdated: number;
+      partiesInserted: number;
+      partiesUpdated: number;
+      timekeepersInserted: number;
+      arInserted: number;
+    };
+    fetchedCounts: {
+      clients: number;
+      matters: number;
+      parties: number;
+      timekeepers: number;
+      offices: number;
+      practices: number;
+      arBilling: number;
+    };
+    counts: {
+      clients: number;
+      matters: number;
+      parties: number;
+      timekeepers: number;
+      offices: number;
+      practices: number;
+      arBilling: number;
+    };
+    syncResponse: {
+      mode: string;
+      warnings?: string[];
+      error?: string;
+      correlationId: string;
+      syncedAtUtc: string;
+    };
+    job: IntegrationJob;
+  }
 
+  const THREE_E_SYNC_ROLES: Role[] = [
+    'it_admin',
+    'compliance_mlro',
+    'general_counsel',
+    'finance',
+    'conflicts_analyst',
+    'conflicts_counsel',
+    'kyc_analyst',
+    'responsible_partner',
+  ];
+
+  const threeESyncStatus: {
+    running: boolean;
+    syncType: 'full' | 'delta' | null;
+    correlationId: string | null;
+    startedAt: string | null;
+    finishedAt: string | null;
+    triggeredBy: string | null;
+    lastError: string | null;
+    lastResult: ThreeESyncSummaryPayload | null;
+  } = {
+    running: false,
+    syncType: null,
+    correlationId: null,
+    startedAt: null,
+    finishedAt: null,
+    triggeredBy: null,
+    lastError: null,
+    lastResult: null,
+  };
+
+  async function executeThreeECatalogSync(params: {
+    req: Request;
+    user: UserPersona;
+    idempotencyKey: string;
+    correlationId: string;
+    scope?: string;
+    sinceUtc?: string;
+    mode?: 'auto' | 'delta' | 'full';
+  }): Promise<{ ok: true; statusCode: 200; summary: ThreeESyncSummaryPayload; fullCatalog: ThreeESyncResponse & { discoveredEntitySets?: string[] } } | { ok: false; statusCode: number; error: string; body: Record<string, unknown> }> {
+    const { req, user, idempotencyKey, correlationId, scope, sinceUtc, mode } = params;
     const readiness = getElite3EPreviewReadiness();
     const useLiveODataPreview = state.vendorStatus.threeEAvailable && readiness.ready;
     const liveFallbackReason = !useLiveODataPreview
@@ -5995,7 +6166,9 @@ async function startServer() {
     const priorLocalSnapshot = loadLocalElite3ECatalog();
     const priorLocalMeta = priorLocalSnapshot?.meta ?? getLocalElite3ESyncMeta();
     const effectiveSyncType: 'full' | 'delta' =
-      body.mode === 'full' || !priorLocalMeta.hasLocalSnapshot ? 'full' : 'delta';
+      mode === 'full' || !priorLocalMeta.hasLocalSnapshot ? 'full' : 'delta';
+
+    threeESyncStatus.syncType = effectiveSyncType;
 
     if (!useLiveODataPreview) {
       const heldError =
@@ -6026,7 +6199,7 @@ async function startServer() {
         id: `3esync-${crypto.randomUUID().slice(0, 8)}`,
         correlationId,
         idempotencyKey,
-        resourceScope: `${effectiveSyncType}:${body.scope || 'clients,matters,parties,timekeepers,offices,practices,ar_billing'}`,
+        resourceScope: `${effectiveSyncType}:${scope || 'clients,matters,parties,timekeepers,offices,practices,ar_billing'}`,
         status: 'held_vendor_unavailable',
         recordsSynced: 0,
         createdBy: user.name,
@@ -6042,12 +6215,12 @@ async function startServer() {
         reason: 'Fail-closed policy applied (held_vendor_unavailable)',
         correlationId,
       });
-      return res.status(503).json({
+      return {
+        ok: false,
+        statusCode: 503,
         error: heldError,
-        syncResponse: heldSyncResponse,
-        runRecord,
-        job,
-      });
+        body: { error: heldError, syncResponse: heldSyncResponse, runRecord, job },
+      };
     }
 
     const rawSyncResponse = await syncFromElite3EODataPreview({
@@ -6055,7 +6228,7 @@ async function startServer() {
       correlationId,
       actorName: user.name,
       syncType: effectiveSyncType,
-      sinceUtc: body.sinceUtc,
+      sinceUtc,
       existingWatermarks: priorLocalMeta.watermarks,
       existingDeltaFields: priorLocalMeta.deltaFields,
       existingCatalog: priorLocalSnapshot
@@ -6096,14 +6269,13 @@ async function startServer() {
       id: `3esync-${crypto.randomUUID().slice(0, 8)}`,
       correlationId: rawSyncResponse.correlationId,
       idempotencyKey: rawSyncResponse.idempotencyKey,
-      resourceScope: `${effectiveSyncType}:${body.scope || 'clients,matters,parties,timekeepers,offices,practices,ar_billing'}`,
+      resourceScope: `${effectiveSyncType}:${scope || 'clients,matters,parties,timekeepers,offices,practices,ar_billing'}`,
       status: rawSyncResponse.ok ? 'completed' : 'held_vendor_unavailable',
       recordsSynced: rawSyncResponse.ok ? fetchedTotal : 0,
       createdBy: user.name,
       createdAt: rawSyncResponse.syncedAtUtc,
     };
     state.threeESyncRuns.unshift(runRecord);
-    // Keep DB audit JSON bounded when full catalog exceeds 2,000 rows
     const dbPayload =
       fetchedTotal > 2000
         ? {
@@ -6127,28 +6299,17 @@ async function startServer() {
         reason: `Fail-closed policy applied (${rawSyncResponse.mode})`,
         correlationId: rawSyncResponse.correlationId,
       });
-      return res.status(503).json({
-        error: rawSyncResponse.error,
-        syncResponse: rawSyncResponse,
-        runRecord,
-        job,
-      });
+      return {
+        ok: false,
+        statusCode: 503,
+        error: rawSyncResponse.error || 'Elite 3E sync returned unavailable status.',
+        body: { error: rawSyncResponse.error, syncResponse: rawSyncResponse, runRecord, job },
+      };
     }
 
     let syncResponse: ThreeESyncResponse & { discoveredEntitySets?: string[] } = rawSyncResponse;
     let localSyncMeta = priorLocalMeta;
-    let deltaStats:
-      | {
-          clientsInserted: number;
-          clientsUpdated: number;
-          mattersInserted: number;
-          mattersUpdated: number;
-          partiesInserted: number;
-          partiesUpdated: number;
-          timekeepersInserted: number;
-          arInserted: number;
-        }
-      | undefined;
+    let deltaStats: ThreeESyncSummaryPayload['deltaStats'];
 
     if (useLiveODataPreview) {
       const liveExtras = rawSyncResponse as typeof rawSyncResponse & {
@@ -6189,6 +6350,7 @@ async function startServer() {
       if (p.threeEPartyId) existingThreeEIds.add(p.threeEPartyId.toLowerCase());
       if (p.nameEn) existingNamesLower.add(p.nameEn.toLowerCase());
     }
+    const partiesToPersist: PartyRecord[] = [];
     let newlyImportedParties = 0;
     const MAX_BULK_DB_UPSERTS = 500;
     for (const tp of rawSyncResponse.parties) {
@@ -6227,8 +6389,15 @@ async function startServer() {
       state.parties.push(imported);
       newlyImportedParties++;
       if (newlyImportedParties <= MAX_BULK_DB_UPSERTS) {
-        await upsertPartyDb(user, imported).catch(() => {});
+        partiesToPersist.push(imported);
       }
+    }
+    // Batch PostgreSQL upserts in parallel chunks instead of 500 sequential round-trips
+    const UPSERT_CHUNK = 20;
+    for (let i = 0; i < partiesToPersist.length; i += UPSERT_CHUNK) {
+      await Promise.all(
+        partiesToPersist.slice(i, i + UPSERT_CHUNK).map((p) => upsertPartyDb(user, p).catch(() => {}))
+      );
     }
 
     await recordAudit(req, user, {
@@ -6240,8 +6409,7 @@ async function startServer() {
       correlationId: syncResponse.correlationId,
     });
 
-    res.json({
-      syncResponse,
+    const summary: ThreeESyncSummaryPayload = {
       runRecord,
       newlyImportedParties,
       discoveredEntitySets: syncResponse.discoveredEntitySets,
@@ -6259,8 +6427,144 @@ async function startServer() {
         practices: syncResponse.practices.length,
         arBilling: syncResponse.arBilling.length,
       },
+      syncResponse: {
+        mode: syncResponse.mode,
+        warnings: syncResponse.warnings,
+        error: syncResponse.error,
+        correlationId: syncResponse.correlationId,
+        syncedAtUtc: syncResponse.syncedAtUtc,
+      },
       job,
-    });
+    };
+
+    return { ok: true, statusCode: 200, summary, fullCatalog: syncResponse };
+  }
+
+  app.get('/api/integrations/3e-sync/status', (req: Request, res: Response) => {
+    const user = getActiveUser(req);
+    if (!userHasAnyRole(user, THREE_E_SYNC_ROLES)) {
+      return res.status(403).json({ error: 'Not authorized to view Elite 3E catalog sync status.' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ...threeESyncStatus });
+  });
+
+  app.post('/api/integrations/3e-sync', async (req: Request, res: Response) => {
+    const user = getActiveUser(req);
+    if (!userHasAnyRole(user, THREE_E_SYNC_ROLES)) {
+      return res.status(403).json({ error: 'Not authorized to trigger Elite 3E catalog sync.' });
+    }
+    const body = (req.body ?? {}) as {
+      idempotencyKey?: string;
+      scope?: string;
+      sinceUtc?: string;
+      mode?: 'auto' | 'delta' | 'full';
+      async?: boolean;
+    };
+    const idempotencyKey = body.idempotencyKey?.trim() || `idem-3e-sync-${Date.now()}`;
+    const correlationId = `corr-${crypto.randomUUID().slice(0, 8)}`;
+
+    if (threeESyncStatus.running) {
+      return res.status(202).json({
+        accepted: true,
+        alreadyRunning: true,
+        status: { ...threeESyncStatus },
+      });
+    }
+
+    const priorLocalMeta = getLocalElite3ESyncMeta();
+    const plannedType: 'full' | 'delta' =
+      body.mode === 'full' || !priorLocalMeta.hasLocalSnapshot ? 'full' : 'delta';
+
+    if (body.async === true) {
+      threeESyncStatus.running = true;
+      threeESyncStatus.syncType = plannedType;
+      threeESyncStatus.correlationId = correlationId;
+      threeESyncStatus.startedAt = new Date().toISOString();
+      threeESyncStatus.finishedAt = null;
+      threeESyncStatus.triggeredBy = user.name;
+      threeESyncStatus.lastError = null;
+      threeESyncStatus.lastResult = null;
+
+      void (async () => {
+        try {
+          const outcome = await executeThreeECatalogSync({
+            req,
+            user,
+            idempotencyKey,
+            correlationId,
+            scope: body.scope,
+            sinceUtc: body.sinceUtc,
+            mode: body.mode,
+          });
+          if (outcome.ok) {
+            threeESyncStatus.lastResult = outcome.summary;
+            threeESyncStatus.lastError = null;
+          } else {
+            threeESyncStatus.lastError = outcome.error;
+            threeESyncStatus.lastResult = null;
+          }
+        } catch (err) {
+          const msg = redactAllSecrets((err as Error)?.message || 'Unexpected error during Elite 3E sync.');
+          console.error('[Elite 3E Sync] Background sync failed:', msg);
+          threeESyncStatus.lastError = msg;
+          threeESyncStatus.lastResult = null;
+        } finally {
+          threeESyncStatus.running = false;
+          threeESyncStatus.finishedAt = new Date().toISOString();
+        }
+      })();
+
+      return res.status(202).json({
+        accepted: true,
+        status: { ...threeESyncStatus },
+      });
+    }
+
+    threeESyncStatus.running = true;
+    threeESyncStatus.syncType = plannedType;
+    threeESyncStatus.correlationId = correlationId;
+    threeESyncStatus.startedAt = new Date().toISOString();
+    threeESyncStatus.finishedAt = null;
+    threeESyncStatus.triggeredBy = user.name;
+    threeESyncStatus.lastError = null;
+    threeESyncStatus.lastResult = null;
+
+    try {
+      const outcome = await executeThreeECatalogSync({
+        req,
+        user,
+        idempotencyKey,
+        correlationId,
+        scope: body.scope,
+        sinceUtc: body.sinceUtc,
+        mode: body.mode,
+      });
+      if (!outcome.ok) {
+        threeESyncStatus.lastError = outcome.error;
+        return res.status(outcome.statusCode).json(outcome.body);
+      }
+      threeESyncStatus.lastResult = outcome.summary;
+      const fetchedTotal =
+        outcome.summary.fetchedCounts.clients +
+        outcome.summary.fetchedCounts.matters +
+        outcome.summary.fetchedCounts.parties +
+        outcome.summary.fetchedCounts.timekeepers +
+        outcome.summary.fetchedCounts.arBilling;
+      return res.json({
+        ...outcome.summary,
+        // Keep HTTP responses bounded when syncing large catalogs
+        syncResponse: fetchedTotal > 500 ? outcome.summary.syncResponse : outcome.fullCatalog,
+      });
+    } catch (err) {
+      const msg = redactAllSecrets((err as Error)?.message || 'Unexpected error during Elite 3E sync.');
+      console.error('[Elite 3E Sync] Synchronous sync failed:', msg);
+      threeESyncStatus.lastError = msg;
+      return res.status(502).json({ error: msg, correlationId });
+    } finally {
+      threeESyncStatus.running = false;
+      threeESyncStatus.finishedAt = new Date().toISOString();
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -6623,6 +6927,25 @@ async function startServer() {
       objectId: 'odata_preview',
       afterValue: `entity=${entitySet} status=${result.status}`,
       reason: 'Read-only OData Preview GET query (write operations prohibited).',
+    });
+    res.status(result.ok ? 200 : result.status).json(result);
+  });
+
+  app.post('/api/admin/elite3e/connections/odata_preview/person-profile', async (req: Request, res: Response) => {
+    const user = getActiveUser(req);
+    if (!userHasAnyRole(user, ['it_admin', 'compliance_mlro', 'general_counsel'])) {
+      return res.status(403).json({
+        error: 'Only IT Admin, Compliance/MLRO, or General Counsel may run Elite 3E full person profile lookups.',
+      });
+    }
+    const query = String((req.body ?? {}).query ?? '').trim().slice(0, 100);
+    const result = await lookupElite3EFullPersonProfile({ query, actorName: user.name });
+    await recordAudit(req, user, {
+      action: 'ELITE3E_ODATA_PERSON_PROFILE_READ',
+      objectType: 'Elite3EConnection',
+      objectId: 'odata_preview',
+      afterValue: `queryLen=${query.length} status=${result.status} steps=${result.steps.length}`,
+      reason: 'Read-only linked OData Preview lookup (Entity -> Timekeeper -> TkprDate -> Site -> Address).',
     });
     res.status(result.ok ? 200 : result.status).json(result);
   });
@@ -7331,6 +7654,330 @@ async function startServer() {
     state,
     getActiveUser,
     recordAudit,
+  });
+
+  app.post('/api/admin/requests/purge-seeded', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!userHasAnyRole(actor, ['it_admin', 'general_counsel'])) {
+      return res.status(403).json({
+        error: 'Access denied. Only IT Administrator or General Counsel can delete seeded intake requests.',
+      });
+    }
+    const seedIds = ['req-001', 'req-002', 'req-003', 'req-004', 'req-005'];
+    const seedRefs = ['NBI-2026-0104', 'NBI-2026-0105', 'NBI-2026-0106', 'NBI-2026-0107', 'NBI-2026-0108'];
+    const seedSyntheticUserIds = [
+      'usr-req-01',
+      'usr-fe-01',
+      'usr-rp-01',
+      'usr-rp-02',
+      'usr-ca-01',
+      'usr-cc-01',
+      'usr-kyc-01',
+      'usr-mlro-01',
+      'usr-fin-01',
+      'usr-gc-01',
+      'usr-mc-01',
+      'usr-it-01',
+      'usr-aud-01',
+      'usr-ea-01',
+      'usr-ea-02',
+      'usr-ea-03',
+    ];
+    const seedTitlePrefixes = [
+      'al madar holding',
+      'gulf horizon logistics',
+      'crescent dune real estate',
+      'sovereign digital infrastructure fund',
+      'confidential diac arbitration — oasis sovereign',
+    ];
+    const seedSet = new Set(seedIds);
+    const seedRefSet = new Set(seedRefs);
+    const seedUserSet = new Set(seedSyntheticUserIds);
+    const isSeededIntake = (r: IntakeRequest): boolean => {
+      if (seedSet.has(r.id)) return true;
+      if (seedRefSet.has(r.referenceNumber)) return true;
+      if (seedUserSet.has(r.requesterId) || seedUserSet.has(r.responsiblePartnerId)) return true;
+      if ((r.requesterEmail || '').trim().toLowerCase().endsWith('@hourani-synthetic.ae')) return true;
+      const tLow = (r.title || '').trim().toLowerCase();
+      if (seedTitlePrefixes.some((p) => tLow.startsWith(p))) return true;
+      return false;
+    };
+
+    const matchedMemIds = state.requests.filter(isSeededIntake).map((r) => r.id);
+    const pool = getActiveDbPool();
+    const matchedDbIds: string[] = [];
+
+    let deletedRequestsDb = 0;
+    let deletedRenewalsDb = 0;
+    let deletedMlroDb = 0;
+    let deletedBridgerDb = 0;
+    let dbSaved = false;
+
+    if (pool) {
+      try {
+        const found = await pool.query<{ id: string }>(
+          `SELECT id FROM public.requests
+           WHERE id = ANY($1::text[])
+              OR reference_number = ANY($2::text[])
+              OR requester_id = ANY($3::text[])
+              OR responsible_partner_id = ANY($3::text[])
+              OR LOWER(COALESCE(payload_jsonb->>'requesterEmail', '')) LIKE '%@hourani-synthetic.ae'
+              OR LOWER(title) LIKE 'al madar holding%'
+              OR LOWER(title) LIKE 'gulf horizon logistics%'
+              OR LOWER(title) LIKE 'crescent dune real estate%'
+              OR LOWER(title) LIKE 'sovereign digital infrastructure fund%'
+              OR LOWER(title) LIKE 'confidential diac arbitration — oasis sovereign%'`,
+          [seedIds, seedRefs, seedSyntheticUserIds]
+        );
+        for (const row of found.rows) {
+          if (row.id) matchedDbIds.push(row.id);
+        }
+        const targetIds = Array.from(new Set([...seedIds, ...matchedMemIds, ...matchedDbIds]));
+        const bDel = await pool
+          .query(`DELETE FROM public.bridger_screening_runs WHERE request_id = ANY($1::text[])`, [targetIds])
+          .catch(() => ({ rowCount: 0 }));
+        deletedBridgerDb = bDel.rowCount ?? 0;
+        const dDel = await pool
+          .query(`DELETE FROM public.document_renewal_requests WHERE request_id = ANY($1::text[])`, [targetIds])
+          .catch(() => ({ rowCount: 0 }));
+        deletedRenewalsDb = dDel.rowCount ?? 0;
+        const mDel = await pool
+          .query(`DELETE FROM public.mlro_restricted_cases WHERE linked_request_id = ANY($1::text[])`, [targetIds])
+          .catch(() => ({ rowCount: 0 }));
+        deletedMlroDb = mDel.rowCount ?? 0;
+        await pool
+          .query(`DELETE FROM public.mlro_cases WHERE linked_request_id = ANY($1::text[])`, [targetIds])
+          .catch(() => null);
+        await pool
+          .query(`DELETE FROM public.monitoring_alerts WHERE request_id = ANY($1::text[])`, [targetIds])
+          .catch(() => null);
+        await pool
+          .query(`DELETE FROM public.ethical_walls WHERE request_id = ANY($1::text[])`, [targetIds])
+          .catch(() => null);
+        const rDel = await pool.query(`DELETE FROM public.requests WHERE id = ANY($1::text[])`, [targetIds]);
+        deletedRequestsDb = rDel.rowCount ?? 0;
+        dbSaved = true;
+      } catch (err) {
+        console.warn('[purge-seeded] PostgreSQL delete warning:', (err as Error).message);
+      }
+    }
+
+    const purgeSet = new Set([...seedIds, ...matchedMemIds, ...matchedDbIds]);
+
+    const beforeReq = state.requests.length;
+    state.requests = state.requests.filter((r) => !purgeSet.has(r.id) && !isSeededIntake(r));
+    const removedRequestsMem = beforeReq - state.requests.length;
+
+    const beforeWalls = state.ethicalWalls.length;
+    state.ethicalWalls = state.ethicalWalls.filter((w) => !purgeSet.has(w.requestId));
+    const removedWallsMem = beforeWalls - state.ethicalWalls.length;
+
+    const beforeMlro = state.mlroCases.length;
+    state.mlroCases = state.mlroCases.filter((m) => !purgeSet.has(m.linkedRequestId));
+    const removedMlroMem = beforeMlro - state.mlroCases.length;
+
+    const beforeRenewals = state.documentRenewalRequests.length;
+    state.documentRenewalRequests = state.documentRenewalRequests.filter(
+      (dr) => !dr.requestId || !purgeSet.has(dr.requestId)
+    );
+    const removedRenewalsMem = beforeRenewals - state.documentRenewalRequests.length;
+
+    state.monitoringAlerts = state.monitoringAlerts.filter(
+      (a) => !a.requestId || !purgeSet.has(a.requestId)
+    );
+    phase567Extra.ocgObligations = phase567Extra.ocgObligations.filter((o) => !purgeSet.has(o.requestId));
+    phase567Extra.periodicReviews = phase567Extra.periodicReviews.filter((p) => !purgeSet.has(p.requestId));
+    phase567Extra.processRuleEvaluations = phase567Extra.processRuleEvaluations.filter(
+      (e) => !purgeSet.has(e.requestId)
+    );
+
+    saveLocalRequestsSnapshot(state.requests);
+
+    const remainingPreview = state.requests.slice(0, 10).map((r) => ({
+      id: r.id,
+      referenceNumber: r.referenceNumber,
+      title: r.title,
+      requesterId: r.requesterId,
+      responsiblePartnerId: r.responsiblePartnerId,
+    }));
+
+    await recordAudit(req, actor, {
+      action: 'SEEDED_INTAKES_PURGED',
+      objectType: 'IntakeRequest',
+      objectId: Array.from(purgeSet).join(','),
+      afterValue: `removedMem=${removedRequestsMem} deletedDb=${deletedRequestsDb} wallsRemoved=${removedWallsMem} mlroRemoved=${Math.max(removedMlroMem, deletedMlroDb)} renewalsRemoved=${Math.max(removedRenewalsMem, deletedRenewalsDb)} bridgerRemoved=${deletedBridgerDb} remainingRequests=${state.requests.length}`,
+      reason: 'Deleted old seeded demo intake requests and any intakes associated with removed synthetic users.',
+    });
+
+    res.json({
+      ok: true,
+      dbSaved,
+      removedRequests: Math.max(removedRequestsMem, deletedRequestsDb),
+      removedWalls: removedWallsMem,
+      removedMlroCases: Math.max(removedMlroMem, deletedMlroDb),
+      removedRenewals: Math.max(removedRenewalsMem, deletedRenewalsDb),
+      removedBridgerRuns: deletedBridgerDb,
+      remainingRequests: state.requests.length,
+      remainingPreview,
+    });
+  });
+
+  async function purgeHouraniSyntheticUsers(pool: ReturnType<typeof getActiveDbPool>) {
+    const isSyntheticDomain = (email?: string | null) =>
+      (email || '').trim().toLowerCase().endsWith('@hourani-synthetic.ae');
+
+    const memIds = state.personas
+      .filter((u) => isSyntheticDomain(u.email))
+      .map((u) => u.id);
+    const dbIds: string[] = [];
+    let deletedUsersDb = 0;
+    let deletedMembershipsDb = 0;
+    let deletedMappingsDb = 0;
+    let dbSaved = false;
+
+    if (pool) {
+      try {
+        const found = await pool.query<{ id: string }>(
+          `SELECT id FROM public.users WHERE LOWER(email) LIKE '%@hourani-synthetic.ae'`
+        );
+        for (const row of found.rows) {
+          if (row.id) dbIds.push(row.id);
+        }
+        const allIds = Array.from(new Set([...memIds, ...dbIds]));
+        if (allIds.length > 0) {
+          await pool
+            .query(`UPDATE public.users SET manager_id = NULL WHERE manager_id = ANY($1::text[])`, [allIds])
+            .catch(() => null);
+          await pool
+            .query(`UPDATE public.entra_synced_users SET local_user_id = NULL WHERE local_user_id = ANY($1::text[])`, [allIds])
+            .catch(() => null);
+          await pool
+            .query(`UPDATE public.elite3e_partners SET linked_user_id = NULL WHERE linked_user_id = ANY($1::text[])`, [allIds])
+            .catch(() => null);
+          await pool
+            .query(`UPDATE public.document_renewal_requests SET assigned_ea_id = NULL WHERE assigned_ea_id = ANY($1::text[])`, [allIds])
+            .catch(() => null);
+          await pool
+            .query(`UPDATE public.document_renewal_requests SET uploaded_by_ea_id = NULL WHERE uploaded_by_ea_id = ANY($1::text[])`, [allIds])
+            .catch(() => null);
+          await pool
+            .query(`UPDATE public.break_glass_requests SET approver_id = NULL WHERE approver_id = ANY($1::text[])`, [allIds])
+            .catch(() => null);
+          await pool
+            .query(`DELETE FROM public.break_glass_requests WHERE requester_id = ANY($1::text[])`, [allIds])
+            .catch(() => null);
+          await pool
+            .query(`DELETE FROM public.delegations WHERE from_user_id = ANY($1::text[]) OR to_user_id = ANY($1::text[])`, [allIds])
+            .catch(() => null);
+          await pool
+            .query(`DELETE FROM public.ethical_wall_members WHERE user_id = ANY($1::text[])`, [allIds])
+            .catch(() => null);
+          await pool
+            .query(`DELETE FROM public.access_recertifications WHERE user_id = ANY($1::text[])`, [allIds])
+            .catch(() => null);
+          const mapDel = await pool
+            .query(`DELETE FROM public.partner_ea_mappings WHERE partner_user_id = ANY($1::text[]) OR ea_user_id = ANY($1::text[])`, [allIds])
+            .catch(() => ({ rowCount: 0 }));
+          deletedMappingsDb = mapDel.rowCount ?? 0;
+          const memDel = await pool
+            .query(`DELETE FROM public.user_group_memberships WHERE user_id = ANY($1::text[])`, [allIds])
+            .catch(() => ({ rowCount: 0 }));
+          deletedMembershipsDb = memDel.rowCount ?? 0;
+          const uDel = await pool.query(`DELETE FROM public.users WHERE id = ANY($1::text[])`, [allIds]);
+          deletedUsersDb = uDel.rowCount ?? 0;
+        }
+        await pool
+          .query(`DELETE FROM public.entra_synced_users WHERE LOWER(email) LIKE '%@hourani-synthetic.ae'`)
+          .catch(() => null);
+        dbSaved = true;
+      } catch (err) {
+        console.warn('[purge-synthetic] PostgreSQL delete warning:', (err as Error).message);
+      }
+    }
+
+    const rmSet = new Set([...memIds, ...dbIds]);
+    const beforeUsers = state.personas.length;
+    state.personas = state.personas
+      .filter((u) => !rmSet.has(u.id) && !isSyntheticDomain(u.email))
+      .map((u) => (u.managerId && rmSet.has(u.managerId) ? { ...u, managerId: undefined } : u));
+    const removedUsersMem = beforeUsers - state.personas.length;
+
+    const beforeMem = state.userGroupMemberships.length;
+    state.userGroupMemberships = state.userGroupMemberships.filter((m) => !rmSet.has(m.userId));
+    const removedMem = beforeMem - state.userGroupMemberships.length;
+
+    const beforeMaps = state.partnerEaMappings.length;
+    state.partnerEaMappings = state.partnerEaMappings.filter(
+      (m) => !rmSet.has(m.eaUserId) && (!m.partnerUserId || !rmSet.has(m.partnerUserId))
+    );
+    const removedMaps = beforeMaps - state.partnerEaMappings.length;
+
+    state.delegations = state.delegations.filter(
+      (d) => !rmSet.has(d.fromUserId) && !rmSet.has(d.toUserId)
+    );
+    state.breakGlassRequests = state.breakGlassRequests.filter((bg) => !rmSet.has(bg.requesterId));
+    state.accessRecertifications = state.accessRecertifications.filter((r) => !rmSet.has(r.userId));
+    state.ethicalWalls = state.ethicalWalls.map((w) => ({
+      ...w,
+      excludedUserIds: w.excludedUserIds.filter((uid) => !rmSet.has(uid)),
+      memberUserIds: w.memberUserIds.filter((uid) => !rmSet.has(uid)),
+      acknowledgements: w.acknowledgements.filter((a) => !rmSet.has(a.userId)),
+    }));
+    state.documentRenewalRequests = state.documentRenewalRequests.map((dr) => ({
+      ...dr,
+      assignedEaId: dr.assignedEaId && rmSet.has(dr.assignedEaId) ? undefined : dr.assignedEaId,
+      uploadedByEaId: dr.uploadedByEaId && rmSet.has(dr.uploadedByEaId) ? undefined : dr.uploadedByEaId,
+    }));
+    for (const p of state.elite3ePartners) {
+      if (p.linkedUserId && rmSet.has(p.linkedUserId)) {
+        p.linkedUserId = null;
+      }
+    }
+
+    if (removedUsersMem > 0 || removedMem > 0) {
+      saveLocalUsersSnapshot({
+        users: state.personas,
+        groups: state.securityGroups,
+        memberships: state.userGroupMemberships,
+      });
+    }
+    if (removedMaps > 0) {
+      saveLocalPartnerEaMappingsSnapshot(state.partnerEaMappings);
+    }
+
+    return {
+      dbSaved,
+      removedUsers: Math.max(removedUsersMem, deletedUsersDb),
+      removedMemberships: Math.max(removedMem, deletedMembershipsDb),
+      removedMappings: Math.max(removedMaps, deletedMappingsDb),
+      remainingUsers: state.personas.length,
+    };
+  }
+
+  app.post('/api/admin/users/purge-synthetic', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!userHasAnyRole(actor, ['it_admin', 'general_counsel'])) {
+      return res.status(403).json({
+        error: 'Access denied. Only IT Administrator or General Counsel can remove @hourani-synthetic.ae users.',
+      });
+    }
+    const pool = getActiveDbPool();
+    const result = await purgeHouraniSyntheticUsers(pool);
+    await recordAudit(req, actor, {
+      action: 'SYNTHETIC_DOMAIN_USERS_PURGED',
+      objectType: 'User',
+      objectId: '*@hourani-synthetic.ae',
+      afterValue: `removedUsers=${result.removedUsers} removedMemberships=${result.removedMemberships} removedMappings=${result.removedMappings} remainingUsers=${result.remainingUsers} dbSaved=${result.dbSaved}`,
+      reason: 'Removed all @hourani-synthetic.ae users and dependent references across the platform.',
+    });
+    res.json({ ok: true, ...result });
+  });
+
+  // Ensure unmatched /api/* routes always return JSON 404 (never fall through to SPA index.html)
+  app.all('/api/*', (req: Request, res: Response) => {
+    res.status(404).json({
+      error: `API route not found: ${req.method} ${req.path}`,
+    });
   });
 
   // -------------------------------------------------------------------------

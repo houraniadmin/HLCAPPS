@@ -29,6 +29,7 @@ import {
   BootstrapPayload,
   setActiveAccessToken,
   setActiveDelegateForUserId,
+  setAuthTokenRefresher,
 } from './lib/api';
 import {
   fetchPublicAuthConfig,
@@ -148,6 +149,15 @@ export default function App() {
             setActiveAccessToken(tok ?? undefined);
             setSessionToken(tok);
             setSessionEmail(sessionData.session?.user?.email ?? null);
+            setAuthTokenRefresher(async () => {
+              const { data: refreshed } = await sb.auth.refreshSession().catch(() => ({ data: { session: null } }));
+              const nextTok = refreshed?.session?.access_token ?? null;
+              if (nextTok) {
+                setActiveAccessToken(nextTok);
+                setSessionToken(nextTok);
+              }
+              return nextTok;
+            });
 
             const { data: listener } = sb.auth.onAuthStateChange((_event, nextSession) => {
               const nextTok = nextSession?.access_token ?? null;
@@ -158,7 +168,10 @@ export default function App() {
                 setData(null);
               }
             });
-            unsubscribe = () => listener.subscription.unsubscribe();
+            unsubscribe = () => {
+              setAuthTokenRefresher(undefined);
+              listener.subscription.unsubscribe();
+            };
           }
         }
       } catch (err) {

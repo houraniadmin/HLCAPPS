@@ -114,11 +114,18 @@ export function getDbPool(): Pool | null {
   return pool;
 }
 
+export function isPostgresOnlyMode(): boolean {
+  if (process.env.ALLOW_LOCAL_STORE_FALLBACK === 'true') return false;
+  if (process.env.REQUIRE_POSTGRESQL === 'true') return true;
+  return process.env.NODE_ENV === 'production';
+}
+
 export function getDbStatus() {
   return {
     connected: dbConnected,
     lastError: dbLastError,
     diagnostics: dbDiagnostics,
+    postgresOnly: isPostgresOnlyMode(),
   };
 }
 
@@ -310,7 +317,10 @@ export async function initSupabaseDatabase(seed: {
       for (const d of seed.delegations) {
         await p.query(
           `INSERT INTO public.delegations (id, from_user_id, from_user_name, to_user_id, to_user_name, scope, reason, starts_at, expires_at, active)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (id) DO NOTHING`,
+           SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10
+           WHERE EXISTS (SELECT 1 FROM public.users WHERE id = $2)
+             AND EXISTS (SELECT 1 FROM public.users WHERE id = $4)
+           ON CONFLICT (id) DO NOTHING`,
           [d.id, d.fromUserId, d.fromUserName, d.toUserId, d.toUserName, d.scope, d.reason, d.startsAt, d.expiresAt, d.active]
         );
       }
@@ -385,7 +395,9 @@ export async function initSupabaseDatabase(seed: {
           const ack = w.acknowledgements.find((a) => a.userId === uid);
           await p.query(
             `INSERT INTO public.ethical_wall_members (id, wall_id, user_id, member_role, acknowledged_at, acknowledgement_ip)
-             VALUES ($1,$2,$3,'excluded',$4,$5) ON CONFLICT (wall_id, user_id, member_role) DO NOTHING`,
+             SELECT $1,$2,$3,'excluded',$4,$5
+             WHERE EXISTS (SELECT 1 FROM public.users WHERE id = $3)
+             ON CONFLICT (wall_id, user_id, member_role) DO NOTHING`,
             [`wm-${w.id}-ex-${uid}`, w.id, uid, ack?.acknowledgedAt ?? null, ack?.acknowledgementIp ?? null]
           );
         }
@@ -393,7 +405,9 @@ export async function initSupabaseDatabase(seed: {
           const ack = w.acknowledgements.find((a) => a.userId === uid);
           await p.query(
             `INSERT INTO public.ethical_wall_members (id, wall_id, user_id, member_role, acknowledged_at, acknowledgement_ip)
-             VALUES ($1,$2,$3,'included',$4,$5) ON CONFLICT (wall_id, user_id, member_role) DO NOTHING`,
+             SELECT $1,$2,$3,'included',$4,$5
+             WHERE EXISTS (SELECT 1 FROM public.users WHERE id = $3)
+             ON CONFLICT (wall_id, user_id, member_role) DO NOTHING`,
             [`wm-${w.id}-in-${uid}`, w.id, uid, ack?.acknowledgedAt ?? null, ack?.acknowledgementIp ?? null]
           );
         }
@@ -402,7 +416,9 @@ export async function initSupabaseDatabase(seed: {
       for (const bg of seed.breakGlassRequests) {
         await p.query(
           `INSERT INTO public.break_glass_requests (id, requester_id, requester_name, requester_role, target_request_id, target_reference, reason, duration_minutes, status, requires_gc_for_wall, gc_approved, high_priority_alert_sent, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (id) DO NOTHING`,
+           SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13
+           WHERE EXISTS (SELECT 1 FROM public.users WHERE id = $2)
+           ON CONFLICT (id) DO NOTHING`,
           [
             bg.id,
             bg.requesterId,
@@ -445,7 +461,9 @@ export async function initSupabaseDatabase(seed: {
       for (const rec of seed.recertifications) {
         await p.query(
           `INSERT INTO public.access_recertifications (id, quarter, user_id, user_name, user_role, office, practice, entra_object_id, mfa_verified, status, reviewer_id, reviewer_name, notes, reviewed_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (quarter, user_id) DO NOTHING`,
+           SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14
+           WHERE EXISTS (SELECT 1 FROM public.users WHERE id = $3)
+           ON CONFLICT (quarter, user_id) DO NOTHING`,
           [
             rec.id,
             rec.quarter,
@@ -466,8 +484,8 @@ export async function initSupabaseDatabase(seed: {
       }
 
       // Seed initial hash-chained audit events in PostgreSQL
-      const mlro = seed.personas.find((u) => u.role === 'compliance_mlro')!;
-      const cc = seed.personas.find((u) => u.role === 'conflicts_counsel')!;
+      const mlro = seed.personas.find((u) => u.role === 'compliance_mlro') ?? seed.personas[0];
+      const cc = seed.personas.find((u) => u.role === 'conflicts_counsel') ?? seed.personas[0];
       await insertAuditEventDb({
         actor: mlro,
         action: 'SYSTEM_CONFIG_PUBLISHED',
@@ -2139,6 +2157,7 @@ export interface LocalRequestsSnapshot {
 }
 
 export function saveLocalRequestsSnapshot(requests: IntakeRequest[]): void {
+  if (isPostgresOnlyMode()) return;
   try {
     const payload: LocalRequestsSnapshot = {
       savedAt: new Date().toISOString(),

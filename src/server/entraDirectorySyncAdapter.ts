@@ -689,6 +689,8 @@ export async function buildEntraSyncPlan(params: {
       if (prevSnap.department !== eu.department && eu.department && matched.department !== eu.department) {
         next.department = eu.department;
         patch.department = eu.department;
+        next.practice = eu.department;
+        patch.practice = eu.department;
         changes.push('department');
       }
       if (prevSnap.jobTitle !== eu.jobTitle && eu.jobTitle && matched.roleLabel !== eu.jobTitle) {
@@ -716,6 +718,8 @@ export async function buildEntraSyncPlan(params: {
       if (eu.department && matched.department !== eu.department) {
         next.department = eu.department;
         patch.department = eu.department;
+        next.practice = eu.department;
+        patch.practice = eu.department;
         changes.push('department');
       }
       if (eu.jobTitle && (matched.jobTitle ?? '') !== eu.jobTitle) {

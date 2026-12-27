@@ -15,7 +15,7 @@ import {
   UserCheck,
   Users,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, BootstrapPayload, formatAed, formatGstDateTime } from '../lib/api';
 import { isReadOnlyAuditorOnly, userHasAnyRole } from '../lib/roles';
 import type {
@@ -164,6 +164,27 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
   const [threeEPage, setThreeEPage] = useState(1);
   const THREE_E_PAGE_SIZE = 100;
   const [expandedSyncRunId, setExpandedSyncRunId] = useState<string | null>(null);
+  const [syncJobState, setSyncJobState] = useState<{
+    running: boolean;
+    syncType?: 'full' | 'delta' | null;
+    startedAt?: string | null;
+    correlationId?: string | null;
+  } | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const onFeedbackRef = useRef(onFeedback);
+  const onRefreshRef = useRef(onRefresh);
+  useEffect(() => {
+    onFeedbackRef.current = onFeedback;
+    onRefreshRef.current = onRefresh;
+  }, [onFeedback, onRefresh]);
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const filteredParties = useMemo(() => {
     return activeParties.filter((p) => {
@@ -336,47 +357,174 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
     }
   }
 
+  type ThreeESyncResultPayload = {
+    newlyImportedParties: number;
+    discoveredEntitySets?: string[];
+    liveFallbackReason?: string;
+    syncType?: 'full' | 'delta';
+    fetchedCounts?: {
+      clients: number;
+      matters: number;
+      parties: number;
+      timekeepers: number;
+      offices: number;
+      practices: number;
+      arBilling: number;
+    };
+    deltaStats?: {
+      clientsInserted: number;
+      clientsUpdated: number;
+      mattersInserted: number;
+      mattersUpdated: number;
+      partiesInserted: number;
+      partiesUpdated: number;
+      timekeepersInserted: number;
+      arInserted: number;
+    };
+    counts?: {
+      clients: number;
+      matters: number;
+      parties: number;
+      timekeepers: number;
+      offices: number;
+      practices: number;
+      arBilling: number;
+    };
+    localSyncMeta?: BootstrapPayload['elite3eLocalSyncMeta'];
+    syncResponse?: { mode?: string; warnings?: string[] };
+    runRecord: { correlationId: string };
+  };
+
+  const formatThreeESyncFeedback = useCallback((result: ThreeESyncResultPayload) => {
+    const warnings = result.syncResponse?.warnings ?? [];
+    const isLive = result.syncResponse?.mode === 'live_odata';
+    const syncTypeLabel = result.syncType === 'delta' ? 'Delta' : 'Full';
+    const modeText = isLive ? `Live OData Preview · ${syncTypeLabel}` : 'Mocked Sandbox';
+    const fc = result.fetchedCounts;
+    const c = result.counts;
+    const fetchedTotal = fc
+      ? fc.clients + fc.matters + fc.parties + fc.timekeepers + fc.offices + fc.practices + fc.arBilling
+      : 0;
+    const fetchedSummary =
+      isLive && result.syncType === 'delta' && fc
+        ? `Fetched ${fetchedTotal.toLocaleString()} modified (${fc.clients.toLocaleString()} clients, ${fc.matters.toLocaleString()} matters, ${fc.parties.toLocaleString()} entities, ${fc.arBilling.toLocaleString()} AR)`
+        : fc
+          ? `Fetched ${fc.clients.toLocaleString()} clients, ${fc.matters.toLocaleString()} matters, ${fc.parties.toLocaleString()} entities, ${fc.timekeepers.toLocaleString()} timekeepers, ${fc.arBilling.toLocaleString()} AR`
+          : '';
+    const savedSummary = c
+      ? `Saved locally: ${c.clients.toLocaleString()} clients, ${c.matters.toLocaleString()} matters, ${c.parties.toLocaleString()} entities, ${c.timekeepers.toLocaleString()} timekeepers, ${c.arBilling.toLocaleString()} AR`
+      : '';
+    const deltaDetail =
+      isLive && result.syncType === 'delta' && result.deltaStats
+        ? ` (+${result.deltaStats.clientsInserted + result.deltaStats.mattersInserted + result.deltaStats.partiesInserted} new, ${result.deltaStats.clientsUpdated + result.deltaStats.mattersUpdated + result.deltaStats.partiesUpdated} updated)`
+        : '';
+    const metaText = isLive
+      ? ` · ${result.discoveredEntitySets?.length ?? 0} EntitySet(s) discovered`
+      : result.liveFallbackReason
+        ? ` · Fallback reason: ${result.liveFallbackReason}`
+        : '';
+    const warnText =
+      warnings.length > 0 ? ` · ${warnings.length} warning(s): ${warnings[0]}` : '';
+    return `Elite 3E [${modeText}] sync completed (${result.runRecord.correlationId}) — ${result.newlyImportedParties.toLocaleString()} new party record(s) imported.${fetchedSummary ? ` ${fetchedSummary}${deltaDetail}.` : ''}${savedSummary ? ` ${savedSummary}.` : ''}${metaText}${warnText}`;
+  }, []);
+
+  const pollThreeESyncStatus = useCallback(async () => {
+    try {
+      const status = await apiRequest<{
+        running: boolean;
+        syncType?: 'full' | 'delta' | null;
+        startedAt?: string | null;
+        correlationId?: string | null;
+        lastError?: string | null;
+        lastResult?: ThreeESyncResultPayload | null;
+      }>('/api/integrations/3e-sync/status', data.activeUser.id, { cache: 'no-store' });
+
+      if (status.running) {
+        setBusy(true);
+        setSyncJobState({
+          running: true,
+          syncType: status.syncType,
+          startedAt: status.startedAt,
+          correlationId: status.correlationId,
+        });
+        if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = window.setTimeout(() => {
+          void pollThreeESyncStatus();
+        }, 2500);
+        return;
+      }
+
+      setSyncJobState(null);
+      setBusy(false);
+      if (status.lastError) {
+        setErrorMsg(status.lastError);
+        onRefreshRef.current();
+      } else if (status.lastResult) {
+        onFeedbackRef.current(formatThreeESyncFeedback(status.lastResult));
+        onRefreshRef.current();
+      }
+    } catch {
+      // Transient polling interruption — retry once while background sync continues
+      if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = window.setTimeout(() => {
+        void pollThreeESyncStatus();
+      }, 4000);
+    }
+  }, [data.activeUser.id, formatThreeESyncFeedback]);
+
+  useEffect(() => {
+    if (view !== 'sync3e') return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const status = await apiRequest<{
+          running: boolean;
+          syncType?: 'full' | 'delta' | null;
+          startedAt?: string | null;
+          correlationId?: string | null;
+        }>('/api/integrations/3e-sync/status', data.activeUser.id, { cache: 'no-store' });
+        if (!cancelled && status.running) {
+          setBusy(true);
+          setSyncJobState({
+            running: true,
+            syncType: status.syncType,
+            startedAt: status.startedAt,
+            correlationId: status.correlationId,
+          });
+          if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
+          pollTimerRef.current = window.setTimeout(() => {
+            void pollThreeESyncStatus();
+          }, 2500);
+        }
+      } catch {
+        // Ignore status check error on initial tab open
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [view, data.activeUser.id, pollThreeESyncStatus]);
+
   async function handleRunThreeESync(mode: 'auto' | 'full' = 'auto') {
     setBusy(true);
     setErrorMsg(null);
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
     try {
-      const result = await apiRequest<{
-        newlyImportedParties: number;
-        discoveredEntitySets?: string[];
-        liveFallbackReason?: string;
-        syncType?: 'full' | 'delta';
-        fetchedCounts?: {
-          clients: number;
-          matters: number;
-          parties: number;
-          timekeepers: number;
-          offices: number;
-          practices: number;
-          arBilling: number;
-        };
-        deltaStats?: {
-          clientsInserted: number;
-          clientsUpdated: number;
-          mattersInserted: number;
-          mattersUpdated: number;
-          partiesInserted: number;
-          partiesUpdated: number;
-          timekeepersInserted: number;
-          arInserted: number;
-        };
-        counts?: {
-          clients: number;
-          matters: number;
-          parties: number;
-          timekeepers: number;
-          offices: number;
-          practices: number;
-          arBilling: number;
-        };
-        localSyncMeta?: BootstrapPayload['elite3eLocalSyncMeta'];
-        syncResponse?: { mode?: string; warnings?: string[] };
-        runRecord: { correlationId: string };
-      }>(
+      const result = await apiRequest<
+        Partial<ThreeESyncResultPayload> & {
+          accepted?: boolean;
+          alreadyRunning?: boolean;
+          status?: {
+            running: boolean;
+            syncType?: 'full' | 'delta' | null;
+            startedAt?: string | null;
+            correlationId?: string | null;
+          };
+        }
+      >(
         '/api/integrations/3e-sync',
         data.activeUser.id,
         {
@@ -384,47 +532,39 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
           body: JSON.stringify({
             idempotencyKey: `idem-3e-ui-${mode}-${Date.now()}`,
             mode,
+            async: true,
           }),
         }
       );
-      const warnings = result.syncResponse?.warnings ?? [];
-      const isLive = result.syncResponse?.mode === 'live_odata';
-      const syncTypeLabel = result.syncType === 'delta' ? 'Delta' : 'Full';
-      const modeText = isLive ? `Live OData Preview · ${syncTypeLabel}` : 'Mocked Sandbox';
-      const fc = result.fetchedCounts;
-      const c = result.counts;
-      const fetchedTotal = fc
-        ? fc.clients + fc.matters + fc.parties + fc.timekeepers + fc.offices + fc.practices + fc.arBilling
-        : 0;
-      const fetchedSummary =
-        isLive && result.syncType === 'delta' && fc
-          ? `Fetched ${fetchedTotal.toLocaleString()} modified (${fc.clients.toLocaleString()} clients, ${fc.matters.toLocaleString()} matters, ${fc.parties.toLocaleString()} entities, ${fc.arBilling.toLocaleString()} AR)`
-          : fc
-            ? `Fetched ${fc.clients.toLocaleString()} clients, ${fc.matters.toLocaleString()} matters, ${fc.parties.toLocaleString()} entities, ${fc.timekeepers.toLocaleString()} timekeepers, ${fc.arBilling.toLocaleString()} AR`
-            : '';
-      const savedSummary = c
-        ? `Saved locally: ${c.clients.toLocaleString()} clients, ${c.matters.toLocaleString()} matters, ${c.parties.toLocaleString()} entities, ${c.timekeepers.toLocaleString()} timekeepers, ${c.arBilling.toLocaleString()} AR`
-        : '';
-      const deltaDetail =
-        isLive && result.syncType === 'delta' && result.deltaStats
-          ? ` (+${result.deltaStats.clientsInserted + result.deltaStats.mattersInserted + result.deltaStats.partiesInserted} new, ${result.deltaStats.clientsUpdated + result.deltaStats.mattersUpdated + result.deltaStats.partiesUpdated} updated)`
-          : '';
-      const metaText = isLive
-        ? ` · ${result.discoveredEntitySets?.length ?? 0} EntitySet(s) discovered`
-        : result.liveFallbackReason
-          ? ` · Fallback reason: ${result.liveFallbackReason}`
-          : '';
-      const warnText =
-        warnings.length > 0 ? ` · ${warnings.length} warning(s): ${warnings[0]}` : '';
-      onFeedback(
-        `Elite 3E [${modeText}] sync completed (${result.runRecord.correlationId}) — ${result.newlyImportedParties.toLocaleString()} new party record(s) imported.${fetchedSummary ? ` ${fetchedSummary}${deltaDetail}.` : ''}${savedSummary ? ` ${savedSummary}.` : ''}${metaText}${warnText}`
-      );
+
+      if (result.accepted) {
+        setSyncJobState({
+          running: true,
+          syncType: result.status?.syncType ?? (mode === 'full' ? 'full' : 'delta'),
+          startedAt: result.status?.startedAt ?? new Date().toISOString(),
+          correlationId: result.status?.correlationId ?? null,
+        });
+        onFeedback(
+          result.alreadyRunning
+            ? 'An Elite 3E sync is already running in the background — waiting for completion…'
+            : `Elite 3E ${result.status?.syncType === 'delta' ? 'delta' : 'full'} sync started in the background. You can keep working while it finishes.`
+        );
+        pollTimerRef.current = window.setTimeout(() => {
+          void pollThreeESyncStatus();
+        }, 2000);
+        return;
+      }
+
+      if (result.runRecord) {
+        onFeedback(formatThreeESyncFeedback(result as ThreeESyncResultPayload));
+      }
       onRefresh();
+      setBusy(false);
     } catch (err) {
       setErrorMsg((err as Error).message);
-      onRefresh();
-    } finally {
+      setSyncJobState(null);
       setBusy(false);
+      onRefresh();
     }
   }
 
@@ -1560,13 +1700,30 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                 type="button"
                 disabled={busy}
                 onClick={() => handleRunThreeESync('auto')}
-                className="px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded hover:bg-[#162b47] flex items-center gap-1.5 whitespace-nowrap"
+                className="px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded hover:bg-[#162b47] flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
-                <span>{data.elite3eLocalSyncMeta?.hasLocalSnapshot ? 'Run Delta Sync' : 'Run Full Sync'}</span>
+                <span>
+                  {syncJobState?.running
+                    ? `Syncing (${syncJobState.syncType === 'delta' ? 'Delta' : 'Full'})…`
+                    : data.elite3eLocalSyncMeta?.hasLocalSnapshot
+                      ? 'Run Delta Sync'
+                      : 'Run Full Sync'}
+                </span>
               </button>
             </div>
           </div>
+
+          {syncJobState?.running && (
+            <div className="p-3 bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 rounded-lg text-xs text-sky-900 dark:text-sky-200 flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span>
+                Running Elite 3E {syncJobState.syncType === 'delta' ? 'Delta' : 'Full'} Sync in the background
+                {syncJobState.startedAt ? ` (started ${formatGstDateTime(syncJobState.startedAt)})` : ''}
+                {syncJobState.correlationId ? ` · ${syncJobState.correlationId}` : ''}. Results will appear automatically when finished.
+              </span>
+            </div>
+          )}
 
           {data.threeECatalog?.warnings && data.threeECatalog.warnings.length > 0 && (
             <div className="p-3 bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/60 rounded-lg text-[11px] text-amber-900 dark:text-amber-300 space-y-1">
