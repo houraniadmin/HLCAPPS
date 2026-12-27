@@ -827,6 +827,55 @@ async function startServer() {
       return { ok: false, seeded: false, hydrated: null };
     });
 
+  // Periodic background reconnect so transient boot timeouts recover without manual App Service restart
+  let dbReconnectInFlight = false;
+  const runDbReconnectAttempt = async (): Promise<boolean> => {
+    if (dbReconnectInFlight || getDbStatus().connected || !process.env.DATABASE_URL?.trim()) {
+      return getDbStatus().connected;
+    }
+    dbReconnectInFlight = true;
+    try {
+      const retryRes = await initSupabaseDatabase({
+        personas: state.personas,
+        parties: state.parties,
+        partyRelationships: state.partyRelationships,
+        requests: state.requests,
+        ethicalWalls: state.ethicalWalls,
+        delegations: state.delegations,
+        mlroCases: state.mlroCases,
+        settings: state.complianceSettings,
+        breakGlassRequests: state.breakGlassRequests,
+        recertifications: state.accessRecertifications,
+        formConfigs: state.formConfigs,
+        workflowConfigs: state.workflowConfigs,
+        synonyms: state.synonyms,
+      });
+      if (retryRes.ok && retryRes.hydrated) {
+        if (retryRes.hydrated.users?.length) state.personas = retryRes.hydrated.users;
+        if (retryRes.hydrated.parties?.length) state.parties = retryRes.hydrated.parties;
+        if (retryRes.hydrated.partyRelationships?.length) state.partyRelationships = retryRes.hydrated.partyRelationships;
+        if (retryRes.hydrated.requests?.length) state.requests = retryRes.hydrated.requests;
+        if (retryRes.hydrated.ethicalWalls?.length) state.ethicalWalls = retryRes.hydrated.ethicalWalls;
+        if (retryRes.hydrated.delegations?.length) state.delegations = retryRes.hydrated.delegations;
+        if (retryRes.hydrated.settings) state.complianceSettings = retryRes.hydrated.settings;
+        console.info('[PostgreSQL] Reconnected successfully and hydrated state from PostgreSQL.');
+        return true;
+      }
+      return false;
+    } catch (err) {
+      console.warn('[PostgreSQL] Reconnect attempt failed:', (err as Error).message);
+      return false;
+    } finally {
+      dbReconnectInFlight = false;
+    }
+  };
+  const dbRetryTimer = setInterval(() => {
+    if (!getDbStatus().connected && dbHydrated && process.env.DATABASE_URL?.trim()) {
+      void runDbReconnectAttempt();
+    }
+  }, 20_000);
+  if (typeof dbRetryTimer.unref === 'function') dbRetryTimer.unref();
+
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -1055,6 +1104,7 @@ async function startServer() {
       isPostgresOnlyMode() &&
       !getDbStatus().connected &&
       !subPath.startsWith('/auth/') &&
+      subPath !== '/integrations/supabase/reconnect' &&
       subPath !== '/integrations/sanctions/uae-push'
     ) {
       const dbStatus = getDbStatus();
@@ -5069,6 +5119,15 @@ async function startServer() {
     }
     const status = await checkSupabaseConnectivity();
     res.json(status);
+  });
+
+  app.post('/api/integrations/supabase/reconnect', async (req: Request, res: Response) => {
+    const user = getActiveUser(req);
+    if (!userHasAnyRole(user, ['it_admin', 'compliance_mlro', 'general_counsel'])) {
+      return res.status(403).json({ error: 'Only IT Admin, Compliance/MLRO, or GC can trigger a database reconnect.' });
+    }
+    const ok = await runDbReconnectAttempt();
+    res.status(ok ? 200 : 503).json({ ok, ...getDbStatus() });
   });
 
   app.get('/api/integrations/imanage/health', async (req: Request, res: Response) => {

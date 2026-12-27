@@ -1,8 +1,15 @@
 import crypto from 'crypto';
+import dns from 'dns';
 import fs from 'fs';
 import path from 'path';
 import { Pool, type PoolClient } from 'pg';
 import { normalizeUserRoles } from '../lib/roles.ts';
+
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Ignore on runtimes that do not support setDefaultResultOrder
+}
 import {
   readEncryptedTextFile,
   redactAllSecrets,
@@ -60,10 +67,30 @@ let dbDiagnostics: {
   database?: string;
 } | null = null;
 
+function formatConnectionTargetHint(): string {
+  if (!dbDiagnostics?.host) return '';
+  const target = `${dbDiagnostics.host}:${dbDiagnostics.port ?? 5432}`;
+  const isSupabaseDirect = /^db\.[^.]+\.supabase\.co$/i.test(dbDiagnostics.host);
+  return isSupabaseDirect
+    ? ` [target ${target} — Supabase direct host may require IPv6; use the IPv4 Session Pooler URL from Supabase Connect]`
+    : ` [target ${target}]`;
+}
+
+export async function resetDbPool(): Promise<void> {
+  if (!pool) return;
+  const old = pool;
+  pool = null;
+  await old.end().catch(() => {});
+}
+
 export function getDbPool(): Pool | null {
   if (pool) return pool;
   const connStr = cleanEnvValue(process.env.DATABASE_URL);
   if (!connStr) return null;
+
+  const rawTimeout = Number(process.env.PG_CONNECT_TIMEOUT_MS);
+  const connectionTimeoutMillis =
+    Number.isFinite(rawTimeout) && rawTimeout >= 3000 ? rawTimeout : 20000;
 
   // Defensively parse postgresql://user:password@host:port/db even when password contains unencoded #, @, ?, /
   const schemeMatch = connStr.match(
@@ -88,9 +115,10 @@ export function getDbPool(): Pool | null {
       port,
       database,
       ssl: { rejectUnauthorized: false },
+      keepAlive: true,
       max: 10,
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 8000,
+      connectionTimeoutMillis,
     });
   } else {
     dbDiagnostics = {
@@ -102,14 +130,15 @@ export function getDbPool(): Pool | null {
     pool = new Pool({
       connectionString: connStr,
       ssl: { rejectUnauthorized: false },
+      keepAlive: true,
       max: 10,
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 8000,
+      connectionTimeoutMillis,
     });
   }
 
   pool.on('error', (err) => {
-    dbLastError = err.message;
+    dbLastError = `${err.message}${formatConnectionTargetHint()}`;
   });
   return pool;
 }
@@ -564,8 +593,16 @@ export async function initSupabaseDatabase(seed: {
     return { ok: true, seeded: false, hydrated: await ensurePhase2SeedAndHydrate(p, seed) };
   } catch (err) {
     dbConnected = false;
-    dbLastError = (err as Error).message;
-    console.error('Supabase DB init warning (falling back safely to in-memory store):', dbLastError);
+    const rawMsg = (err as Error).message || 'Unknown PostgreSQL connection error';
+    const isTimeout = /timeout|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED/i.test(rawMsg);
+    dbLastError = `${rawMsg}${isTimeout ? formatConnectionTargetHint() : ''}`;
+    console.error(
+      isPostgresOnlyMode()
+        ? 'PostgreSQL DB init error (PostgreSQL-only mode — local fallback disabled):'
+        : 'Supabase DB init warning (falling back safely to in-memory store):',
+      dbLastError
+    );
+    await resetDbPool();
     return { ok: false, seeded: false, hydrated: null };
   }
 }
