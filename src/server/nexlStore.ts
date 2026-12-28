@@ -1501,8 +1501,8 @@ async function syncOneCollection(params: {
         const emp = asObj(row.employee);
         const empInfo = asObj(emp?.info);
         const cid = asStr(comp?.id);
-        const cname = asStr(compInfo?.name) ?? asStr(comp?.name);
         const cdomain = asStr(comp?.domain);
+        const cname = asStr(compInfo?.name) ?? asStr(comp?.name) ?? cdomain;
         if (cid) {
           upsertCompanyFromPartial({ id: cid, name: cname, domain: cdomain, now });
           if (isChanged || !isDeltaRun) dirtyCompanyIds.add(cid);
@@ -1873,7 +1873,7 @@ export function buildNexlRelationshipIndex(): NexlDerivedRelationshipRow[] {
     if (rp.discardedAt) continue;
     bump({
       companyId: rp.companyId,
-      companyName: rp.companyName,
+      companyName: rp.companyName || rp.companyDomain,
       companyDomain: rp.companyDomain,
       employeeName: rp.employeeName,
       employeeEmail: rp.employeeEmail,

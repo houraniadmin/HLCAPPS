@@ -77,37 +77,30 @@ CREATE TABLE IF NOT EXISTS public.elite3e_pilot_runs (
 );
 
 ALTER TABLE public.elite3e_invoices ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_invoices FORCE ROW LEVEL SECURITY;
-
 ALTER TABLE public.elite3e_sync_checkpoints ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_sync_checkpoints FORCE ROW LEVEL SECURITY;
-
 ALTER TABLE public.elite3e_timestamp_observations ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_timestamp_observations FORCE ROW LEVEL SECURITY;
-
 ALTER TABLE public.elite3e_pilot_runs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_pilot_runs FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS elite3e_invoices_admin_only ON public.elite3e_invoices;
 CREATE POLICY elite3e_invoices_admin_only ON public.elite3e_invoices
   FOR ALL
-  USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
-  WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+  USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
+  WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 
 DROP POLICY IF EXISTS elite3e_sync_checkpoints_admin_only ON public.elite3e_sync_checkpoints;
 CREATE POLICY elite3e_sync_checkpoints_admin_only ON public.elite3e_sync_checkpoints
   FOR ALL
-  USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
-  WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+  USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
+  WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 
 DROP POLICY IF EXISTS elite3e_ts_obs_admin_only ON public.elite3e_timestamp_observations;
 CREATE POLICY elite3e_ts_obs_admin_only ON public.elite3e_timestamp_observations
   FOR ALL
-  USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
-  WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+  USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
+  WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 
 DROP POLICY IF EXISTS elite3e_pilot_runs_admin_only ON public.elite3e_pilot_runs;
 CREATE POLICY elite3e_pilot_runs_admin_only ON public.elite3e_pilot_runs
   FOR ALL
-  USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
-  WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+  USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
+  WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));

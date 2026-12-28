@@ -1072,7 +1072,11 @@ export function Phase7LifecycleDashboardView({
                     <span>Unpaid Balances by Currency (Aging Risk)</span>
                   </h2>
                   {bi.unpaidByCurrency.length === 0 ? (
-                    <div className="py-4 text-slate-500">No unpaid balances across synced InvMaster records.</div>
+                    <div className="py-4 text-slate-500">
+                      {bi.counts.invoices === 0
+                        ? 'No InvMaster invoices synced yet — click "Sync Elite 3E Data" above to load unpaid balances and aging risk.'
+                        : 'No unpaid balances across synced InvMaster records.'}
+                    </div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {bi.unpaidByCurrency.map((u) => (
@@ -1149,7 +1153,11 @@ export function Phase7LifecycleDashboardView({
                 </div>
 
                 {filteredTpp.length === 0 ? (
-                  <div className="py-4 text-center text-slate-500">No third-party payor flags match the current filter.</div>
+                  <div className="py-4 text-center text-slate-500">
+                    {bi.counts.invoices === 0
+                      ? 'No InvMaster invoices synced yet — click "Sync Elite 3E Data" above to evaluate third-party payor flags.'
+                      : 'No third-party payor flags match the current filter.'}
+                  </div>
                 ) : (
                   <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded max-h-72">
                     <table className="w-full text-[11px] border-collapse">

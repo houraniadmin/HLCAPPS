@@ -132,10 +132,10 @@ export interface ThirdPartyPayorSignal {
   invIndex: number;
   invNumber: string | null;
   leadMatterNumber: string | null;
-  leadClientIndex: number;
+  leadClientIndex: number | null;
   leadClientNumber: string | null;
   leadClientName: string | null;
-  payorClientIndex: number;
+  payorClientIndex: number | null;
   payorClientNumber: string | null;
   payorName: string | null;
   currency: string | null;
@@ -341,6 +341,7 @@ export function enrichInvoicesWithRelationships(params: {
   matters: ThreeEMatterIndexRow[];
   payors: ThreeEPayorRow[];
   clientByIndex: Map<number, { clientNumber: string; name: string; entityNo: number | null }>;
+  clientByEntityNo?: Map<number, { clientIndex: number; clientNumber: string; name: string; entityNo: number | null }>;
 }): {
   enrichedInvoices: Elite3EInvoiceRow[];
   thirdPartyPayors: ThirdPartyPayorSignal[];
@@ -357,12 +358,28 @@ export function enrichInvoicesWithRelationships(params: {
     const matter = inv.leadMatterIndex !== null ? matterByIndex.get(inv.leadMatterIndex) : undefined;
     const payor = inv.defPayorIndex !== null ? payorByIndex.get(inv.defPayorIndex) : undefined;
     const leadClientIdx = matter?.clientIndex ?? inv.resolvedClientIndex ?? null;
-    const payorClientIdx = payor?.clientIndex ?? inv.resolvedPayorClientIndex ?? null;
     const leadClient = leadClientIdx !== null ? params.clientByIndex.get(leadClientIdx) : undefined;
+
+    const payorClientFromEntity =
+      payor?.clientIndex === null && payor?.entityIndex !== null && payor?.entityIndex !== undefined
+        ? params.clientByEntityNo?.get(payor.entityIndex)
+        : undefined;
+    const payorClientIdx =
+      payor?.clientIndex ?? payorClientFromEntity?.clientIndex ?? inv.resolvedPayorClientIndex ?? null;
     const payorClient = payorClientIdx !== null ? params.clientByIndex.get(payorClientIdx) : undefined;
 
-    const isThirdPartyPayor =
+    const isCrossClientPayor =
       leadClientIdx !== null && payorClientIdx !== null && leadClientIdx !== payorClientIdx;
+    const isExternalEntityPayor =
+      !isCrossClientPayor &&
+      leadClient?.entityNo !== null &&
+      leadClient?.entityNo !== undefined &&
+      payor?.entityIndex !== null &&
+      payor?.entityIndex !== undefined &&
+      payorClientIdx === null &&
+      payor.entityIndex !== leadClient.entityNo;
+
+    const isThirdPartyPayor = isCrossClientPayor || isExternalEntityPayor;
 
     if (isThirdPartyPayor && inv.isReversed !== true) {
       thirdPartyPayors.push({
@@ -375,12 +392,14 @@ export function enrichInvoicesWithRelationships(params: {
         leadClientName: leadClient?.name ?? null,
         payorClientIndex: payorClientIdx,
         payorClientNumber: payorClient?.clientNumber ?? null,
-        payorName: payor?.displayName ?? payorClient?.name ?? null,
+        payorName: payor?.displayName ?? payorClient?.name ?? (payor?.entityIndex !== null && payor?.entityIndex !== undefined ? `Entity #${payor.entityIndex}` : null),
         currency: inv.currency,
         balAmt: inv.balAmt,
         isPaid: inv.isPaid,
         invDate: inv.invDate,
-        reason: `Billing payor client #${payorClient?.clientNumber ?? payorClientIdx} differs from lead matter client #${leadClient?.clientNumber ?? leadClientIdx} (UAE AML third-party payor flag).`,
+        reason: isExternalEntityPayor
+          ? `External billing payor entity #${payor?.entityIndex} differs from lead matter client entity #${leadClient?.entityNo} (UAE AML third-party payor flag).`
+          : `Billing payor client #${payorClient?.clientNumber ?? payorClientIdx} differs from lead matter client #${leadClient?.clientNumber ?? leadClientIdx} (UAE AML third-party payor flag).`,
       });
     }
 
@@ -1075,41 +1094,35 @@ CREATE TABLE IF NOT EXISTS public.elite3e_timecards (
 CREATE INDEX IF NOT EXISTS idx_elite3e_timecards_matter ON public.elite3e_timecards (instance_id, matter_index);
 CREATE INDEX IF NOT EXISTS idx_elite3e_timecards_tkpr ON public.elite3e_timecards (instance_id, timekeeper_index);
 ALTER TABLE public.elite3e_matters_index ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_matters_index FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_payors ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_payors FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_addresses ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_addresses FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_sites ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_sites FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_receipts ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_receipts FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_timecards ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_timecards FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS elite3e_matters_read ON public.elite3e_matters_index;
-CREATE POLICY elite3e_matters_read ON public.elite3e_matters_index FOR SELECT USING (auth.uid() IS NOT NULL);
+CREATE POLICY elite3e_matters_read ON public.elite3e_matters_index FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_id', true), ''), '') <> '');
 DROP POLICY IF EXISTS elite3e_matters_write ON public.elite3e_matters_index;
-CREATE POLICY elite3e_matters_write ON public.elite3e_matters_index FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+CREATE POLICY elite3e_matters_write ON public.elite3e_matters_index FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 DROP POLICY IF EXISTS elite3e_payors_read ON public.elite3e_payors;
-CREATE POLICY elite3e_payors_read ON public.elite3e_payors FOR SELECT USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel', 'finance', 'conflicts_analyst', 'conflicts_counsel']));
+CREATE POLICY elite3e_payors_read ON public.elite3e_payors FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel', 'finance', 'conflicts_analyst', 'conflicts_counsel']));
 DROP POLICY IF EXISTS elite3e_payors_write ON public.elite3e_payors;
-CREATE POLICY elite3e_payors_write ON public.elite3e_payors FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+CREATE POLICY elite3e_payors_write ON public.elite3e_payors FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 DROP POLICY IF EXISTS elite3e_addresses_read ON public.elite3e_addresses;
-CREATE POLICY elite3e_addresses_read ON public.elite3e_addresses FOR SELECT USING (auth.uid() IS NOT NULL);
+CREATE POLICY elite3e_addresses_read ON public.elite3e_addresses FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_id', true), ''), '') <> '');
 DROP POLICY IF EXISTS elite3e_addresses_write ON public.elite3e_addresses;
-CREATE POLICY elite3e_addresses_write ON public.elite3e_addresses FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+CREATE POLICY elite3e_addresses_write ON public.elite3e_addresses FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 DROP POLICY IF EXISTS elite3e_sites_read ON public.elite3e_sites;
-CREATE POLICY elite3e_sites_read ON public.elite3e_sites FOR SELECT USING (auth.uid() IS NOT NULL);
+CREATE POLICY elite3e_sites_read ON public.elite3e_sites FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_id', true), ''), '') <> '');
 DROP POLICY IF EXISTS elite3e_sites_write ON public.elite3e_sites;
-CREATE POLICY elite3e_sites_write ON public.elite3e_sites FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+CREATE POLICY elite3e_sites_write ON public.elite3e_sites FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 DROP POLICY IF EXISTS elite3e_receipts_read ON public.elite3e_receipts;
-CREATE POLICY elite3e_receipts_read ON public.elite3e_receipts FOR SELECT USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel', 'finance']));
+CREATE POLICY elite3e_receipts_read ON public.elite3e_receipts FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel', 'finance']));
 DROP POLICY IF EXISTS elite3e_receipts_write ON public.elite3e_receipts;
-CREATE POLICY elite3e_receipts_write ON public.elite3e_receipts FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+CREATE POLICY elite3e_receipts_write ON public.elite3e_receipts FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 DROP POLICY IF EXISTS elite3e_timecards_read ON public.elite3e_timecards;
-CREATE POLICY elite3e_timecards_read ON public.elite3e_timecards FOR SELECT USING (auth.uid() IS NOT NULL);
+CREATE POLICY elite3e_timecards_read ON public.elite3e_timecards FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_id', true), ''), '') <> '');
 DROP POLICY IF EXISTS elite3e_timecards_write ON public.elite3e_timecards;
-CREATE POLICY elite3e_timecards_write ON public.elite3e_timecards FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+CREATE POLICY elite3e_timecards_write ON public.elite3e_timecards FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 `;
 
 export async function ensureElite3EBusinessIntelTablesPg(pool: Pool): Promise<boolean> {
@@ -1749,7 +1762,7 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
   const snap = loadLocalBusinessIntel();
   const previewCfg = getElite3EPreviewConfigSummary();
   const instanceId = snap.instanceId || previewCfg.instanceId || ELITE3E_PREVIEW_INSTANCE_ID;
-  const { byIndex } = buildListingClientMaps();
+  const { byIndex, byEntityNo } = buildListingClientMaps();
 
   const invoices = await loadInvoicesForInstance(pool, instanceId);
   const { enrichedInvoices, thirdPartyPayors } = enrichInvoicesWithRelationships({
@@ -1757,6 +1770,7 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
     matters: snap.matters,
     payors: snap.payors,
     clientByIndex: byIndex,
+    clientByEntityNo: byEntityNo,
   });
   const unpaid = summarizeUnpaidByCurrency(enrichedInvoices);
   const activity = computeMatterActivity(snap.matters, snap.timecards);

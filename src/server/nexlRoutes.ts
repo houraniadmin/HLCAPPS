@@ -10,7 +10,9 @@ import type {
   UserPersona,
 } from '../types/domain.ts';
 import { getActiveDbPool } from './db.ts';
-import { getListingStoreSnapshot } from './elite3eListingStore.ts';
+import { loadLocalBusinessIntel } from './elite3eBusinessIntelligence.ts';
+import { getListingStoreSnapshot, resolveClientStatusLabel } from './elite3eListingStore.ts';
+import { loadLocalElite3ECatalog } from './elite3eLocalStore.ts';
 import { isUserWalledOut } from './engine.ts';
 import {
   fetchNexlEntityDetail,
@@ -239,6 +241,40 @@ function buildWalledMatcher(user: UserPersona, state: NexlRouteDeps['state']) {
   };
 }
 
+interface CrossSystemClientRecord {
+  clientIndex: number | null;
+  clientNumber: string;
+  displayName: string;
+  openDate: string | null;
+  office: string | null;
+  partner: string | null;
+  status: string | null;
+}
+
+interface CrossSystemMatterRecord {
+  matterNumber: string;
+  title: string;
+  practice: string | null;
+  office: string | null;
+  openDate: string | null;
+  partner: string | null;
+  status: string | null;
+}
+
+function pickRawStr(raw: Record<string, unknown> | null | undefined, keys: string[]): string | null {
+  if (!raw) return null;
+  for (const k of keys) {
+    const v = raw[k];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+    if (v && typeof v === 'object') {
+      const obj = v as Record<string, unknown>;
+      const nested = obj.Description ?? obj.Name ?? obj.DisplayName ?? obj.Code;
+      if (typeof nested === 'string' && nested.trim()) return nested.trim();
+    }
+  }
+  return null;
+}
+
 function buildCrossSystemIndex(state: NexlRouteDeps['state']) {
   const partyByNormName = new Map<string, { id: string; nameEn: string }>();
   const partyByDomain = new Map<string, { id: string; nameEn: string }>();
@@ -253,19 +289,156 @@ function buildCrossSystemIndex(state: NexlRouteDeps['state']) {
       if (n.length >= 4 && !partyByNormName.has(n)) partyByNormName.set(n, { id: p.id, nameEn: p.nameEn });
     }
   }
-  const clientByNormName = new Map<string, { clientNumber: string; displayName: string }>();
+
+  const officeByCode = new Map<string, string>();
+  const practiceByCode = new Map<string, string>();
+  const tkById = new Map<string, string>();
+  let catalogSnapshot: ReturnType<typeof loadLocalElite3ECatalog> | null = null;
+  try {
+    catalogSnapshot = loadLocalElite3ECatalog();
+    for (const o of catalogSnapshot?.catalog?.offices ?? []) {
+      if (o.officeCode && o.officeName) officeByCode.set(o.officeCode.toLowerCase(), o.officeName);
+    }
+    for (const pr of catalogSnapshot?.catalog?.practices ?? []) {
+      if (pr.practiceCode && pr.practiceName) practiceByCode.set(pr.practiceCode.toLowerCase(), pr.practiceName);
+    }
+    for (const tk of catalogSnapshot?.catalog?.timekeepers ?? []) {
+      if (tk.timekeeperId && tk.displayName) {
+        tkById.set(tk.timekeeperId.toLowerCase(), tk.displayName);
+        const stripped = tk.timekeeperId.replace(/^0+/, '').toLowerCase();
+        if (stripped) tkById.set(stripped, tk.displayName);
+      }
+    }
+  } catch {
+    // Catalog snapshot unavailable
+  }
+
+  const clientByNormName = new Map<string, CrossSystemClientRecord>();
+  const clientByNumber = new Map<string, CrossSystemClientRecord>();
+  const registerClient = (rec: CrossSystemClientRecord) => {
+    const numKey = rec.clientNumber.trim().toLowerCase();
+    if (numKey) {
+      const prev = clientByNumber.get(numKey);
+      if (prev) {
+        if (prev.clientIndex === null && rec.clientIndex !== null) prev.clientIndex = rec.clientIndex;
+        if (!prev.openDate && rec.openDate) prev.openDate = rec.openDate;
+        if (!prev.office && rec.office) prev.office = rec.office;
+        if ((!prev.partner || prev.partner === 'Unassigned') && rec.partner && rec.partner !== 'Unassigned') {
+          prev.partner = rec.partner;
+        }
+        if (!prev.status && rec.status) prev.status = rec.status;
+      } else {
+        clientByNumber.set(numKey, rec);
+      }
+    }
+    const n = normName(rec.displayName);
+    if (n.length >= 4 && !clientByNormName.has(n)) {
+      clientByNormName.set(n, clientByNumber.get(numKey) ?? rec);
+    }
+  };
+
   try {
     const listing = getListingStoreSnapshot();
     for (const c of listing.clients ?? []) {
-      const n = normName(c.display_name);
-      if (n.length >= 4 && !clientByNormName.has(n)) {
-        clientByNormName.set(n, { clientNumber: String(c.number ?? ''), displayName: c.display_name || String(c.number ?? '') });
-      }
+      const rawOffice = pickRawStr(c.raw_json, ['OfficeRel', 'OfficeDescription', 'OfficeName', 'Office', 'PrimaryOffice']);
+      const office = rawOffice ? officeByCode.get(rawOffice.toLowerCase()) ?? rawOffice : null;
+      const partner = c.partner_name && c.partner_name !== 'Unassigned' ? c.partner_name : null;
+      registerClient({
+        clientIndex: Number.isFinite(c.client_index) ? c.client_index : null,
+        clientNumber: String(c.number ?? '').trim(),
+        displayName: c.display_name || String(c.number ?? '').trim(),
+        openDate: c.open_date || pickRawStr(c.raw_json, ['OpenDate', 'DateOpened', 'CDate']) || null,
+        office,
+        partner,
+        status: resolveClientStatusLabel(c.raw_json, c.cli_status_type, c.is_active),
+      });
     }
   } catch {
     // Listing snapshot unavailable/encrypted in non-server shell
   }
-  return { partyByNormName, partyByDomain, clientByNormName };
+
+  for (const c of catalogSnapshot?.catalog?.clients ?? []) {
+    const office = c.primaryOfficeCode
+      ? officeByCode.get(c.primaryOfficeCode.toLowerCase()) ?? c.primaryOfficeCode
+      : null;
+    const tkKey = (c.responsibleTimekeeperId ?? '').trim().toLowerCase();
+    const partner =
+      (tkKey ? tkById.get(tkKey) ?? tkById.get(tkKey.replace(/^0+/, '')) : null) ||
+      (c.responsibleTimekeeperId ? `#${c.responsibleTimekeeperId}` : null);
+    registerClient({
+      clientIndex: null,
+      clientNumber: String(c.clientNumber ?? '').trim(),
+      displayName: c.nameEn || String(c.clientNumber ?? '').trim(),
+      openDate: c.openDate ? String(c.openDate).slice(0, 10) : null,
+      office,
+      partner,
+      status: c.status || null,
+    });
+  }
+
+  const getMattersForClient = (client: CrossSystemClientRecord | null): CrossSystemMatterRecord[] => {
+    if (!client) return [];
+    const out: CrossSystemMatterRecord[] = [];
+    const seen = new Set<string>();
+    const targetNum = client.clientNumber.trim().toLowerCase();
+    const targetNumStripped = targetNum.replace(/^0+/, '');
+
+    for (const m of catalogSnapshot?.catalog?.matters ?? []) {
+      const mCli = String(m.clientNumber ?? '').trim().toLowerCase();
+      if (!mCli) continue;
+      const matches = mCli === targetNum || (targetNumStripped && mCli.replace(/^0+/, '') === targetNumStripped);
+      if (!matches) continue;
+      const key = String(m.matterNumber ?? '').trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        matterNumber: String(m.matterNumber ?? '').trim(),
+        title: m.title || String(m.matterNumber ?? '').trim(),
+        practice: m.practiceCode
+          ? practiceByCode.get(m.practiceCode.toLowerCase()) ?? m.practiceCode
+          : null,
+        office: m.officeCode
+          ? officeByCode.get(m.officeCode.toLowerCase()) ?? m.officeCode
+          : client.office,
+        openDate: m.openDate ? String(m.openDate).slice(0, 10) : null,
+        partner: client.partner,
+        status: m.status || null,
+      });
+    }
+
+    if (client.clientIndex !== null) {
+      try {
+        const bi = loadLocalBusinessIntel();
+        for (const m of bi.matters ?? []) {
+          if (m.clientIndex !== client.clientIndex) continue;
+          const mNo = String(m.matterNumber ?? m.mattIndex).trim();
+          const key = mNo.toLowerCase();
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          out.push({
+            matterNumber: mNo,
+            title: m.displayName || mNo,
+            practice: null,
+            office: client.office,
+            openDate: m.e3ChangedAt ? String(m.e3ChangedAt).slice(0, 10) : null,
+            partner: client.partner,
+            status: m.isOpen === true ? 'Open' : m.isOpen === false ? 'Closed' : null,
+          });
+        }
+      } catch {
+        // Business intel snapshot unavailable
+      }
+    }
+
+    return out.sort((a, b) => {
+      const da = a.openDate ?? '';
+      const db = b.openDate ?? '';
+      if (da !== db) return db.localeCompare(da);
+      return a.matterNumber.localeCompare(b.matterNumber);
+    });
+  };
+
+  return { partyByNormName, partyByDomain, clientByNormName, getMattersForClient };
 }
 
 function parsePaging(req: Request): { page: number; pageSize: number } {
@@ -1270,7 +1443,16 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
       const d = normDomain(c.domain || c.website);
       const partyMatch =
         (d ? cross.partyByDomain.get(d) : undefined) ?? (cNorm ? cross.partyByNormName.get(cNorm) : undefined) ?? null;
-      const clientMatch = cNorm ? cross.clientByNormName.get(cNorm) ?? null : null;
+      const rawClientMatch = cNorm ? cross.clientByNormName.get(cNorm) ?? null : null;
+      const clientIsWalled = rawClientMatch
+        ? state.requests.some(
+            (reqItem) =>
+              reqItem.threeEClientNumber &&
+              reqItem.threeEClientNumber.toLowerCase() === rawClientMatch.clientNumber.toLowerCase() &&
+              isUserWalledOut(user, reqItem, state.ethicalWalls, state.breakGlassRequests)
+          )
+        : false;
+      const clientMatch = clientIsWalled ? null : rawClientMatch;
 
       const relatedIntakes = state.requests
         .filter((reqItem) => {
@@ -1329,7 +1511,17 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
             meetingsTotal: meetings.length,
             relationships: relIndex,
             suggestedPartyLink: partyMatch,
-            suggestedThreeEClient: clientMatch,
+            suggestedThreeEClient: clientMatch
+              ? {
+                  clientNumber: clientMatch.clientNumber,
+                  name: clientMatch.displayName,
+                  openDate: clientMatch.openDate,
+                  office: clientMatch.office,
+                  partner: clientMatch.partner,
+                  status: clientMatch.status,
+                }
+              : null,
+            suggestedThreeEMatters: clientMatch ? cross.getMattersForClient(clientMatch) : [],
             relatedIntakes,
           },
         },

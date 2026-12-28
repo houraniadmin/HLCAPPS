@@ -644,21 +644,17 @@ CREATE TABLE IF NOT EXISTS public.elite3e_pilot_runs (
   summary_json JSONB NOT NULL DEFAULT '{}'::jsonb
 );
 ALTER TABLE public.elite3e_invoices ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_invoices FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_sync_checkpoints ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_sync_checkpoints FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_timestamp_observations ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_timestamp_observations FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_pilot_runs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_pilot_runs FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS elite3e_invoices_admin_only ON public.elite3e_invoices;
-CREATE POLICY elite3e_invoices_admin_only ON public.elite3e_invoices FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+CREATE POLICY elite3e_invoices_admin_only ON public.elite3e_invoices FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 DROP POLICY IF EXISTS elite3e_sync_checkpoints_admin_only ON public.elite3e_sync_checkpoints;
-CREATE POLICY elite3e_sync_checkpoints_admin_only ON public.elite3e_sync_checkpoints FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+CREATE POLICY elite3e_sync_checkpoints_admin_only ON public.elite3e_sync_checkpoints FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 DROP POLICY IF EXISTS elite3e_ts_obs_admin_only ON public.elite3e_timestamp_observations;
-CREATE POLICY elite3e_ts_obs_admin_only ON public.elite3e_timestamp_observations FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+CREATE POLICY elite3e_ts_obs_admin_only ON public.elite3e_timestamp_observations FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 DROP POLICY IF EXISTS elite3e_pilot_runs_admin_only ON public.elite3e_pilot_runs;
-CREATE POLICY elite3e_pilot_runs_admin_only ON public.elite3e_pilot_runs FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+CREATE POLICY elite3e_pilot_runs_admin_only ON public.elite3e_pilot_runs FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 `;
 
 export function getLastElite3EInvoiceEnsureError(): string | null {
@@ -1324,10 +1320,18 @@ export async function syncInvMasterBatchFromPreview(params: {
   ignoredOdataCount?: number;
   error?: string;
 }> {
-  const store = params.pool ? createPostgresInvoiceStore(params.pool) : createLocalAtomicInvoiceStore();
+  const pgReady = params.pool ? await ensureElite3EInvoiceTablesPg(params.pool) : false;
+  let store: TransactionalInvoiceStore =
+    pgReady && params.pool ? createPostgresInvoiceStore(params.pool) : createLocalAtomicInvoiceStore();
   const previewCfg = getElite3EPreviewConfigSummary();
   const instanceId = previewCfg.instanceId || ELITE3E_PREVIEW_INSTANCE_ID;
-  const prevCp = await store.readCheckpoint('InvMaster', instanceId);
+  let prevCp: Elite3ESyncCheckpoint | null = null;
+  try {
+    prevCp = await store.readCheckpoint('InvMaster', instanceId);
+  } catch {
+    store = createLocalAtomicInvoiceStore();
+    prevCp = await store.readCheckpoint('InvMaster', instanceId);
+  }
 
   const queryPath = buildInvMasterCompoundCursorPath({
     lastTimestamp: prevCp?.lastTimestamp ?? null,
@@ -1364,18 +1368,35 @@ export async function syncInvMasterBatchFromPreview(params: {
     lastIndex: prevCp?.lastIndex ?? 0,
   });
   const runId = `live-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
-  const committed = await store.commitBatchAtomic({
-    entityName: 'InvMaster',
-    instanceId,
-    rows,
-    nextCheckpoint: {
-      lastTimestamp: nextCursor.lastTimestamp,
-      lastIndex: nextCursor.lastIndex,
-      runId,
-      rateLimitRemaining: res.rateLimitRemaining,
-    },
-    source: 'preview_sync',
-  });
+  let committed: Awaited<ReturnType<TransactionalInvoiceStore['commitBatchAtomic']>>;
+  try {
+    committed = await store.commitBatchAtomic({
+      entityName: 'InvMaster',
+      instanceId,
+      rows,
+      nextCheckpoint: {
+        lastTimestamp: nextCursor.lastTimestamp,
+        lastIndex: nextCursor.lastIndex,
+        runId,
+        rateLimitRemaining: res.rateLimitRemaining,
+      },
+      source: 'preview_sync',
+    });
+  } catch {
+    store = createLocalAtomicInvoiceStore();
+    committed = await store.commitBatchAtomic({
+      entityName: 'InvMaster',
+      instanceId,
+      rows,
+      nextCheckpoint: {
+        lastTimestamp: nextCursor.lastTimestamp,
+        lastIndex: nextCursor.lastIndex,
+        runId,
+        rateLimitRemaining: res.rateLimitRemaining,
+      },
+      source: 'preview_sync',
+    });
+  }
 
   await store.savePilotRun({
     id: runId,

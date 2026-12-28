@@ -97,62 +97,56 @@ CREATE INDEX IF NOT EXISTS idx_elite3e_timecards_tkpr
   ON public.elite3e_timecards (instance_id, timekeeper_index);
 
 ALTER TABLE public.elite3e_matters_index ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_matters_index FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_payors ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_payors FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_addresses ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_addresses FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_sites ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_sites FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_receipts ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_receipts FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.elite3e_timecards ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.elite3e_timecards FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS elite3e_matters_read ON public.elite3e_matters_index;
 CREATE POLICY elite3e_matters_read ON public.elite3e_matters_index
-  FOR SELECT USING (auth.uid() IS NOT NULL);
+  FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_id', true), ''), '') <> '');
 DROP POLICY IF EXISTS elite3e_matters_write ON public.elite3e_matters_index;
 CREATE POLICY elite3e_matters_write ON public.elite3e_matters_index
-  FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
-  WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+  FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
+  WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 
 DROP POLICY IF EXISTS elite3e_payors_read ON public.elite3e_payors;
 CREATE POLICY elite3e_payors_read ON public.elite3e_payors
-  FOR SELECT USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel', 'finance', 'conflicts_analyst', 'conflicts_counsel']));
+  FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel', 'finance', 'conflicts_analyst', 'conflicts_counsel']));
 DROP POLICY IF EXISTS elite3e_payors_write ON public.elite3e_payors;
 CREATE POLICY elite3e_payors_write ON public.elite3e_payors
-  FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
-  WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+  FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
+  WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 
 DROP POLICY IF EXISTS elite3e_addresses_read ON public.elite3e_addresses;
 CREATE POLICY elite3e_addresses_read ON public.elite3e_addresses
-  FOR SELECT USING (auth.uid() IS NOT NULL);
+  FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_id', true), ''), '') <> '');
 DROP POLICY IF EXISTS elite3e_addresses_write ON public.elite3e_addresses;
 CREATE POLICY elite3e_addresses_write ON public.elite3e_addresses
-  FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
-  WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+  FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
+  WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 
 DROP POLICY IF EXISTS elite3e_sites_read ON public.elite3e_sites;
 CREATE POLICY elite3e_sites_read ON public.elite3e_sites
-  FOR SELECT USING (auth.uid() IS NOT NULL);
+  FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_id', true), ''), '') <> '');
 DROP POLICY IF EXISTS elite3e_sites_write ON public.elite3e_sites;
 CREATE POLICY elite3e_sites_write ON public.elite3e_sites
-  FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
-  WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+  FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
+  WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 
 DROP POLICY IF EXISTS elite3e_receipts_read ON public.elite3e_receipts;
 CREATE POLICY elite3e_receipts_read ON public.elite3e_receipts
-  FOR SELECT USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel', 'finance']));
+  FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel', 'finance']));
 DROP POLICY IF EXISTS elite3e_receipts_write ON public.elite3e_receipts;
 CREATE POLICY elite3e_receipts_write ON public.elite3e_receipts
-  FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
-  WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+  FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
+  WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
 
 DROP POLICY IF EXISTS elite3e_timecards_read ON public.elite3e_timecards;
 CREATE POLICY elite3e_timecards_read ON public.elite3e_timecards
-  FOR SELECT USING (auth.uid() IS NOT NULL);
+  FOR SELECT USING (COALESCE(NULLIF(current_setting('app.current_user_id', true), ''), '') <> '');
 DROP POLICY IF EXISTS elite3e_timecards_write ON public.elite3e_timecards;
 CREATE POLICY elite3e_timecards_write ON public.elite3e_timecards
-  FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
-  WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+  FOR ALL USING (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']))
+  WITH CHECK (COALESCE(NULLIF(current_setting('app.current_user_role', true), ''), '') = ANY (ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));

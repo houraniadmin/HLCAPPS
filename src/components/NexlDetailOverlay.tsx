@@ -5,6 +5,7 @@ import {
   Briefcase,
   Building2,
   CalendarClock,
+  ChevronDown,
   ChevronRight,
   Database,
   ExternalLink,
@@ -156,7 +157,23 @@ interface DetailPayload {
     createdByEmployee?: EmployeeSummary | null;
     organizerEmployee?: EmployeeSummary | null;
     suggestedPartyLink?: { id: string; name: string } | null;
-    suggestedThreeEClient?: { clientNumber: string; name: string } | null;
+    suggestedThreeEClient?: {
+      clientNumber: string;
+      name: string;
+      openDate?: string | null;
+      office?: string | null;
+      partner?: string | null;
+      status?: string | null;
+    } | null;
+    suggestedThreeEMatters?: Array<{
+      matterNumber: string;
+      title: string;
+      practice?: string | null;
+      office?: string | null;
+      openDate?: string | null;
+      partner?: string | null;
+      status?: string | null;
+    }>;
     relatedIntakes?: Array<{
       id: string;
       referenceNumber: string;
@@ -285,9 +302,11 @@ export function NexlDetailOverlay({
   const [wkLoading, setWkLoading] = useState(false);
   const [wkFetching, setWkFetching] = useState(false);
   const [wkMsg, setWkMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [mattersExpanded, setMattersExpanded] = useState(false);
   const autoFetchedWkRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    setMattersExpanded(false);
     if (target) {
       setStack([target]);
     } else {
@@ -305,6 +324,7 @@ export function NexlDetailOverlay({
       setLoading(true);
       setError(null);
       setRefreshNote(null);
+      setMattersExpanded(false);
       try {
         const res = await apiRequest<DetailPayload>(
           `/api/nexl/detail/${t.entity}/${encodeURIComponent(t.id)}`,
@@ -767,13 +787,111 @@ export function NexlDetailOverlay({
                   <Section title="Internal System Links">
                     <div className="space-y-2">
                       {payload.related.suggestedThreeEClient && (
-                        <div className="p-2 rounded border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/30 flex items-center justify-between gap-2">
-                          <span className="font-medium text-emerald-900 dark:text-emerald-200">
-                            Elite 3E Client #{payload.related.suggestedThreeEClient.clientNumber}
-                          </span>
-                          <span className="text-emerald-800 dark:text-emerald-300 truncate">
-                            {payload.related.suggestedThreeEClient.name}
-                          </span>
+                        <div className="p-3 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/30 space-y-2.5">
+                          <div>
+                            <div className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                              Client Details
+                            </div>
+                            <div className="mt-0.5 text-sm font-semibold text-emerald-950 dark:text-emerald-100">
+                              {payload.related.suggestedThreeEClient.name} ({payload.related.suggestedThreeEClient.clientNumber})
+                            </div>
+                            <div className="mt-1.5 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                              <div>
+                                <div className="text-[10px] uppercase tracking-wide text-emerald-700/80 dark:text-emerald-400/80">CDate</div>
+                                <div className="font-mono text-emerald-950 dark:text-emerald-100">
+                                  {payload.related.suggestedThreeEClient.openDate || '—'}
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-[10px] uppercase tracking-wide text-emerald-700/80 dark:text-emerald-400/80">Office</div>
+                                <div className="text-emerald-950 dark:text-emerald-100 truncate">
+                                  {payload.related.suggestedThreeEClient.office || '—'}
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-[10px] uppercase tracking-wide text-emerald-700/80 dark:text-emerald-400/80">Partner</div>
+                                <div className="text-emerald-950 dark:text-emerald-100 truncate">
+                                  {payload.related.suggestedThreeEClient.partner || '—'}
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-[10px] uppercase tracking-wide text-emerald-700/80 dark:text-emerald-400/80">Status</div>
+                                <div className="font-medium text-emerald-950 dark:text-emerald-100">
+                                  {payload.related.suggestedThreeEClient.status || '—'}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="pt-2 border-t border-emerald-200/80 dark:border-emerald-900/70 space-y-1.5">
+                            {(payload.related.suggestedThreeEMatters?.length ?? 0) === 0 ? (
+                              <>
+                                <div className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                                  Matter Details (0)
+                                </div>
+                                <div className="text-[11px] text-emerald-800/75 dark:text-emerald-300/75">
+                                  No matters synced for this client yet.
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setMattersExpanded((prev) => !prev)}
+                                  aria-expanded={mattersExpanded}
+                                  className="w-full flex items-center justify-between gap-2 text-left py-1 rounded hover:bg-emerald-100/70 dark:hover:bg-emerald-900/40 transition-colors"
+                                >
+                                  <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                                    {mattersExpanded ? (
+                                      <ChevronDown className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <ChevronRight className="w-3.5 h-3.5" />
+                                    )}
+                                    Matter Details ({payload.related.suggestedThreeEMatters!.length})
+                                  </span>
+                                  <span className="text-[10px] font-medium text-emerald-700/80 dark:text-emerald-300/80 pr-1">
+                                    {mattersExpanded ? 'Hide' : 'Show'}
+                                  </span>
+                                </button>
+                                {mattersExpanded && (
+                                  <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                                    {payload.related.suggestedThreeEMatters!.map((m) => (
+                                      <div
+                                        key={m.matterNumber}
+                                        className="p-2 rounded border border-emerald-200/80 dark:border-emerald-900/80 bg-white/80 dark:bg-slate-900/60"
+                                      >
+                                        <div className="font-medium text-xs text-slate-900 dark:text-slate-100">
+                                          {m.title} ({m.matterNumber})
+                                        </div>
+                                        <div className="mt-1 grid grid-cols-2 sm:grid-cols-5 gap-x-2 gap-y-1 text-[10px]">
+                                          <div>
+                                            <span className="text-slate-500">Practice: </span>
+                                            <span className="text-slate-800 dark:text-slate-200">{m.practice || '—'}</span>
+                                          </div>
+                                          <div>
+                                            <span className="text-slate-500">Office: </span>
+                                            <span className="text-slate-800 dark:text-slate-200">{m.office || '—'}</span>
+                                          </div>
+                                          <div>
+                                            <span className="text-slate-500">Open Date: </span>
+                                            <span className="font-mono text-slate-800 dark:text-slate-200">{m.openDate || '—'}</span>
+                                          </div>
+                                          <div>
+                                            <span className="text-slate-500">Partner: </span>
+                                            <span className="text-slate-800 dark:text-slate-200">{m.partner || '—'}</span>
+                                          </div>
+                                          <div>
+                                            <span className="text-slate-500">Status: </span>
+                                            <span className="font-medium text-slate-800 dark:text-slate-200">{m.status || '—'}</span>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
                         </div>
                       )}
                       {payload.related.suggestedPartyLink && (

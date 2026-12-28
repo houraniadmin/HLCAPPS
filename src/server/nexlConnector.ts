@@ -1039,7 +1039,7 @@ export async function probeNexlRelationshipPartners(): Promise<
         entries {
           id
           discardedAt
-          company { id name domain }
+          company { id domain info { name } }
           employee { id email info { displayName jobTitle } }
         }
       }

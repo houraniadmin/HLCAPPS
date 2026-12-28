@@ -145,7 +145,18 @@ export function NexlRelationshipNetworkGraph({
   }, [activeUserId, sourceFilter, searchText]);
 
   const filteredEdges = useMemo(
-    () => items.filter((r) => r.totalTouchpoints >= minTouchpoints).slice(0, limit),
+    () =>
+      items
+        .filter((r) => {
+          if (r.totalTouchpoints >= minTouchpoints) return true;
+          // Verified companyRelationshipPartners rows represent a direct partner link
+          // even when interactionsTotal is null/0 or omitted by the tenant GraphQL schema.
+          if (minTouchpoints <= 1 && (r.source === 'nexl_relationship_partners' || r.source === 'combined')) {
+            return true;
+          }
+          return false;
+        })
+        .slice(0, limit),
     [items, minTouchpoints, limit]
   );
 
@@ -363,7 +374,7 @@ export function NexlRelationshipNetworkGraph({
           <span>Min touchpoints:</span>
           <input
             type="range"
-            min={1}
+            min={0}
             max={Math.max(5, Math.min(20, maxEdgeWeight))}
             value={minTouchpoints}
             onChange={(e) => setMinTouchpoints(Number(e.target.value))}
@@ -408,10 +419,14 @@ export function NexlRelationshipNetworkGraph({
             <div className="h-[340px] flex flex-col items-center justify-center gap-2 text-center px-6">
               <Network className="w-8 h-8 text-slate-300 dark:text-slate-700" />
               <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                No relationship links available yet
+                {sourceFilter === 'api'
+                  ? 'No companyRelationshipPartners links matched'
+                  : 'No relationship links available yet'}
               </div>
               <div className="text-[11px] text-slate-500 max-w-md">
-                Run <strong>Sync All Collections</strong> to populate live colleague-to-company connections and relationship partners. Zero illustrative or mock edges are shown.
+                {sourceFilter === 'api'
+                  ? 'Run Sync All Collections to pull NEXL companyRelationshipPartners, or verify in NEXL Integration Tests whether your tenant returned partner rows.'
+                  : <>Run <strong>Sync All Collections</strong> to populate live colleague-to-company connections and relationship partners. Zero illustrative or mock edges are shown.</>}
               </div>
             </div>
           ) : (
@@ -473,7 +488,10 @@ export function NexlRelationshipNetworkGraph({
                       className="transition-opacity duration-150"
                     >
                       <title>
-                        {e.employeeName} ↔ {e.companyName}: {e.totalTouchpoints} touchpoint(s) ({e.meetingsCount}M / {e.activitiesCount}A / {e.opportunitiesCount}O)
+                        {e.employeeName} ↔ {e.companyName}:{' '}
+                        {e.totalTouchpoints > 0
+                          ? `${e.totalTouchpoints} touchpoint(s) (${e.meetingsCount}M / ${e.activitiesCount}A / ${e.opportunitiesCount}O)`
+                          : 'Relationship partner link (API)'}
                       </title>
                     </path>
                   );

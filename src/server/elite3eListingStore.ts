@@ -258,6 +258,42 @@ export function classifyDubaiExpiry(
   return { status: 'valid', daysUntilExpiry };
 }
 
+export function resolveClientStatusLabel(
+  raw: Record<string, unknown> | null | undefined,
+  storedStatus: string | null | undefined,
+  isActive: boolean
+): string {
+  const cliStatusType1 = raw ? getPropCI(raw, 'CliStatusType1') : undefined;
+  const fromExpanded =
+    cliStatusType1 && typeof cliStatusType1 === 'object'
+      ? toCleanStr(
+          getPropCI(cliStatusType1 as Record<string, unknown>, 'Description') ??
+            getPropCI(cliStatusType1 as Record<string, unknown>, 'Name') ??
+            getPropCI(cliStatusType1 as Record<string, unknown>, 'DisplayName') ??
+            getPropCI(cliStatusType1 as Record<string, unknown>, 'Status') ??
+            getPropCI(cliStatusType1 as Record<string, unknown>, 'Code')
+        )
+      : '';
+  if (fromExpanded && !/^\d+$/.test(fromExpanded)) return fromExpanded;
+
+  const fromFlat = raw
+    ? toCleanStr(
+        getPropCI(raw, 'CliStatusType1.Description') ??
+          getPropCI(raw, 'CliStatusType1_Description') ??
+          getPropCI(raw, 'CliStatusDescription') ??
+          getPropCI(raw, 'StatusDescription') ??
+          getPropCI(raw, 'ClientStatus') ??
+          getPropCI(raw, 'StatusName')
+      )
+    : '';
+  if (fromFlat && !/^\d+$/.test(fromFlat)) return fromFlat;
+
+  const cleanStored = toCleanStr(storedStatus);
+  if (cleanStored && !/^\d+$/.test(cleanStored)) return cleanStored;
+
+  return isActive ? 'Open' : 'Closed';
+}
+
 export function mapRawClientToListingRow(
   raw: Record<string, unknown>
 ): Elite3EListingClientRow | null {
@@ -285,13 +321,15 @@ export function mapRawClientToListingRow(
     getPropCI(raw, 'CliStatusType1_IsClosed') ??
     getPropCI(raw, 'IsClosed');
 
-  const cliStatusType = toCleanStr(getPropCI(raw, 'CliStatusType'));
+  const rawCliStatusType = toCleanStr(getPropCI(raw, 'CliStatusType'));
   let isActive = true;
   if (rawIsClosed !== undefined && rawIsClosed !== null && rawIsClosed !== '') {
     isActive = rawIsClosed === 0 || rawIsClosed === '0' || rawIsClosed === false;
-  } else if (/clos|inact/i.test(cliStatusType)) {
+  } else if (/clos|inact/i.test(rawCliStatusType)) {
     isActive = false;
   }
+
+  const resolvedStatus = resolveClientStatusLabel(raw, rawCliStatusType, isActive);
 
   return {
     client_index: clientIndex,
@@ -299,7 +337,7 @@ export function mapRawClientToListingRow(
     entity_no: entityNo,
     display_name: toCleanStr(getPropCI(raw, 'DisplayName')) || toCleanStr(getPropCI(raw, 'Number')) || `Client ${clientIndex}`,
     open_date: normalizeListingDate(getPropCI(raw, 'OpenDate')),
-    cli_status_type: cliStatusType || 'Open',
+    cli_status_type: resolvedStatus,
     cli_type: toCleanStr(getPropCI(raw, 'CliType')),
     partner_name: partnerName || 'Unassigned',
     is_active: isActive,
@@ -442,7 +480,7 @@ export function joinElite3EListing(
       entity_no: c.entity_no ?? entity?.ent_index ?? null,
       display_name: c.display_name,
       open_date: c.open_date ?? '',
-      cli_status_type: c.cli_status_type,
+      cli_status_type: resolveClientStatusLabel(c.raw_json, c.cli_status_type, c.is_active),
       cli_type: c.cli_type,
       partner_name: c.partner_name || 'Unassigned',
       is_active: c.is_active,
