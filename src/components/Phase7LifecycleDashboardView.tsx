@@ -147,6 +147,9 @@ interface ThreeEBiOverview {
   hasData: boolean;
   lastSyncedAt: string | null;
   timecardEntityUsed: 'TimeCard' | 'Timecard' | null;
+  invoiceSource?: 'invmaster' | 'master_ar_billing' | 'none';
+  mattersSource?: 'bi_sync' | 'master_catalog' | 'none';
+  masterCatalogSyncedAt?: string | null;
   counts: {
     invoices: number;
     reversedExcluded: number;
@@ -172,10 +175,10 @@ interface ThreeEBiOverview {
     invIndex: number;
     invNumber: string | null;
     leadMatterNumber: string | null;
-    leadClientIndex: number;
+    leadClientIndex: number | null;
     leadClientNumber: string | null;
     leadClientName: string | null;
-    payorClientIndex: number;
+    payorClientIndex: number | null;
     payorClientNumber: string | null;
     payorName: string | null;
     currency: string | null;
@@ -1067,15 +1070,22 @@ export function Phase7LifecycleDashboardView({
               {/* Unpaid Invoices & Receipts by Currency */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-3">
-                  <h2 className="text-sm font-semibold flex items-center gap-1.5">
-                    <CreditCard className="w-4 h-4 text-[#1E3A5F] dark:text-sky-400" />
-                    <span>Unpaid Balances by Currency (Aging Risk)</span>
-                  </h2>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-sm font-semibold flex items-center gap-1.5">
+                      <CreditCard className="w-4 h-4 text-[#1E3A5F] dark:text-sky-400" />
+                      <span>Unpaid Balances by Currency (Aging Risk)</span>
+                    </h2>
+                    {bi.invoiceSource === 'master_ar_billing' && (
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-sky-800 dark:text-sky-300">
+                        Reused from Master 3E Sync (AR/Billing)
+                      </span>
+                    )}
+                  </div>
                   {bi.unpaidByCurrency.length === 0 ? (
                     <div className="py-4 text-slate-500">
                       {bi.counts.invoices === 0
-                        ? 'No InvMaster invoices synced yet — click "Sync Elite 3E Data" above to load unpaid balances and aging risk.'
-                        : 'No unpaid balances across synced InvMaster records.'}
+                        ? 'No invoices or AR rows available yet — run Master 3E Sync (or click "Sync Elite 3E Data" above) to load unpaid balances and aging risk.'
+                        : 'No unpaid balances across synced records.'}
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1154,9 +1164,11 @@ export function Phase7LifecycleDashboardView({
 
                 {filteredTpp.length === 0 ? (
                   <div className="py-4 text-center text-slate-500">
-                    {bi.counts.invoices === 0
-                      ? 'No InvMaster invoices synced yet — click "Sync Elite 3E Data" above to evaluate third-party payor flags.'
-                      : 'No third-party payor flags match the current filter.'}
+                    {bi.invoiceSource === 'master_ar_billing'
+                      ? 'Master 3E Sync AR/Billing rows do not include Payor (DefPayor) links. Run "Sync Elite 3E Data" above once to add InvMaster + Payor joins for third-party payor flags.'
+                      : bi.counts.invoices === 0
+                        ? 'No InvMaster invoices synced yet — click "Sync Elite 3E Data" above to evaluate third-party payor flags.'
+                        : 'No third-party payor flags match the current filter.'}
                   </div>
                 ) : (
                   <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded max-h-72">

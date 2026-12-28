@@ -229,6 +229,9 @@ export interface BusinessIntelOverview {
     totalHrs: number;
   }>;
   odataCountNote: string;
+  invoiceSource?: 'invmaster' | 'master_ar_billing' | 'none';
+  mattersSource?: 'bi_sync' | 'master_catalog' | 'none';
+  masterCatalogSyncedAt?: string | null;
 }
 
 function emptyIntelSnapshot(instanceId = ELITE3E_PREVIEW_INSTANCE_ID): BusinessIntelSnapshot {
@@ -1764,6 +1767,13 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
   const instanceId = snap.instanceId || previewCfg.instanceId || ELITE3E_PREVIEW_INSTANCE_ID;
   const { byIndex, byEntityNo } = buildListingClientMaps();
 
+  let cat: ReturnType<typeof loadLocalElite3ECatalog> | null = null;
+  try {
+    cat = loadLocalElite3ECatalog();
+  } catch {
+    cat = null;
+  }
+
   const invoices = await loadInvoicesForInstance(pool, instanceId);
   const { enrichedInvoices, thirdPartyPayors } = enrichInvoicesWithRelationships({
     invoices,
@@ -1772,8 +1782,55 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
     clientByIndex: byIndex,
     clientByEntityNo: byEntityNo,
   });
-  const unpaid = summarizeUnpaidByCurrency(enrichedInvoices);
-  const activity = computeMatterActivity(snap.matters, snap.timecards);
+
+  // Reuse Master 3E Sync's already-synced arBilling rows automatically when InvMaster hasn't synced yet.
+  const masterArRows = cat?.catalog?.arBilling ?? [];
+  const masterArUnpaid = masterArRows.filter((r) => Number.isFinite(r.arBalanceAed) && r.arBalanceAed > 0);
+  let unpaidByCurrency: CurrencyAmountSummary[] = [];
+  let invoiceSource: 'invmaster' | 'master_ar_billing' | 'none' = 'none';
+  let effectiveInvoiceCount = invoices.length;
+  let reversedExcluded = 0;
+
+  if (invoices.length > 0) {
+    const unpaid = summarizeUnpaidByCurrency(enrichedInvoices);
+    unpaidByCurrency = unpaid.byCurrency;
+    reversedExcluded = unpaid.reversedExcluded;
+    invoiceSource = 'invmaster';
+  } else if (masterArUnpaid.length > 0) {
+    const totalAmt = Math.round(masterArUnpaid.reduce((s, r) => s + r.arBalanceAed, 0) * 100) / 100;
+    const maxAging = masterArUnpaid.reduce((m, r) => Math.max(m, Number.isFinite(r.overdueDays) ? r.overdueDays : 0), 0);
+    unpaidByCurrency = [
+      {
+        currency: 'AED',
+        unpaidAmount: totalAmt,
+        invoiceCount: masterArUnpaid.length,
+        oldestInvDate: null,
+        maxAgingDays: maxAging,
+      },
+    ];
+    effectiveInvoiceCount = masterArRows.length;
+    invoiceSource = 'master_ar_billing';
+  }
+
+  // Reuse Master 3E Sync's matters automatically when BI matters haven't been synced yet.
+  const masterMatters = cat?.catalog?.matters ?? [];
+  const effectiveMatters: ThreeEMatterIndexRow[] =
+    snap.matters.length > 0
+      ? snap.matters
+      : masterMatters.map((m, idx) => ({
+          instanceId,
+          mattIndex: idx + 1,
+          matterId: m.matterNumber || null,
+          matterNumber: m.matterNumber || null,
+          clientIndex: null,
+          displayName: m.title || m.matterNumber || null,
+          isOpen: m.status === 'Open' ? true : m.status === 'Closed' ? false : null,
+          e3ChangedAt: m.openDate ? String(m.openDate) : null,
+        }));
+  const mattersSource: 'bi_sync' | 'master_catalog' | 'none' =
+    snap.matters.length > 0 ? 'bi_sync' : masterMatters.length > 0 ? 'master_catalog' : 'none';
+
+  const activity = computeMatterActivity(effectiveMatters, snap.timecards);
 
   const tkLookup = new Map<string, { displayName: string; number: string | null }>();
   if (snap.timekeeperNames) {
@@ -1801,7 +1858,6 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
     // non-fatal partner lookup fallback
   }
   try {
-    const cat = loadLocalElite3ECatalog();
     const indexNames = cat?.indexMaps?.timekeepers ?? {};
     for (const [idxKey, displayName] of Object.entries(indexNames)) {
       if (displayName && !tkLookup.has(idxKey)) {
@@ -1822,22 +1878,28 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
     // non-fatal catalog lookup fallback
   }
 
+  const masterCatalogSyncedAt =
+    cat?.meta?.syncedAtUtc ?? cat?.meta?.lastFullSyncAt ?? cat?.meta?.lastDeltaSyncAt ?? null;
+
   return {
     instanceId,
     hasData:
-      invoices.length > 0 ||
-      snap.matters.length > 0 ||
+      effectiveInvoiceCount > 0 ||
+      effectiveMatters.length > 0 ||
       snap.payors.length > 0 ||
       snap.addresses.length > 0 ||
       snap.receipts.length > 0 ||
       snap.timecards.length > 0,
-    lastSyncedAt: snap.lastSyncedAt,
+    lastSyncedAt: snap.lastSyncedAt ?? masterCatalogSyncedAt,
     timecardEntityUsed: snap.timecardEntityUsed,
+    invoiceSource,
+    mattersSource,
+    masterCatalogSyncedAt,
     counts: {
-      invoices: invoices.length,
-      reversedExcluded: unpaid.reversedExcluded,
+      invoices: effectiveInvoiceCount,
+      reversedExcluded,
       thirdPartyPayorFlags: thirdPartyPayors.length,
-      matters: snap.matters.length,
+      matters: effectiveMatters.length,
       dormantMatters: activity.dormantCount,
       payors: snap.payors.length,
       sites: snap.sites.length,
@@ -1845,7 +1907,7 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
       receipts: snap.receipts.length,
       timecards: snap.timecards.length,
     },
-    unpaidByCurrency: unpaid.byCurrency,
+    unpaidByCurrency,
     receiptsByCurrency: summarizeReceiptsByCurrency(snap.receipts),
     thirdPartyPayors: thirdPartyPayors.slice(0, 25),
     dormantMattersSample: activity.items.filter((i) => i.isDormant).slice(0, 15),
