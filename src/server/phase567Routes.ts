@@ -57,6 +57,16 @@ import {
   upsertDocumentRenewalRequestDb,
 } from './dbPartnerEa.ts';
 import {
+  computeMatterActivity,
+  getBusinessIntelligenceOverview,
+  loadLocalBusinessIntel,
+} from './elite3eBusinessIntelligence.ts';
+import { getElite3EPreviewConfigSummary } from './elite3eManager.ts';
+import {
+  getBridgerSoapConfigStatus,
+  screenEntitiesViaBridgerSoap,
+} from './bridgerSoapConnector.ts';
+import {
   getActiveDbPool,
   isPostgresOnlyMode,
   saveLocalRequestsSnapshot,
@@ -80,9 +90,11 @@ import {
   loadLocalElite3ECatalog,
 } from './elite3eLocalStore.ts';
 import {
+  classifyDubaiExpiry,
   getListingStoreSnapshot,
   joinElite3EListing,
   loadListingFromDb,
+  resolveEntityExpiryDate,
 } from './elite3eListingStore.ts';
 import { getElite3EPreviewReadiness } from './elite3eManager.ts';
 import { buildInitialGates } from './workflowHelpers.ts';
@@ -112,6 +124,7 @@ import {
   canUserAccessRequest,
   evaluateRiskAssessment,
   getActiveEaMappingForPartner,
+  isUserWalledOut,
   sanitizeRequestForRole,
   updateGateStatus,
 } from './engine.ts';
@@ -207,6 +220,293 @@ function saveLocalKycDocsSnapshot(): void {
 }
 
 loadLocalKycDocsSnapshot();
+
+interface LifecycleBridgerAlertRecord {
+  id: string;
+  clientIndex: number;
+  clientNumber: string;
+  displayName: string;
+  clientType: 'Person' | 'Organization';
+  listSource: string;
+  listName: string;
+  matchedName: string;
+  matchScore: number;
+  reasonListed: string;
+  resultId: string | null;
+  correlationId: string;
+  status: 'open' | 'escalated' | 'resolved';
+  notes: string;
+  screenedAt: string;
+  triagedBy: string | null;
+  triagedAt: string | null;
+}
+
+interface LifecycleThreeEReviewRecord {
+  clientIndex: number;
+  status: 'scheduled' | 'completed';
+  outcome: 're_accept' | 'restrict' | 'exit' | null;
+  notes: string;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+}
+
+interface LifecycleThreeEClosureRecord {
+  mattIndex: number;
+  matterNumber: string;
+  clientNumber: string | null;
+  displayName: string;
+  billingSettled: boolean;
+  legalHold: boolean;
+  retentionAnchorDate: string;
+  retentionYears: number;
+  notes: string;
+  closedBy: string;
+  closedAt: string;
+}
+
+interface LifecycleThreeEState {
+  bridgerAlerts: LifecycleBridgerAlertRecord[];
+  reviews: Record<string, LifecycleThreeEReviewRecord>;
+  closures: Record<string, LifecycleThreeEClosureRecord>;
+}
+
+const LIFECYCLE_3E_STATE_PATH = path.join(resolvePrivateStorageRoot(), 'lifecycle-three-e-state.json');
+let lifecycle3EMem: LifecycleThreeEState | null = null;
+let lifecycle3ETablesEnsured = false;
+
+async function ensureLifecycleThreeETablesPg(pool: import('pg').Pool): Promise<boolean> {
+  if (lifecycle3ETablesEnsured) return true;
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS public.lifecycle_bridger_alerts (
+        id TEXT PRIMARY KEY,
+        client_index INTEGER NOT NULL,
+        client_number TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL DEFAULT '',
+        client_type TEXT NOT NULL DEFAULT 'Organization',
+        list_source TEXT NOT NULL DEFAULT '',
+        list_name TEXT NOT NULL DEFAULT '',
+        matched_name TEXT NOT NULL DEFAULT '',
+        match_score NUMERIC(6, 2) NOT NULL DEFAULT 0,
+        reason_listed TEXT NOT NULL DEFAULT '',
+        result_id TEXT,
+        correlation_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'escalated', 'resolved')),
+        notes TEXT NOT NULL DEFAULT '',
+        screened_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+        triaged_by TEXT,
+        triaged_at TIMESTAMPTZ
+      );
+      CREATE TABLE IF NOT EXISTS public.lifecycle_3e_reviews (
+        client_index INTEGER PRIMARY KEY,
+        status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'completed')),
+        outcome TEXT CHECK (outcome IS NULL OR outcome IN ('re_accept', 'restrict', 'exit')),
+        notes TEXT NOT NULL DEFAULT '',
+        reviewed_by TEXT,
+        reviewed_at TIMESTAMPTZ
+      );
+      CREATE TABLE IF NOT EXISTS public.lifecycle_3e_closures (
+        matt_index INTEGER PRIMARY KEY,
+        matter_number TEXT NOT NULL DEFAULT '',
+        client_number TEXT,
+        display_name TEXT NOT NULL DEFAULT '',
+        billing_settled BOOLEAN NOT NULL DEFAULT TRUE,
+        legal_hold BOOLEAN NOT NULL DEFAULT FALSE,
+        retention_anchor_date DATE NOT NULL,
+        retention_years INTEGER NOT NULL DEFAULT 5,
+        notes TEXT NOT NULL DEFAULT '',
+        closed_by TEXT NOT NULL DEFAULT '',
+        closed_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now())
+      );
+      ALTER TABLE public.lifecycle_bridger_alerts ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.lifecycle_bridger_alerts FORCE ROW LEVEL SECURITY;
+      ALTER TABLE public.lifecycle_3e_reviews ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.lifecycle_3e_reviews FORCE ROW LEVEL SECURITY;
+      ALTER TABLE public.lifecycle_3e_closures ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.lifecycle_3e_closures FORCE ROW LEVEL SECURITY;
+      DROP POLICY IF EXISTS lifecycle_bridger_alerts_rw ON public.lifecycle_bridger_alerts;
+      CREATE POLICY lifecycle_bridger_alerts_rw ON public.lifecycle_bridger_alerts
+        FOR ALL USING (auth.uid() IS NOT NULL) WITH CHECK (auth.uid() IS NOT NULL);
+      DROP POLICY IF EXISTS lifecycle_3e_reviews_rw ON public.lifecycle_3e_reviews;
+      CREATE POLICY lifecycle_3e_reviews_rw ON public.lifecycle_3e_reviews
+        FOR ALL USING (auth.uid() IS NOT NULL) WITH CHECK (auth.uid() IS NOT NULL);
+      DROP POLICY IF EXISTS lifecycle_3e_closures_rw ON public.lifecycle_3e_closures;
+      CREATE POLICY lifecycle_3e_closures_rw ON public.lifecycle_3e_closures
+        FOR ALL USING (auth.uid() IS NOT NULL) WITH CHECK (auth.uid() IS NOT NULL);
+    `);
+    lifecycle3ETablesEnsured = true;
+    return true;
+  } catch (err) {
+    console.warn('[Lifecycle 3E] Table bootstrap warning:', redactAllSecrets((err as Error).message));
+    return false;
+  }
+}
+
+function loadLocalLifecycleThreeEState(): LifecycleThreeEState {
+  if (lifecycle3EMem) return lifecycle3EMem;
+  try {
+    if (fs.existsSync(LIFECYCLE_3E_STATE_PATH)) {
+      const parsed = JSON.parse(readEncryptedTextFile(LIFECYCLE_3E_STATE_PATH)) as Partial<LifecycleThreeEState>;
+      lifecycle3EMem = {
+        bridgerAlerts: Array.isArray(parsed.bridgerAlerts) ? parsed.bridgerAlerts : [],
+        reviews: parsed.reviews && typeof parsed.reviews === 'object' ? parsed.reviews : {},
+        closures: parsed.closures && typeof parsed.closures === 'object' ? parsed.closures : {},
+      };
+      return lifecycle3EMem;
+    }
+  } catch {
+    // start clean
+  }
+  lifecycle3EMem = { bridgerAlerts: [], reviews: {}, closures: {} };
+  return lifecycle3EMem;
+}
+
+async function loadLifecycleThreeEState(pool: import('pg').Pool | null): Promise<LifecycleThreeEState> {
+  const local = loadLocalLifecycleThreeEState();
+  if (!pool) return local;
+  const ready = await ensureLifecycleThreeETablesPg(pool);
+  if (!ready) return local;
+  try {
+    const [aRes, rRes, cRes] = await Promise.all([
+      pool.query(`SELECT * FROM public.lifecycle_bridger_alerts ORDER BY screened_at DESC LIMIT 300`),
+      pool.query(`SELECT * FROM public.lifecycle_3e_reviews`),
+      pool.query(`SELECT * FROM public.lifecycle_3e_closures`),
+    ]);
+    const stateOut: LifecycleThreeEState = {
+      bridgerAlerts: aRes.rows.map((r: Record<string, unknown>) => ({
+        id: String(r.id),
+        clientIndex: Number(r.client_index),
+        clientNumber: String(r.client_number ?? ''),
+        displayName: String(r.display_name ?? ''),
+        clientType: r.client_type === 'Person' ? 'Person' : 'Organization',
+        listSource: String(r.list_source ?? ''),
+        listName: String(r.list_name ?? ''),
+        matchedName: String(r.matched_name ?? ''),
+        matchScore: Number(r.match_score ?? 0),
+        reasonListed: String(r.reason_listed ?? ''),
+        resultId: r.result_id ? String(r.result_id) : null,
+        correlationId: String(r.correlation_id ?? ''),
+        status: r.status === 'escalated' || r.status === 'resolved' ? r.status : 'open',
+        notes: String(r.notes ?? ''),
+        screenedAt: r.screened_at ? new Date(String(r.screened_at)).toISOString() : new Date().toISOString(),
+        triagedBy: r.triaged_by ? String(r.triaged_by) : null,
+        triagedAt: r.triaged_at ? new Date(String(r.triaged_at)).toISOString() : null,
+      })),
+      reviews: {},
+      closures: {},
+    };
+    for (const r of rRes.rows as Array<Record<string, unknown>>) {
+      const idx = Number(r.client_index);
+      stateOut.reviews[String(idx)] = {
+        clientIndex: idx,
+        status: r.status === 'completed' ? 'completed' : 'scheduled',
+        outcome:
+          r.outcome === 're_accept' || r.outcome === 'restrict' || r.outcome === 'exit' ? r.outcome : null,
+        notes: String(r.notes ?? ''),
+        reviewedBy: r.reviewed_by ? String(r.reviewed_by) : null,
+        reviewedAt: r.reviewed_at ? new Date(String(r.reviewed_at)).toISOString() : null,
+      };
+    }
+    for (const r of cRes.rows as Array<Record<string, unknown>>) {
+      const idx = Number(r.matt_index);
+      stateOut.closures[String(idx)] = {
+        mattIndex: idx,
+        matterNumber: String(r.matter_number ?? idx),
+        clientNumber: r.client_number ? String(r.client_number) : null,
+        displayName: String(r.display_name ?? ''),
+        billingSettled: Boolean(r.billing_settled),
+        legalHold: Boolean(r.legal_hold),
+        retentionAnchorDate: r.retention_anchor_date
+          ? new Date(String(r.retention_anchor_date)).toISOString().slice(0, 10)
+          : new Date().toISOString().slice(0, 10),
+        retentionYears: Number(r.retention_years ?? 5),
+        notes: String(r.notes ?? ''),
+        closedBy: String(r.closed_by ?? ''),
+        closedAt: r.closed_at ? new Date(String(r.closed_at)).toISOString() : new Date().toISOString(),
+      };
+    }
+    // Preserve local-only entries if DB was empty on first migration
+    if (
+      stateOut.bridgerAlerts.length === 0 &&
+      Object.keys(stateOut.reviews).length === 0 &&
+      Object.keys(stateOut.closures).length === 0 &&
+      (local.bridgerAlerts.length > 0 || Object.keys(local.reviews).length > 0 || Object.keys(local.closures).length > 0)
+    ) {
+      return local;
+    }
+    lifecycle3EMem = stateOut;
+    return stateOut;
+  } catch (err) {
+    console.warn('[Lifecycle 3E] DB read fallback:', redactAllSecrets((err as Error).message));
+    return local;
+  }
+}
+
+async function saveLifecycleThreeEState(pool: import('pg').Pool | null, next: LifecycleThreeEState): Promise<void> {
+  lifecycle3EMem = next;
+  if (!isPostgresOnlyMode()) {
+    try {
+      writeEncryptedTextFileAtomic(LIFECYCLE_3E_STATE_PATH, JSON.stringify(next, null, 2));
+    } catch {
+      // ignore local cache write error
+    }
+  }
+  if (!pool) return;
+  const ready = await ensureLifecycleThreeETablesPg(pool);
+  if (!ready) return;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const a of next.bridgerAlerts.slice(0, 300)) {
+      await client.query(
+        `INSERT INTO public.lifecycle_bridger_alerts
+          (id, client_index, client_number, display_name, client_type, list_source, list_name, matched_name, match_score, reason_listed, result_id, correlation_id, status, notes, screened_at, triaged_by, triaged_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::timestamptz,$16,$17::timestamptz)
+         ON CONFLICT (id) DO UPDATE SET
+           match_score = EXCLUDED.match_score,
+           correlation_id = EXCLUDED.correlation_id,
+           status = EXCLUDED.status,
+           notes = EXCLUDED.notes,
+           screened_at = EXCLUDED.screened_at,
+           triaged_by = EXCLUDED.triaged_by,
+           triaged_at = EXCLUDED.triaged_at`,
+        [
+          a.id, a.clientIndex, a.clientNumber, a.displayName, a.clientType,
+          a.listSource, a.listName, a.matchedName, a.matchScore, a.reasonListed,
+          a.resultId, a.correlationId, a.status, a.notes, a.screenedAt, a.triagedBy, a.triagedAt,
+        ]
+      );
+    }
+    for (const r of Object.values(next.reviews)) {
+      await client.query(
+        `INSERT INTO public.lifecycle_3e_reviews (client_index, status, outcome, notes, reviewed_by, reviewed_at)
+         VALUES ($1,$2,$3,$4,$5,$6::timestamptz)
+         ON CONFLICT (client_index) DO UPDATE SET
+           status = EXCLUDED.status, outcome = EXCLUDED.outcome, notes = EXCLUDED.notes,
+           reviewed_by = EXCLUDED.reviewed_by, reviewed_at = EXCLUDED.reviewed_at`,
+        [r.clientIndex, r.status, r.outcome, r.notes, r.reviewedBy, r.reviewedAt]
+      );
+    }
+    for (const c of Object.values(next.closures)) {
+      await client.query(
+        `INSERT INTO public.lifecycle_3e_closures
+          (matt_index, matter_number, client_number, display_name, billing_settled, legal_hold, retention_anchor_date, retention_years, notes, closed_by, closed_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::date,$8,$9,$10,$11::timestamptz)
+         ON CONFLICT (matt_index) DO UPDATE SET
+           billing_settled = EXCLUDED.billing_settled, legal_hold = EXCLUDED.legal_hold,
+           retention_anchor_date = EXCLUDED.retention_anchor_date, retention_years = EXCLUDED.retention_years,
+           notes = EXCLUDED.notes, closed_by = EXCLUDED.closed_by, closed_at = EXCLUDED.closed_at`,
+        [c.mattIndex, c.matterNumber, c.clientNumber, c.displayName, c.billingSettled, c.legalHold, c.retentionAnchorDate, c.retentionYears, c.notes, c.closedBy, c.closedAt]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.warn('[Lifecycle 3E] DB write warning:', redactAllSecrets((err as Error).message));
+  } finally {
+    client.release();
+  }
+}
 
 function canReviewKycDocs(
   user: UserPersona,
@@ -462,6 +762,7 @@ export interface Phase567Context {
     integrationJobs: IntegrationJob[];
     auditLog: AuditEvent[];
     vendorStatus: VendorStatusState;
+    bridgerEnvironment?: 'test' | 'production';
     complianceSettings: ComplianceSettings;
     threeECatalog?: ThreeESyncResponse | null;
     workflowConfigs?: import('../types/domain.ts').WorkflowConfigVersion[];
@@ -1787,14 +2088,21 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
   // PHASE 7: Post-Opening Lifecycle, Firm-Wide Dashboard, Evidence Pack & Acceptance Suite
   // -------------------------------------------------------------------------
 
-  app.get('/api/lifecycle/overview', (req: Request, res: Response) => {
+  app.get('/api/lifecycle/overview', async (req: Request, res: Response) => {
     const user = getActiveUser(req);
     const visibleRequests = state.requests.filter((r) =>
       canUserAccessRequest(user, r, state.ethicalWalls, state.breakGlassRequests, state.partnerEaMappings, state.documentRenewalRequests)
     );
     const visibleRequestIds = new Set(visibleRequests.map((r) => r.id));
+    const walledClientNums = new Set<string>();
+    for (const r of state.requests) {
+      if (isUserWalledOut(user, r, state.ethicalWalls, state.breakGlassRequests)) {
+        if (r.threeEClientNumber) walledClientNums.add(r.threeEClientNumber.toLowerCase());
+      }
+    }
+
     const riskDist = { Low: 0, Medium: 0, High: 0, Unrated: 0 };
-    const geoMap = new Map<string, { jurisdiction: string; count: number; highRisk: number }>();
+    const geoMap = new Map<string, { jurisdiction: string; count: number; highRisk: number; requestIds: string[] }>();
     let expiringKycCount = 0;
     const in30Days = Date.now() + 30 * 24 * 3600 * 1000;
 
@@ -1803,9 +2111,10 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       if (band === 'Low' || band === 'Medium' || band === 'High') riskDist[band]++;
       else riskDist.Unrated++;
 
-      const cur = geoMap.get(r.jurisdiction) ?? { jurisdiction: r.jurisdiction, count: 0, highRisk: 0 };
+      const cur = geoMap.get(r.jurisdiction) ?? { jurisdiction: r.jurisdiction, count: 0, highRisk: 0, requestIds: [] };
       cur.count++;
       if (band === 'High') cur.highRisk++;
+      cur.requestIds.push(r.id);
       geoMap.set(r.jurisdiction, cur);
 
       for (const k of r.kycRecords) {
@@ -1817,21 +2126,530 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
 
     const dlqCount = state.integrationJobs.filter((j) => j.status === 'dead_letter' || j.status === 'held_vendor_unavailable').length;
 
+    // Real Elite 3E Listing KYC/Expiry & PEP risk summary (Ethical Wall-safe)
+    let listing = getListingStoreSnapshot();
+    if (listing.clients.length === 0) {
+      const pool = getActiveDbPool();
+      if (pool) {
+        await loadListingFromDb(pool).catch(() => null);
+        listing = getListingStoreSnapshot();
+      }
+    }
+    const entityByIdx = new Map(listing.entities.map((e) => [e.ent_index, e]));
+    const clientByIdx = new Map(listing.clients.map((c) => [c.client_index, c]));
+    const life3E = await loadLifecycleThreeEState(getActiveDbPool());
+
+    let activeClients = 0;
+    let closedClients = 0;
+    let pepCount = 0;
+    const expiryBreakdown = { expired: 0, thisMonth: 0, nextMonth: 0, valid: 0, noExpiry: 0 };
+    const riskClients: Array<{
+      clientIndex: number;
+      clientNumber: string;
+      displayName: string;
+      clientType: 'Person' | 'Organization';
+      docType: 'Passport / ID' | 'Trade License / CR';
+      partnerName: string;
+      isActive: boolean;
+      pep: 'Yes' | 'No' | 'Unknown';
+      expiryDate: string | null;
+      expiryStatus: string;
+      daysUntilExpiry: number | null;
+      kycFlag: string;
+    }> = [];
+    const threeEPeriodicReviews: Array<{
+      clientIndex: number;
+      clientNumber: string;
+      entityNo: number | null;
+      displayName: string;
+      clientType: 'Person' | 'Organization';
+      docType: 'Passport / ID' | 'Trade License / CR';
+      docNumber: string | null;
+      expiryDate: string | null;
+      expiryStatus: string;
+      daysUntilExpiry: number | null;
+      pep: 'Yes' | 'No' | 'Unknown';
+      isActive: boolean;
+      partnerName: string;
+      kycFlag: string;
+      recommendedCadenceMonths: 12 | 24 | 36;
+      reviewStatus: 'pending' | 'scheduled' | 'completed';
+      outcome: 're_accept' | 'restrict' | 'exit' | null;
+      notes: string;
+      reviewedBy: string | null;
+      reviewedAt: string | null;
+    }> = [];
+
+    for (const c of listing.clients) {
+      if (c.is_active) activeClients++;
+      else closedClients++;
+      if (walledClientNums.has(c.number.toLowerCase())) continue;
+      const ent = c.entity_no !== null ? entityByIdx.get(c.entity_no) : undefined;
+      const clientType: 'Person' | 'Organization' =
+        ent?.kind ?? ((c.cli_type || '').toLowerCase().includes('per') ? 'Person' : 'Organization');
+      const docType: 'Passport / ID' | 'Trade License / CR' =
+        clientType === 'Person' ? 'Passport / ID' : 'Trade License / CR';
+      const resolvedExpiry = resolveEntityExpiryDate(ent);
+      const exp = classifyDubaiExpiry(resolvedExpiry);
+      if (exp.status === 'expired') expiryBreakdown.expired++;
+      else if (exp.status === 'this_month') expiryBreakdown.thisMonth++;
+      else if (exp.status === 'next_month') expiryBreakdown.nextMonth++;
+      else if (exp.status === 'valid') expiryBreakdown.valid++;
+      else expiryBreakdown.noExpiry++;
+
+      const isPep = ent?.pep === 'Yes';
+      if (isPep) pepCount++;
+
+      let kycFlag = 'Current';
+      let recommendedCadenceMonths: 12 | 24 | 36 = 36;
+      if (exp.status === 'expired') {
+        kycFlag = isPep ? 'PEP · Expired Doc' : 'Expired Doc — Refresh';
+        recommendedCadenceMonths = 12;
+      } else if (isPep) {
+        kycFlag = 'PEP — EDD Required';
+        recommendedCadenceMonths = 12;
+      } else if (exp.status === 'this_month' || exp.status === 'next_month') {
+        kycFlag = exp.status === 'this_month' ? 'Expiring This Month' : 'Expiring Next Month';
+        recommendedCadenceMonths = 12;
+      } else if (exp.status === 'no_expiry') {
+        kycFlag = 'Missing Expiry Date';
+        recommendedCadenceMonths = 24;
+      }
+
+      if (isPep || exp.status === 'expired' || exp.status === 'this_month' || exp.status === 'next_month') {
+        riskClients.push({
+          clientIndex: c.client_index,
+          clientNumber: c.number,
+          displayName: c.display_name,
+          clientType,
+          docType,
+          partnerName: c.partner_name || '—',
+          isActive: c.is_active,
+          pep: ent?.pep ?? 'Unknown',
+          expiryDate: resolvedExpiry,
+          expiryStatus: exp.status,
+          daysUntilExpiry: exp.daysUntilExpiry,
+          kycFlag,
+        });
+      }
+
+      const savedRev = life3E.reviews[String(c.client_index)];
+      threeEPeriodicReviews.push({
+        clientIndex: c.client_index,
+        clientNumber: c.number,
+        entityNo: c.entity_no,
+        displayName: c.display_name,
+        clientType,
+        docType,
+        docNumber: (clientType === 'Person' ? ent?.ss_number : ent?.cr_number) ?? null,
+        expiryDate: resolvedExpiry,
+        expiryStatus: exp.status,
+        daysUntilExpiry: exp.daysUntilExpiry,
+        pep: ent?.pep ?? 'Unknown',
+        isActive: c.is_active,
+        partnerName: c.partner_name || '—',
+        kycFlag,
+        recommendedCadenceMonths,
+        reviewStatus: savedRev?.status ?? 'pending',
+        outcome: savedRev?.outcome ?? null,
+        notes: savedRev?.notes ?? '',
+        reviewedBy: savedRev?.reviewedBy ?? null,
+        reviewedAt: savedRev?.reviewedAt ?? null,
+      });
+    }
+
+    const riskRank = (r: { pep: string; expiryStatus: string }) =>
+      r.expiryStatus === 'expired' && r.pep === 'Yes'
+        ? 0
+        : r.expiryStatus === 'expired'
+          ? 1
+          : r.pep === 'Yes'
+            ? 2
+            : r.expiryStatus === 'this_month'
+              ? 3
+              : r.expiryStatus === 'next_month'
+                ? 4
+                : r.expiryStatus === 'no_expiry'
+                  ? 5
+                  : 6;
+
+    riskClients.sort((a, b) => {
+      const d = riskRank(a) - riskRank(b);
+      if (d !== 0) return d;
+      return (a.daysUntilExpiry ?? 99999) - (b.daysUntilExpiry ?? 99999);
+    });
+    threeEPeriodicReviews.sort((a, b) => {
+      const d = riskRank(a) - riskRank(b);
+      if (d !== 0) return d;
+      return (a.daysUntilExpiry ?? 99999) - (b.daysUntilExpiry ?? 99999);
+    });
+
+    // Existing Elite 3E Matters for Matter Closure (Ethical Wall-filtered)
+    const biSnap = loadLocalBusinessIntel();
+    const activity = computeMatterActivity(biSnap.matters, biSnap.timecards);
+    const activityByMatt = new Map(activity.items.map((it) => [it.mattIndex, it]));
+    const threeEMatters = biSnap.matters
+      .map((m) => {
+        const cli = m.clientIndex !== null ? clientByIdx.get(m.clientIndex) : undefined;
+        const clientNumber = cli?.number ?? null;
+        if (clientNumber && walledClientNums.has(clientNumber.toLowerCase())) return null;
+        const act = activityByMatt.get(m.mattIndex);
+        const closure = life3E.closures[String(m.mattIndex)];
+        return {
+          mattIndex: m.mattIndex,
+          matterNumber: m.matterNumber,
+          displayName: m.displayName,
+          clientIndex: m.clientIndex,
+          clientNumber,
+          clientName: cli?.display_name ?? null,
+          lastWorkDate: act?.lastWorkDate ?? null,
+          daysSinceLastWork: act?.daysSinceLastWork ?? null,
+          isDormant: act?.isDormant ?? false,
+          closedAt: closure?.closedAt ?? null,
+          closedBy: closure?.closedBy ?? null,
+          retentionAnchorDate: closure?.retentionAnchorDate ?? null,
+          retentionYears: closure?.retentionYears ?? 5,
+          legalHold: closure?.legalHold ?? false,
+          closureNotes: closure?.notes ?? '',
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => {
+        if (Boolean(a.closedAt) !== Boolean(b.closedAt)) return a.closedAt ? 1 : -1;
+        if (a.isDormant !== b.isDormant) return a.isDormant ? -1 : 1;
+        return (b.daysSinceLastWork ?? 999999) - (a.daysSinceLastWork ?? 999999);
+      });
+
+    const bridgerMonitoringAlerts = life3E.bridgerAlerts
+      .filter((a) => !a.clientNumber || !walledClientNums.has(a.clientNumber.toLowerCase()))
+      .sort((a, b) => b.screenedAt.localeCompare(a.screenedAt));
+
+    const previewCfg = getElite3EPreviewConfigSummary();
+    const bridgerStatus = getBridgerSoapConfigStatus(state.bridgerEnvironment);
+    const visibleAlerts = state.monitoringAlerts.filter((a) => visibleRequestIds.has(a.requestId));
+
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       generatedAt: new Date().toISOString(),
       riskDistribution: riskDist,
-      jurisdictionHeatmap: [...geoMap.values()].sort((a, b) => b.highRisk - a.highRisk),
+      jurisdictionHeatmap: [...geoMap.values()].sort((a, b) => b.highRisk - a.highRisk || b.count - a.count),
       slaBreachedCount: visibleRequests.filter((r) => r.slaBreached).length,
-      openAlertsCount: state.monitoringAlerts.filter((a) => a.status === 'open' && visibleRequestIds.has(a.requestId)).length,
+      openAlertsCount:
+        visibleAlerts.filter((a) => a.status === 'open').length +
+        bridgerMonitoringAlerts.filter((a) => a.status !== 'resolved').length,
+      monitoringAlerts: visibleAlerts.slice(0, 50),
+      bridgerMonitoringAlerts: bridgerMonitoringAlerts.slice(0, 200),
+      bridgerConfigured: bridgerStatus.screeningConfigured && bridgerStatus.configured,
+      bridgerEnvironment: state.bridgerEnvironment,
       expiringKycCount,
       dlqCount,
       totalJobs: state.integrationJobs.length,
       periodicReviews: extra.periodicReviews.filter((pr) => visibleRequestIds.has(pr.requestId)),
+      threeEPeriodicReviews: threeEPeriodicReviews.slice(0, 300),
+      threeEMatters: threeEMatters.slice(0, 300),
       ocgObligations: extra.ocgObligations.filter((o) => visibleRequestIds.has(o.requestId)),
       engagementTemplates: extra.engagementTemplates,
       processRuleEvaluations: extra.processRuleEvaluations.filter((e) => visibleRequestIds.has(e.requestId)).slice(0, 60),
+      threeEPreviewConfigured: previewCfg.configured,
+      threeEInstanceId: previewCfg.instanceId,
+      canSyncThreeE: userHasAnyRole(user, ['it_admin', 'compliance_mlro', 'general_counsel']),
+      canTriageAlerts: userHasAnyRole(user, ['compliance_mlro', 'kyc_analyst', 'conflicts_counsel', 'general_counsel']),
+      canScreenBridger: userHasAnyRole(user, ['compliance_mlro', 'kyc_analyst', 'general_counsel', 'it_admin']),
+      canManageReviews: userHasAnyRole(user, ['compliance_mlro', 'kyc_analyst', 'general_counsel', 'management_committee']),
+      canManageOcg: userHasAnyRole(user, ['finance', 'compliance_mlro', 'general_counsel', 'responsible_partner', 'conflicts_counsel']),
+      canCloseMatter: userHasAnyRole(user, ['finance', 'compliance_mlro', 'general_counsel', 'responsible_partner']),
+      canRunTests: userHasAnyRole(user, ['it_admin', 'compliance_mlro', 'general_counsel', 'read_only_auditor']),
+      threeEListingRisk: {
+        hasData: listing.clients.length > 0,
+        lastSyncedAt: listing.meta.lastDeltaSyncAt ?? listing.meta.lastFullSyncAt ?? null,
+        totalClients: listing.clients.length,
+        activeClients,
+        closedClients,
+        totalEntities: listing.entities.length,
+        pepCount,
+        expiryBreakdown,
+        riskClients: riskClients.slice(0, 200),
+      },
     });
+  });
+
+  app.post('/api/lifecycle/bridger/screen-clients', async (req: Request, res: Response) => {
+    const user = getActiveUser(req);
+    if (!userHasAnyRole(user, ['compliance_mlro', 'kyc_analyst', 'general_counsel', 'it_admin'])) {
+      return res.status(403).json({ error: 'Only Compliance/MLRO, KYC Analyst, GC, or IT Admin can run Bridger client screening.' });
+    }
+    const pool = getActiveDbPool();
+    let listing = getListingStoreSnapshot();
+    if (listing.clients.length === 0 && pool) {
+      await loadListingFromDb(pool).catch(() => null);
+      listing = getListingStoreSnapshot();
+    }
+    if (listing.clients.length === 0) {
+      return res.status(400).json({ ok: false, error: 'No Elite 3E clients synced yet. Sync Client Listing first.' });
+    }
+
+    const walledClientNums = new Set<string>();
+    for (const r of state.requests) {
+      if (isUserWalledOut(user, r, state.ethicalWalls, state.breakGlassRequests) && r.threeEClientNumber) {
+        walledClientNums.add(r.threeEClientNumber.toLowerCase());
+      }
+    }
+
+    const entityByIdx = new Map(listing.entities.map((e) => [e.ent_index, e]));
+    const body = (req.body ?? {}) as {
+      scope?: 'risk_only' | 'active' | 'selected';
+      clientIndices?: number[];
+      maxClients?: number;
+    };
+    const scope = body.scope === 'active' || body.scope === 'selected' ? body.scope : 'risk_only';
+    const maxClients = Math.max(1, Math.min(25, Number(body.maxClients ?? 10)));
+    const selectedSet = new Set(Array.isArray(body.clientIndices) ? body.clientIndices.map(Number) : []);
+
+    const candidates = listing.clients
+      .filter((c) => !walledClientNums.has(c.number.toLowerCase()))
+      .filter((c) => {
+        if (scope === 'selected') return selectedSet.has(c.client_index);
+        if (scope === 'active') return c.is_active;
+        const ent = c.entity_no !== null ? entityByIdx.get(c.entity_no) : undefined;
+        const exp = classifyDubaiExpiry(resolveEntityExpiryDate(ent));
+        return ent?.pep === 'Yes' || exp.status === 'expired' || exp.status === 'this_month' || exp.status === 'next_month' || c.is_active;
+      })
+      .sort((a, b) => {
+        const ea = a.entity_no !== null ? entityByIdx.get(a.entity_no) : undefined;
+        const eb = b.entity_no !== null ? entityByIdx.get(b.entity_no) : undefined;
+        const rank = (ent: typeof ea) => {
+          const exp = classifyDubaiExpiry(resolveEntityExpiryDate(ent));
+          return ent?.pep === 'Yes' ? 0 : exp.status === 'expired' ? 1 : exp.status === 'this_month' ? 2 : 3;
+        };
+        return rank(ea) - rank(eb);
+      })
+      .slice(0, maxClients);
+
+    if (candidates.length === 0) {
+      return res.json({ ok: true, checkedCount: 0, matchCount: 0, newAlertsCount: 0, alerts: [] });
+    }
+
+    const searchEntities = candidates.map((c) => {
+      const ent = c.entity_no !== null ? entityByIdx.get(c.entity_no) : undefined;
+      const isPerson = ent?.kind === 'Person' || (c.cli_type || '').toLowerCase().includes('per');
+      return {
+        partyId: `3e:${c.client_index}`,
+        recordId: c.client_index,
+        name: c.display_name,
+        entityType: (isPerson ? 'Individual' : 'Business') as 'Individual' | 'Business',
+        role: (isPerson ? 'individual' : 'company') as 'individual' | 'company',
+        idNumber: (isPerson ? ent?.ss_number : ent?.cr_number) ?? undefined,
+        idType: (isPerson ? 'Passport' : 'BusinessRegistrationNumber') as 'Passport' | 'BusinessRegistrationNumber',
+        nationality: ent?.nationality ?? undefined,
+      };
+    });
+
+    const bridgerRes = await screenEntitiesViaBridgerSoap({
+      entities: searchEntities,
+      clientReference: `lifecycle-mon-${Date.now()}`,
+      writeResultsToDatabase: false,
+      environment: state.bridgerEnvironment,
+    });
+
+    if (!bridgerRes.ok) {
+      await recordAudit(req, user, {
+        action: 'BRIDGER_CLIENT_MONITORING_FAILED',
+        objectType: 'BridgerMonitoring',
+        objectId: state.bridgerEnvironment ?? 'test',
+        afterValue: `${bridgerRes.errorCode ?? 'error'}: ${bridgerRes.error ?? 'Unknown error'}`,
+      });
+      return res.status(bridgerRes.errorCode === 'MissingConfig' ? 400 : 502).json({
+        ok: false,
+        failClosedHold: bridgerRes.failClosedHold,
+        errorCode: bridgerRes.errorCode,
+        error: bridgerRes.error || 'Bridger screening request failed.',
+        checkedCount: candidates.length,
+      });
+    }
+
+    const life3E = await loadLifecycleThreeEState(pool);
+    const candidateByPartyId = new Map(candidates.map((c) => [`3e:${c.client_index}`, c]));
+    let newAlertsCount = 0;
+
+    for (const m of bridgerRes.matches) {
+      const cli = candidateByPartyId.get(m.subjectPartyId);
+      if (!cli) continue;
+      const ent = cli.entity_no !== null ? entityByIdx.get(cli.entity_no) : undefined;
+      const isPerson = ent?.kind === 'Person' || (cli.cli_type || '').toLowerCase().includes('per');
+      const alertKey = `brg-${crypto
+        .createHash('sha256')
+        .update(`${cli.client_index}|${m.listSource}|${m.matchedName.toLowerCase()}`)
+        .digest('hex')
+        .slice(0, 12)}`;
+      const existing = life3E.bridgerAlerts.find((a) => a.id === alertKey);
+      if (!existing) {
+        life3E.bridgerAlerts.unshift({
+          id: alertKey,
+          clientIndex: cli.client_index,
+          clientNumber: cli.number,
+          displayName: cli.display_name,
+          clientType: isPerson ? 'Person' : 'Organization',
+          listSource: m.listSource,
+          listName: m.listName,
+          matchedName: m.matchedName,
+          matchScore: m.matchScore,
+          reasonListed: m.reasonListed ?? m.evidenceSummary ?? '',
+          resultId: m.resultId ?? null,
+          correlationId: bridgerRes.correlationId,
+          status: 'open',
+          notes: '',
+          screenedAt: bridgerRes.screenedAt,
+          triagedBy: null,
+          triagedAt: null,
+        });
+        newAlertsCount++;
+      } else {
+        existing.screenedAt = bridgerRes.screenedAt;
+        existing.matchScore = Math.max(existing.matchScore, m.matchScore);
+        existing.correlationId = bridgerRes.correlationId;
+      }
+    }
+
+    await saveLifecycleThreeEState(pool, life3E);
+    await recordAudit(req, user, {
+      action: 'BRIDGER_CLIENT_MONITORING_RUN',
+      objectType: 'BridgerMonitoring',
+      objectId: bridgerRes.correlationId,
+      afterValue: `scope=${scope} checked=${candidates.length} matches=${bridgerRes.matches.length} newAlerts=${newAlertsCount} search=${bridgerRes.searchNameUsed}`,
+    });
+
+    res.json({
+      ok: true,
+      failClosedHold: false,
+      checkedCount: candidates.length,
+      matchCount: bridgerRes.matches.length,
+      newAlertsCount,
+      screenedAt: bridgerRes.screenedAt,
+      correlationId: bridgerRes.correlationId,
+      searchNameUsed: bridgerRes.searchNameUsed,
+      alerts: life3E.bridgerAlerts.slice(0, 100),
+    });
+  });
+
+  app.post('/api/lifecycle/bridger/alerts/:id/triage', async (req: Request, res: Response) => {
+    const user = getActiveUser(req);
+    if (!userHasAnyRole(user, ['compliance_mlro', 'kyc_analyst', 'conflicts_counsel', 'general_counsel'])) {
+      return res.status(403).json({ error: 'Only Compliance/MLRO, KYC Analyst, Conflicts Counsel, or GC can triage Bridger alerts.' });
+    }
+    const pool = getActiveDbPool();
+    const life3E = await loadLifecycleThreeEState(pool);
+    const alert = life3E.bridgerAlerts.find((a) => a.id === req.params.id);
+    if (!alert) return res.status(404).json({ error: 'Bridger monitoring alert not found.' });
+    const nextStatus = req.body?.status as 'open' | 'escalated' | 'resolved';
+    if (!['open', 'escalated', 'resolved'].includes(nextStatus)) {
+      return res.status(400).json({ error: 'Status must be open, escalated, or resolved.' });
+    }
+    alert.status = nextStatus;
+    alert.notes = String(req.body?.notes ?? alert.notes ?? '').slice(0, 500);
+    alert.triagedBy = user.name;
+    alert.triagedAt = new Date().toISOString();
+    await saveLifecycleThreeEState(pool, life3E);
+    await recordAudit(req, user, {
+      action: `BRIDGER_ALERT_${nextStatus.toUpperCase()}`,
+      objectType: 'BridgerMonitoringAlert',
+      objectId: alert.id,
+      afterValue: `${alert.clientNumber} ${alert.displayName} (${alert.matchedName}) -> ${nextStatus}`,
+      reason: alert.notes || undefined,
+    });
+    res.json(alert);
+  });
+
+  app.post('/api/lifecycle/three-e-periodic-reviews/:clientIndex/action', async (req: Request, res: Response) => {
+    const user = getActiveUser(req);
+    if (!userHasAnyRole(user, ['compliance_mlro', 'kyc_analyst', 'general_counsel', 'management_committee'])) {
+      return res.status(403).json({ error: 'Only Compliance, KYC, GC, or Management Committee can action 3E periodic reviews.' });
+    }
+    const clientIndex = Number(req.params.clientIndex);
+    if (!Number.isInteger(clientIndex) || clientIndex <= 0) {
+      return res.status(400).json({ error: 'Invalid Elite 3E client index.' });
+    }
+    const action = String(req.body?.action ?? '') as 'schedule' | 're_accept' | 'restrict' | 'exit';
+    if (!['schedule', 're_accept', 'restrict', 'exit'].includes(action)) {
+      return res.status(400).json({ error: 'Action must be schedule, re_accept, restrict, or exit.' });
+    }
+    const pool = getActiveDbPool();
+    const life3E = await loadLifecycleThreeEState(pool);
+    const notes = String(req.body?.notes ?? '').slice(0, 500);
+    const now = new Date().toISOString();
+    const entry: LifecycleThreeEReviewRecord = {
+      clientIndex,
+      status: action === 'schedule' ? 'scheduled' : 'completed',
+      outcome: action === 'schedule' ? null : action,
+      notes,
+      reviewedBy: user.name,
+      reviewedAt: now,
+    };
+    life3E.reviews[String(clientIndex)] = entry;
+    await saveLifecycleThreeEState(pool, life3E);
+    await recordAudit(req, user, {
+      action: `THREE_E_PERIODIC_REVIEW_${action.toUpperCase()}`,
+      objectType: 'Elite3EClientReview',
+      objectId: String(clientIndex),
+      afterValue: notes || action,
+    });
+    res.json(entry);
+  });
+
+  app.post('/api/lifecycle/three-e-matter-closure/:mattIndex', async (req: Request, res: Response) => {
+    const user = getActiveUser(req);
+    if (!userHasAnyRole(user, ['finance', 'compliance_mlro', 'general_counsel', 'responsible_partner'])) {
+      return res.status(403).json({ error: 'Only Finance, Responsible Partner, Compliance/MLRO, or GC can close an Elite 3E matter.' });
+    }
+    const mattIndex = Number(req.params.mattIndex);
+    if (!Number.isInteger(mattIndex) || mattIndex <= 0) {
+      return res.status(400).json({ error: 'Invalid Elite 3E matter index.' });
+    }
+    const biSnap = loadLocalBusinessIntel();
+    const matter = biSnap.matters.find((m) => m.mattIndex === mattIndex);
+    if (!matter) return res.status(404).json({ error: 'Elite 3E matter not found in synced snapshot.' });
+
+    const listing = getListingStoreSnapshot();
+    const cli = matter.clientIndex !== null ? listing.clients.find((c) => c.client_index === matter.clientIndex) : undefined;
+    if (cli) {
+      const walled = state.requests.some(
+        (r) =>
+          (r.threeEClientNumber ?? '').toLowerCase() === cli.number.toLowerCase() &&
+          isUserWalledOut(user, r, state.ethicalWalls, state.breakGlassRequests)
+      );
+      if (walled) {
+        return res.status(403).json({ error: 'Access denied by Ethical Wall policy.' });
+      }
+    }
+    if (!req.body?.billingSettled) {
+      return res.status(400).json({ error: 'Matter closure blocked: Finance must confirm all billing and client money balances are settled.' });
+    }
+
+    const nowDate = new Date().toISOString().slice(0, 10);
+    const pool = getActiveDbPool();
+    const life3E = await loadLifecycleThreeEState(pool);
+    const closure: LifecycleThreeEClosureRecord = {
+      mattIndex,
+      matterNumber: matter.matterNumber ?? String(mattIndex),
+      clientNumber: cli?.number ?? null,
+      displayName: matter.displayName ?? '',
+      billingSettled: true,
+      legalHold: Boolean(req.body?.legalHold),
+      retentionAnchorDate: nowDate,
+      retentionYears: 5,
+      notes: String(req.body?.notes ?? '').slice(0, 500),
+      closedBy: user.name,
+      closedAt: new Date().toISOString(),
+    };
+    life3E.closures[String(mattIndex)] = closure;
+    await saveLifecycleThreeEState(pool, life3E);
+    await recordAudit(req, user, {
+      action: 'THREE_E_MATTER_CLOSURE_COMPLETED',
+      objectType: 'Elite3EMatter',
+      objectId: closure.matterNumber,
+      afterValue: `Anchor=${nowDate} | Retention=5y | LegalHold=${closure.legalHold}`,
+      reason: closure.notes || undefined,
+    });
+    res.json(closure);
   });
 
   app.post('/api/lifecycle/periodic-reviews/schedule', async (req: Request, res: Response) => {
@@ -1953,35 +2771,6 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
     res.json(sanitizeRequestForRole(user, target));
   });
 
-  app.post('/api/monitoring/simulate-alert', async (req: Request, res: Response) => {
-    const user = getActiveUser(req);
-    if (!userHasAnyRole(user, ['compliance_mlro', 'kyc_analyst', 'general_counsel', 'it_admin'])) {
-      return res.status(403).json({ error: 'Only Compliance/MLRO, KYC, GC, or IT Admin can ingest simulated monitoring alerts.' });
-    }
-    const target = state.requests.find((r) => r.id === req.body?.requestId) ?? state.requests[0];
-    if (!target) return res.status(404).json({ error: 'No request found' });
-    const alert: MonitoringAlert = {
-      id: `alt-${crypto.randomUUID().slice(0, 6)}`,
-      requestId: target.id,
-      matterNumber: target.threeEMatterNumber,
-      clientName: target.kycRecords[0]?.clientName ?? target.title,
-      alertType: (req.body?.alertType ?? 'ownership_change') as MonitoringAlert['alertType'],
-      severity: (req.body?.severity ?? 'high') as MonitoringAlert['severity'],
-      description: String(req.body?.description ?? 'Simulated Bridger/DED registry alert: shareholder ownership delta detected (>25%).'),
-      triggeredAt: new Date().toISOString(),
-      dueDate: new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString().slice(0, 10),
-      status: 'open',
-    };
-    state.monitoringAlerts.unshift(alert);
-    await recordAudit(req, user, {
-      action: 'MONITORING_ALERT_INGESTED',
-      objectType: 'MonitoringAlert',
-      objectId: alert.id,
-      afterValue: `${alert.alertType} (${alert.severity}) on ${target.referenceNumber}`,
-    });
-    res.status(201).json(alert);
-  });
-
   app.get('/api/requests/:id/evidence-pack', async (req: Request, res: Response) => {
     const user = getActiveUser(req);
     const target = state.requests.find((r) => r.id === req.params.id);
@@ -2020,6 +2809,9 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
     if (!userHasAnyRole(user, ['it_admin', 'compliance_mlro', 'general_counsel', 'read_only_auditor'])) {
       return res.status(403).json({ error: 'Only IT Admin, Compliance/MLRO, GC, or Auditor may run the Acceptance Test Suite.' });
     }
+    const previewCfg = getElite3EPreviewConfigSummary();
+    const biOverview = await getBusinessIntelligenceOverview(getActiveDbPool()).catch(() => null);
+    const listingSnap = getListingStoreSnapshot();
     const report = runComplianceAcceptanceSuite({
       requests: state.requests,
       parties: state.parties,
@@ -2030,6 +2822,16 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       personalInterests: state.personalInterests,
       synonyms: state.synonyms,
       auditLog: state.auditLog,
+      threeEStatus: {
+        configured: previewCfg.configured,
+        instanceId: previewCfg.instanceId,
+        tokenCached: previewCfg.tokenCached,
+        listingClients: listingSnap.clients.length,
+        matters: biOverview?.counts.matters ?? 0,
+        invoices: biOverview?.counts.invoices ?? 0,
+        timecards: biOverview?.counts.timecards ?? 0,
+        lastSyncedAt: biOverview?.lastSyncedAt ?? listingSnap.meta.lastDeltaSyncAt ?? listingSnap.meta.lastFullSyncAt ?? null,
+      },
     });
     await recordAudit(req, user, {
       action: 'ACCEPTANCE_SUITE_EXECUTED',

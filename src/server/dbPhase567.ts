@@ -322,6 +322,28 @@ export async function runPhase567Migration(p: Pool) {
   } catch (err) {
     console.warn('Migration 0023 warning (continuing with core DB):', (err as Error).message);
   }
+
+  // Idempotently ensure normalized NEXL CRM & BD tables, RLS, and delta checkpoint columns exist
+  try {
+    const { ensureNexlTablesPg } = await import('./nexlPgSync.ts');
+    await ensureNexlTablesPg(p);
+  } catch (err) {
+    console.warn('Migration 0021 (NEXL tables) warning:', (err as Error).message);
+  }
+
+  // Idempotently ensure Elite 3E invoice sync (0020) and business intelligence (0021) tables + RLS exist
+  try {
+    const { ensureElite3EInvoiceTablesPg } = await import('./elite3eInvoicePilot.ts');
+    await ensureElite3EInvoiceTablesPg(p);
+  } catch (err) {
+    console.warn('Migration 0020 (Elite 3E invoice sync) warning:', (err as Error).message);
+  }
+  try {
+    const { ensureElite3EBusinessIntelTablesPg } = await import('./elite3eBusinessIntelligence.ts');
+    await ensureElite3EBusinessIntelTablesPg(p);
+  } catch (err) {
+    console.warn('Migration 0021 (Elite 3E business intelligence) warning:', (err as Error).message);
+  }
 }
 
 export async function seedAndHydratePhase567(

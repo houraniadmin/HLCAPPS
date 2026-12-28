@@ -4,6 +4,7 @@ import {
   Building2,
   CalendarClock,
   CheckCircle2,
+  ChevronRight,
   Database,
   Download,
   FolderKanban,
@@ -15,8 +16,9 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiRequest, BootstrapPayload, fetchApiBlob, formatGstDateTime } from '../lib/api';
+import { NexlDetailOverlay, type NexlDetailTarget } from './NexlDetailOverlay';
 import {
   NexlActivityTimelineChart,
   NexlPipelineInteractiveChart,
@@ -146,6 +148,7 @@ interface NexlOverviewPayload {
     disclaimer: string;
     top: Array<{
       key: string;
+      companyId?: string | null;
       companyName: string;
       companyDomain: string | null;
       employeeName: string;
@@ -182,13 +185,21 @@ const VERIFICATION_MATRIX = [
   { collection: 'opportunitiesForGrid', confidence: 'SR', detail: 'IDs, trackingNumber (text), company, assignee, Money.cents + currency, status/outcome' },
   { collection: 'projects', confidence: 'SR', detail: 'Title, workspaceType, member counts, primaryOwner (nullable), createdBy, flags' },
   { collection: 'meetings', confidence: 'SR', detail: 'UTC start/end, isCancelled, organizer, associated contacts (NOT attendees); ref protected' },
-  { collection: 'contacts', confidence: 'R', detail: 'Profile, archived/key flags, company links; full nullability pending introspection' },
+  { collection: 'contacts', confidence: 'SR', detail: 'Profile, archived/key flags, company links; detail refresh enriches live fields' },
   { collection: 'keyActivities', confidence: 'R', detail: 'Title, category, interactionOn (2025/26 date anomaly monitored), linked entities' },
   { collection: 'Company / CompanyGrid', confidence: 'R / SR', detail: 'Derived from nested links; domain matching treated as suggested only' },
-  { collection: 'whoKnows', confidence: 'S / F', detail: 'BLOCKED (HTTP 500 on Tests 52 & 53) — placeholder kept ready for vendor fix' },
+  { collection: 'whoKnows', confidence: 'SR', detail: 'Active — auto-fetched with filter.connectionCategory (EMPLOYEES | COLLEAGUES | THIRD_PARTY) & saved in PostgreSQL' },
+  { collection: 'portfolioDetailsColleagues', confidence: 'N/A', detail: 'Excluded — Portfolio feature is not enabled on tenant (per NEXL)' },
+  { collection: 'myContacts', confidence: 'N/A', detail: 'Excluded — returns 0 for integration accounts without personal contacts (per NEXL)' },
 ];
 
-export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
+export function NexlBdIntelligenceView({
+  data,
+  onOpenIntake,
+}: {
+  data: BootstrapPayload;
+  onOpenIntake?: (requestId: string) => void;
+}) {
   const [subTab, setSubTab] = useState<NexlSubTab>(() => {
     try {
       const saved = window.localStorage.getItem('intake_nexl_subtab') as NexlSubTab | null;
@@ -210,7 +221,9 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err' | 'info'; msg: string } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [probeEmail, setProbeEmail] = useState('');
+  const [detailTarget, setDetailTarget] = useState<NexlDetailTarget | null>(null);
+  const [listRefreshSeq, setListRefreshSeq] = useState(0);
+  const prevRunningRef = useRef(false);
 
   // Opportunities state
   const [oppQuery, setOppQuery] = useState('');
@@ -223,6 +236,7 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
       masked: boolean;
       trackingNumber: string | null;
       title: string | null;
+      companyId?: string | null;
       companyName: string | null;
       assignedToName: string | null;
       currencyCode: string | null;
@@ -241,6 +255,7 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
   const [dirQuery, setDirQuery] = useState('');
   const [dirPage, setDirPage] = useState(1);
   const [keyContactsOnly, setKeyContactsOnly] = useState(false);
+  const [contactTypeFilter, setContactTypeFilter] = useState('');
   const [companiesData, setCompaniesData] = useState<{
     items: Array<{
       id: string;
@@ -264,11 +279,16 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
       department: string | null;
       office: string | null;
       companyNames: string[];
+      contactTypes?: string[];
       isKeyContact: boolean;
       isArchived: boolean;
     }>;
     total: number;
     emailsVisible: boolean;
+    contactTypeFacets?: Array<{ label: string; count: number }>;
+    untypedCount?: number;
+    archivedCount?: number;
+    contactTypeFields?: string[];
   } | null>(null);
 
   // Activities & Meetings state
@@ -352,9 +372,14 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
     void loadCore();
   }, [loadCore]);
 
-  // Poll live sync progress automatically while running
+  // Poll live sync progress automatically while running and refresh active list when sync completes
   useEffect(() => {
-    if (!status?.syncStatus.running) return;
+    const running = Boolean(status?.syncStatus.running);
+    if (prevRunningRef.current && !running) {
+      setListRefreshSeq((s) => s + 1);
+    }
+    prevRunningRef.current = running;
+    if (!running) return;
     const id = window.setInterval(() => {
       void loadCore();
     }, 3000);
@@ -390,7 +415,7 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
     apiRequest<NonNullable<typeof oppData>>(`/api/nexl/opportunities?${qs.toString()}`, data.activeUser.id)
       .then(setOppData)
       .catch((e: Error) => setFeedback({ type: 'err', msg: e.message }));
-  }, [status, subTab, oppPage, oppQuery, oppCurrency, oppStatus, data.activeUser.id]);
+  }, [status, subTab, oppPage, oppQuery, oppCurrency, oppStatus, listRefreshSeq, data.activeUser.id]);
 
   useEffect(() => {
     if (!status || subTab !== 'directory' || !status.permissions.canViewCompaniesContacts) return;
@@ -402,11 +427,12 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
         .catch((e: Error) => setFeedback({ type: 'err', msg: e.message }));
     } else {
       if (keyContactsOnly) qs.set('keyOnly', '1');
+      if (contactTypeFilter) qs.set('contactType', contactTypeFilter);
       apiRequest<NonNullable<typeof contactsData>>(`/api/nexl/contacts?${qs.toString()}`, data.activeUser.id)
         .then(setContactsData)
         .catch((e: Error) => setFeedback({ type: 'err', msg: e.message }));
     }
-  }, [status, subTab, dirMode, dirPage, dirQuery, keyContactsOnly, data.activeUser.id]);
+  }, [status, subTab, dirMode, dirPage, dirQuery, keyContactsOnly, contactTypeFilter, listRefreshSeq, data.activeUser.id]);
 
   useEffect(() => {
     if (!status || subTab !== 'activities_meetings' || !status.permissions.canViewActivitiesMeetings) return;
@@ -424,7 +450,7 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
         .then(setMeetingsData)
         .catch((e: Error) => setFeedback({ type: 'err', msg: e.message }));
     }
-  }, [status, subTab, amMode, amPage, amQuery, amMonth, anomaliesOnly, meetingScope, data.activeUser.id]);
+  }, [status, subTab, amMode, amPage, amQuery, amMonth, anomaliesOnly, meetingScope, listRefreshSeq, data.activeUser.id]);
 
   useEffect(() => {
     if (!status || subTab !== 'projects' || !status.permissions.canViewProjects) return;
@@ -433,7 +459,7 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
     apiRequest<NonNullable<typeof projectsData>>(`/api/nexl/projects?${qs.toString()}`, data.activeUser.id)
       .then(setProjectsData)
       .catch((e: Error) => setFeedback({ type: 'err', msg: e.message }));
-  }, [status, subTab, projQuery, data.activeUser.id]);
+  }, [status, subTab, projQuery, listRefreshSeq, data.activeUser.id]);
 
   async function handleTestConnection() {
     setBusy('test');
@@ -449,32 +475,6 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
         msg: res.ok
           ? `NEXL GraphQL connection verified (HTTP ${res.httpStatus}${res.requestId ? `, reqId ${res.requestId}` : ''}).`
           : res.errorMessage || `Connection check failed (HTTP ${res.httpStatus}).`,
-      });
-      await loadCore();
-    } catch (e) {
-      setFeedback({ type: 'err', msg: (e as Error).message });
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleProbeWhoKnows() {
-    setBusy('whoknows');
-    setFeedback(null);
-    try {
-      const wk = await apiRequest<NexlWhoKnowsState>('/api/nexl/who-knows/probe', data.activeUser.id, {
-        method: 'POST',
-        body: JSON.stringify(probeEmail.trim() ? { contactEmail: probeEmail.trim() } : {}),
-      });
-      const relOk = wk.relationshipPartnersStatus === 'available';
-      setFeedback({
-        type: wk.status === 'available' || relOk ? 'ok' : 'info',
-        msg:
-          wk.status === 'available'
-            ? 'whoKnows endpoint is now responding! Relationship graph is ready.'
-            : relOk
-              ? `whoKnows remains ${wk.status.toUpperCase()} (HTTP ${wk.lastHttpStatus ?? 0}), but companyRelationshipPartners is AVAILABLE and ready to sync.`
-              : `Diagnostics complete — whoKnows remains ${wk.status.toUpperCase()} (HTTP ${wk.lastHttpStatus ?? 0}${wk.lastRequestId ? `, reqId ${wk.lastRequestId}` : ''}). See probe table in Sync tab.`,
       });
       await loadCore();
     } catch (e) {
@@ -525,8 +525,17 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
   async function handleCancelSync() {
     setBusy('cancel');
     try {
-      await apiRequest('/api/nexl/sync/cancel', data.activeUser.id, { method: 'POST' });
-      setFeedback({ type: 'info', msg: 'Pause requested — current page will save cleanly to checkpoint.' });
+      const res = await apiRequest<{ cancelled: boolean }>(
+        '/api/nexl/sync/cancel',
+        data.activeUser.id,
+        { method: 'POST' }
+      );
+      setFeedback({
+        type: 'info',
+        msg: res.cancelled
+          ? 'Pause requested — stopping immediately after the current response and saving checkpoint to PostgreSQL.'
+          : 'No active sync is currently running.',
+      });
       await loadCore();
     } catch (e) {
       setFeedback({ type: 'err', msg: (e as Error).message });
@@ -539,7 +548,9 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
     setBusy(`exp-${dataset}`);
     setFeedback(null);
     try {
-      const { blob } = await fetchApiBlob(`/api/nexl/export?dataset=${encodeURIComponent(dataset)}`, data.activeUser.id);
+      const expQs = new URLSearchParams({ dataset });
+      if (dataset === 'contacts' && contactTypeFilter) expQs.set('contactType', contactTypeFilter);
+      const { blob } = await fetchApiBlob(`/api/nexl/export?${expQs.toString()}`, data.activeUser.id);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -614,12 +625,12 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
           {p.canRunSync && status.syncStatus.running && (
             <button
               type="button"
-              disabled={busy !== null}
+              disabled={busy === 'cancel' || status.syncStatus.cancelRequested}
               onClick={() => void handleCancelSync()}
-              className="px-3 py-1.5 text-xs font-medium border border-amber-400 text-amber-800 dark:text-amber-300 rounded-md hover:bg-amber-50 dark:hover:bg-amber-950/30 flex items-center gap-1.5"
+              className="px-3 py-1.5 text-xs font-medium border border-amber-400 text-amber-800 dark:text-amber-300 rounded-md hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-60 flex items-center gap-1.5"
             >
               <Square className="w-3 h-3" />
-              <span>Pause Sync</span>
+              <span>{busy === 'cancel' || status.syncStatus.cancelRequested ? 'Pausing…' : 'Pause Sync'}</span>
             </button>
           )}
         </div>
@@ -635,7 +646,7 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
             p.canViewCompaniesContacts ? (['directory', `Companies & Contacts (${status.counts.companies ?? 0})`, Building2] as const) : null,
             p.canViewActivitiesMeetings ? (['activities_meetings', `Activities & Meetings (${(status.counts.activities ?? 0) + (status.counts.meetings ?? 0)})`, CalendarClock] as const) : null,
             p.canViewProjects ? (['projects', `Projects (${status.counts.projects ?? 0})`, FolderKanban] as const) : null,
-            p.canViewSync ? (['sync', 'Sync & Diagnostics', Database] as const) : null,
+            p.canViewSync ? (['sync', 'Sync Status', Database] as const) : null,
           ].filter(Boolean) as Array<readonly [NexlSubTab, string, typeof Database]>
         ).map(([id, label, Icon]) => (
           <button
@@ -679,7 +690,7 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
               </div>
               <p className="text-[11px]">
                 {status.config.configured
-                  ? 'Click "Sync All Collections" above to pull all verified read-only NEXL records (projects, opportunities, activities, contacts, meetings) across every currency.'
+                  ? 'Click "Sync All Collections" above to pull all verified read-only NEXL records (projects, opportunities, activities, contacts, meetings, relationship partners) across every currency.'
                   : 'Add NEXL_API_KEY in AI Studio Secrets (server-side only; preserved as entered), restart the server if needed, and run "Sync All Collections".'}
               </p>
             </div>
@@ -735,7 +746,12 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                   {overview.pipelineByCurrency.map((b) => (
                     <div key={b.currencyCode} className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60">
                       <div className="flex items-center justify-between text-[11px] text-slate-500">
-                        <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">{b.currencyCode}</span>
+                        <span
+                          className="font-mono font-semibold text-slate-700 dark:text-slate-300"
+                          title={b.currencyCode === 'No Currency' || b.currencyCode === 'UNKNOWN' ? 'Opportunities with no currency set in NEXL (kept separate so they are never mixed into USD).' : undefined}
+                        >
+                          {b.currencyCode === 'UNKNOWN' ? 'No Currency' : b.currencyCode}
+                        </span>
                         <span>{b.count} opp{b.count === 1 ? '' : 's'}</span>
                       </div>
                       <div className="mt-1 text-base font-semibold font-mono text-slate-900 dark:text-slate-100">
@@ -767,44 +783,32 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
               canViewFees={overview.canViewFees}
               onDrillDown={({ currency, status: stageName }) => {
                 if (!p.canViewOpportunities) return;
-                setOppCurrency(currency === 'UNKNOWN' ? '' : currency);
+                setOppCurrency(currency === 'No Currency' || currency === 'UNKNOWN' ? '' : currency);
                 setOppStatus(stageName);
                 setOppPage(1);
                 setSubTab('opportunities');
               }}
             />
 
-            {/* Relationship Intelligence: API + Derived Fallback */}
+            {/* Relationship Intelligence: Ready API + Derived Touchpoints */}
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                   <Network className="w-4 h-4 text-[#1E3A5F] dark:text-sky-400" />
-                  <span>Relationship Intelligence (whoKnows + Alternatives)</span>
+                  <span>Relationship Intelligence</span>
                 </h2>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span
-                    className={`font-mono text-[10px] px-2 py-0.5 rounded uppercase border ${
-                      overview.whoKnows.status === 'available'
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300'
-                        : 'border-amber-300 bg-amber-50 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300'
-                    }`}
-                  >
-                    whoKnows: {overview.whoKnows.status === 'available' ? 'Ready' : 'Blocked (500)'}
+                  <span className="font-mono text-[10px] px-2 py-0.5 rounded uppercase border border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300">
+                    whoKnows: Ready
                   </span>
-                  <span
-                    className={`font-mono text-[10px] px-2 py-0.5 rounded uppercase border ${
-                      overview.whoKnows.relationshipPartnersStatus === 'available'
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300'
-                        : 'border-slate-300 bg-slate-50 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                    }`}
-                  >
-                    Rel. Partners: {overview.whoKnows.relationshipPartnersStatus === 'available' ? 'Ready' : 'Untested'}
+                  <span className="font-mono text-[10px] px-2 py-0.5 rounded uppercase border border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300">
+                    Rel. Partners: Ready
                   </span>
                 </div>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400">
                 {overview.relationshipsSummary?.disclaimer ??
-                  'Derived from synced NEXL Meetings, Activities & Opportunities — excludes email-only traffic until NEXL enables whoKnows or companyRelationshipPartners.'}
+                  'Shows synced relationship partners alongside meetings, activities, and opportunities. Open any company or contact for live Who Knows connections.'}
               </p>
 
               {overview.relationshipsSummary && overview.relationshipsSummary.top.length > 0 ? (
@@ -821,8 +825,15 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {overview.relationshipsSummary.top.slice(0, 5).map((r) => (
-                        <tr key={r.key}>
-                          <td className="py-1.5 px-2 font-medium truncate max-w-[140px]">{r.companyName}</td>
+                        <tr
+                          key={r.key}
+                          onClick={() =>
+                            setDetailTarget({ entity: 'company', id: r.companyId || r.companyName })
+                          }
+                          className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                          title="View company details and live Who Knows"
+                        >
+                          <td className="py-1.5 px-2 font-medium truncate max-w-[140px] text-[#1E3A5F] dark:text-sky-300">{r.companyName}</td>
                           <td className="py-1.5 px-2 truncate max-w-[130px]">{r.employeeName}</td>
                           <td className="py-1.5 px-2 text-right font-mono text-slate-500">
                             {r.meetingsCount}/{r.activitiesCount}/{r.opportunitiesCount}
@@ -841,37 +852,26 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                   </table>
                 </div>
               ) : (
-                <div className="space-y-1 text-[11px] font-mono text-slate-500 bg-slate-50 dark:bg-slate-950 p-2.5 rounded border border-slate-200 dark:border-slate-800">
-                  {overview.whoKnows.knownVendorRefs.map((ref) => (
-                    <div key={ref.requestId}>
-                      {ref.testId} · {formatGstDateTime(ref.timestampUtc)} · {ref.requestId}
-                    </div>
-                  ))}
+                <div className="text-[11px] text-slate-500 bg-slate-50 dark:bg-slate-950 p-3 rounded border border-slate-200 dark:border-slate-800">
+                  Run <strong>Sync All Collections</strong> to populate relationship partner links. You can also click any Company or Contact row for live <strong>Who Knows</strong> results.
                 </div>
               )}
 
-              {p.canRunSync && (
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-mono text-slate-500">
+                  {(overview.counts.relationshipPartners ?? 0).toLocaleString()} partner links stored
+                </span>
+                {p.canViewCompaniesContacts && (
                   <button
                     type="button"
-                    disabled={busy !== null || !status.config.configured}
-                    onClick={() => void handleProbeWhoKnows()}
-                    className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                    onClick={() => setSubTab('network')}
+                    className="inline-flex items-center gap-1 font-medium text-[#1E3A5F] dark:text-sky-400 hover:underline"
                   >
-                    {busy === 'whoknows' ? 'Running Diagnostics…' : 'Run Relationship Diagnostics'}
+                    <span>Open Relationship Graph</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
                   </button>
-                  {overview.whoKnows.relationshipPartnersStatus === 'available' && (
-                    <button
-                      type="button"
-                      disabled={busy !== null || status.syncStatus.running || !status.config.configured}
-                      onClick={() => void handleStartSync(false, { collections: ['relationshipPartners'] })}
-                      className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] disabled:opacity-50"
-                    >
-                      Sync Relationship Partners
-                    </button>
-                  )}
-                </div>
-              )}
+                )}
+              </div>
               <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1 text-[11px] text-slate-500">
                 {overview.dataNotes.map((n) => (
                   <div key={n}>• {n}</div>
@@ -887,10 +887,7 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
         <NexlRelationshipNetworkGraph
           activeUserId={data.activeUser.id}
           onSelectCompanyDirectory={(companyName) => {
-            setDirMode('companies');
-            setDirQuery(companyName);
-            setDirPage(1);
-            setSubTab('directory');
+            setDetailTarget({ entity: 'company', id: companyName });
           }}
         />
       )}
@@ -976,18 +973,42 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                   </tr>
                 ) : (
                   (oppData?.items ?? []).map((o) => (
-                    <tr key={o.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <tr
+                      key={o.id}
+                      onClick={() => !o.masked && setDetailTarget({ entity: 'opportunity', id: o.id })}
+                      className={o.masked ? 'opacity-75' : 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors'}
+                    >
                       <td className="py-2 pr-3 font-mono">{o.trackingNumber ?? '—'}</td>
                       <td className="py-2 pr-3 font-medium text-slate-900 dark:text-slate-100">
                         {o.masked && <Lock className="w-3 h-3 text-red-600 inline mr-1" />}
-                        {o.title || '—'}
+                        <span className={!o.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{o.title || '—'}</span>
                       </td>
-                      <td className="py-2 pr-3 text-slate-600 dark:text-slate-400">{o.companyName || '—'}</td>
+                      <td className="py-2 pr-3 text-slate-600 dark:text-slate-400">
+                        {!o.masked && (o.companyId || o.companyName) ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDetailTarget({ entity: 'company', id: o.companyId || o.companyName || '' });
+                            }}
+                            className="hover:underline text-left text-[#1E3A5F] dark:text-sky-300"
+                          >
+                            {o.companyName || '—'}
+                          </button>
+                        ) : (
+                          o.companyName || '—'
+                        )}
+                      </td>
                       <td className="py-2 pr-3 text-right font-mono whitespace-nowrap">{o.proposedFeeDisplay}</td>
                       <td className="py-2 pr-3">{o.statusName || '—'}</td>
                       <td className="py-2 pr-3 font-mono text-[11px]">{o.statusOutcome || '—'}</td>
                       <td className="py-2 pr-3">{o.assignedToName || '—'}</td>
-                      <td className="py-2 font-mono text-[11px] whitespace-nowrap">{o.updatedAt ? formatGstDateTime(o.updatedAt) : '—'}</td>
+                      <td className="py-2 font-mono text-[11px] whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1">
+                          {o.updatedAt ? formatGstDateTime(o.updatedAt) : '—'}
+                          {!o.masked && <ChevronRight className="w-3 h-3 text-slate-400" />}
+                        </span>
+                      </td>
                     </tr>
                   ))
                 )}
@@ -1030,10 +1051,30 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                 />
               </div>
               {dirMode === 'contacts' && (
-                <label className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
-                  <input type="checkbox" checked={keyContactsOnly} onChange={(e) => { setKeyContactsOnly(e.target.checked); setDirPage(1); }} />
-                  Key contacts only
-                </label>
+                <>
+                  <select
+                    value={contactTypeFilter}
+                    onChange={(e) => { setContactTypeFilter(e.target.value); setDirPage(1); }}
+                    className="px-2.5 py-1.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md bg-white dark:bg-slate-950"
+                  >
+                    <option value="">All contact types</option>
+                    {(contactsData?.contactTypeFacets ?? []).map((f) => (
+                      <option key={f.label} value={f.label}>
+                        {f.label} ({f.count})
+                      </option>
+                    ))}
+                    {(contactsData?.untypedCount ?? 0) > 0 && (
+                      <option value="__untyped__">No type assigned ({contactsData!.untypedCount})</option>
+                    )}
+                    {(contactsData?.archivedCount ?? 0) > 0 && (
+                      <option value="__archived__">Archived ({contactsData!.archivedCount})</option>
+                    )}
+                  </select>
+                  <label className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+                    <input type="checkbox" checked={keyContactsOnly} onChange={(e) => { setKeyContactsOnly(e.target.checked); setDirPage(1); }} />
+                    Key contacts only
+                  </label>
+                </>
               )}
             </div>
             {p.canExport && (
@@ -1067,20 +1108,29 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                       <tr><td colSpan={5} className="py-6 text-center text-slate-500">No companies found.</td></tr>
                     ) : (
                       (companiesData?.items ?? []).map((c) => (
-                        <tr key={c.id}>
+                        <tr
+                          key={c.id}
+                          onClick={() => !c.masked && setDetailTarget({ entity: 'company', id: c.id })}
+                          className={c.masked ? 'opacity-75' : 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors'}
+                        >
                           <td className="py-2 pr-3 font-medium">
                             {c.masked && <Lock className="w-3 h-3 text-red-600 inline mr-1" />}
-                            {c.name}
+                            <span className={!c.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{c.name}</span>
                           </td>
                           <td className="py-2 pr-3 font-mono text-[11px] text-slate-500">{c.domain || '—'}</td>
                           <td className="py-2 pr-3 text-right font-mono">{c.openOpportunityCount ?? '—'}</td>
                           <td className="py-2 pr-3 text-right font-mono">{c.numberOfEmployees ?? '—'}</td>
                           <td className="py-2 text-[11px]">
-                            {c.suggestedThreeEClient
-                              ? `3E #${c.suggestedThreeEClient.clientNumber} (${c.suggestedThreeEClient.name})`
-                              : c.suggestedPartyLink
-                                ? `Party: ${c.suggestedPartyLink.name}`
-                                : <span className="text-slate-400">No suggested match</span>}
+                            <span className="inline-flex items-center justify-between gap-2 w-full">
+                              <span>
+                                {c.suggestedThreeEClient
+                                  ? `3E #${c.suggestedThreeEClient.clientNumber} (${c.suggestedThreeEClient.name})`
+                                  : c.suggestedPartyLink
+                                    ? `Party: ${c.suggestedPartyLink.name}`
+                                    : <span className="text-slate-400">No suggested match</span>}
+                              </span>
+                              {!c.masked && <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
+                            </span>
                           </td>
                         </tr>
                       ))
@@ -1092,6 +1142,40 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
             </>
           ) : (
             <>
+              {(contactsData?.contactTypeFacets?.length ?? 0) > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => { setContactTypeFilter(''); setDirPage(1); }}
+                    className={`px-2 py-0.5 text-[11px] rounded border ${
+                      contactTypeFilter === ''
+                        ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white font-medium'
+                        : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    All
+                  </button>
+                  {contactsData!.contactTypeFacets!.slice(0, 12).map((f) => (
+                    <button
+                      key={f.label}
+                      type="button"
+                      onClick={() => { setContactTypeFilter(contactTypeFilter === f.label ? '' : f.label); setDirPage(1); }}
+                      className={`px-2 py-0.5 text-[11px] rounded border ${
+                        contactTypeFilter === f.label
+                          ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white font-medium'
+                          : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {f.label} <span className="font-mono opacity-80">({f.count})</span>
+                    </button>
+                  ))}
+                </div>
+              ) : (contactsData?.total ?? 0) > 0 ? (
+                <div className="text-[11px] text-slate-500">
+                  No NEXL contact type/list labels detected on stored contacts yet. Run a <strong>Full</strong> NEXL sync to auto-detect contact type, list, tag, or category fields from the NEXL schema.
+                </div>
+              ) : null}
+
               <div className="overflow-x-auto">
                 <table className="w-full text-xs border-collapse">
                   <thead>
@@ -1100,18 +1184,23 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                       <th className="py-2 pr-3">Title / Dept</th>
                       <th className="py-2 pr-3">Company</th>
                       {contactsData?.emailsVisible && <th className="py-2 pr-3">Email</th>}
+                      <th className="py-2 pr-3">Type</th>
                       <th className="py-2">Flags</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {(contactsData?.items ?? []).length === 0 ? (
-                      <tr><td colSpan={5} className="py-6 text-center text-slate-500">No contacts found.</td></tr>
+                      <tr><td colSpan={6} className="py-6 text-center text-slate-500">No contacts found.</td></tr>
                     ) : (
                       (contactsData?.items ?? []).map((c) => (
-                        <tr key={c.id}>
+                        <tr
+                          key={c.id}
+                          onClick={() => !c.masked && setDetailTarget({ entity: 'contact', id: c.id })}
+                          className={c.masked ? 'opacity-75' : 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors'}
+                        >
                           <td className="py-2 pr-3 font-medium">
                             {c.masked && <Lock className="w-3 h-3 text-red-600 inline mr-1" />}
-                            {c.displayName}
+                            <span className={!c.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{c.displayName}</span>
                           </td>
                           <td className="py-2 pr-3 text-slate-600 dark:text-slate-400">
                             {[c.jobTitle, c.department, c.office].filter(Boolean).join(' · ') || '—'}
@@ -1120,11 +1209,19 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                           {contactsData?.emailsVisible && (
                             <td className="py-2 pr-3 font-mono text-[11px]">{c.primaryEmail || '—'}</td>
                           )}
+                          <td className="py-2 pr-3 text-[11px] text-slate-600 dark:text-slate-300">
+                            {(c.contactTypes?.length ?? 0) > 0 ? c.contactTypes!.join(', ') : '—'}
+                          </td>
                           <td className="py-2 text-[11px] text-slate-500">
-                            {c.isKeyContact ? 'Key Contact' : ''}
-                            {c.isKeyContact && c.isArchived ? ' · ' : ''}
-                            {c.isArchived ? 'Archived' : ''}
-                            {!c.isKeyContact && !c.isArchived ? '—' : ''}
+                            <span className="inline-flex items-center justify-between gap-2 w-full">
+                              <span>
+                                {c.isKeyContact ? 'Key Contact' : ''}
+                                {c.isKeyContact && c.isArchived ? ' · ' : ''}
+                                {c.isArchived ? 'Archived' : ''}
+                                {!c.isKeyContact && !c.isArchived ? '—' : ''}
+                              </span>
+                              {!c.masked && <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
+                            </span>
                           </td>
                         </tr>
                       ))
@@ -1234,17 +1331,26 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                       <tr><td colSpan={6} className="py-6 text-center text-slate-500">No activities found.</td></tr>
                     ) : (
                       (activitiesData?.items ?? []).map((a) => (
-                        <tr key={a.id}>
+                        <tr
+                          key={a.id}
+                          onClick={() => !a.masked && setDetailTarget({ entity: 'activity', id: a.id })}
+                          className={a.masked ? 'opacity-75' : 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors'}
+                        >
                           <td className="py-2 pr-3 font-medium">
                             {a.masked && <Lock className="w-3 h-3 text-red-600 inline mr-1" />}
-                            {a.activityTitle || '—'}
+                            <span className={!a.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{a.activityTitle || '—'}</span>
                           </td>
                           <td className="py-2 pr-3 text-[11px] font-mono">{a.category || '—'}</td>
                           <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">{a.interactionOn ? formatGstDateTime(a.interactionOn) : '—'}</td>
                           <td className="py-2 pr-3">{a.involvedCompanyNames.join(', ') || '—'}</td>
                           <td className="py-2 pr-3 text-right font-mono">{a.contactsInvolvedCount}</td>
                           <td className="py-2 text-[11px] text-amber-700 dark:text-amber-400">
-                            {a.dataQualityFlags.length > 0 ? a.dataQualityFlags.join(' · ') : <span className="text-slate-400">OK</span>}
+                            <span className="inline-flex items-center justify-between gap-2 w-full">
+                              <span>
+                                {a.dataQualityFlags.length > 0 ? a.dataQualityFlags.join(' · ') : <span className="text-slate-400">OK</span>}
+                              </span>
+                              {!a.masked && <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
+                            </span>
                           </td>
                         </tr>
                       ))
@@ -1273,16 +1379,25 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                       <tr><td colSpan={6} className="py-6 text-center text-slate-500">No meetings found.</td></tr>
                     ) : (
                       (meetingsData?.items ?? []).map((m) => (
-                        <tr key={m.id}>
+                        <tr
+                          key={m.id}
+                          onClick={() => !m.masked && setDetailTarget({ entity: 'meeting', id: m.id })}
+                          className={m.masked ? 'opacity-75' : 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors'}
+                        >
                           <td className="py-2 pr-3 font-medium">
                             {m.masked && <Lock className="w-3 h-3 text-red-600 inline mr-1" />}
-                            {m.title}
+                            <span className={!m.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{m.title}</span>
                           </td>
                           <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">{m.startTime ? formatGstDateTime(m.startTime) : '—'}</td>
                           <td className="py-2 pr-3">{m.organizerName}</td>
                           <td className="py-2 pr-3">{m.associatedCompanyNames.join(', ') || '—'}</td>
                           <td className="py-2 pr-3 text-right font-mono">{m.associatedContactsCount}</td>
-                          <td className="py-2 text-[11px]">{m.isCancelled ? 'Cancelled' : 'Scheduled'}</td>
+                          <td className="py-2 text-[11px]">
+                            <span className="inline-flex items-center justify-between gap-2 w-full">
+                              <span>{m.isCancelled ? 'Cancelled' : 'Scheduled'}</span>
+                              {!m.masked && <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
+                            </span>
+                          </td>
                         </tr>
                       ))
                     )}
@@ -1338,18 +1453,27 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                   <tr><td colSpan={6} className="py-6 text-center text-slate-500">No synced projects yet.</td></tr>
                 ) : (
                   (projectsData?.items ?? []).map((pr) => (
-                    <tr key={pr.id}>
-                      <td className="py-2 pr-3 font-medium">{pr.title}</td>
+                    <tr
+                      key={pr.id}
+                      onClick={() => setDetailTarget({ entity: 'project', id: pr.id })}
+                      className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                    >
+                      <td className="py-2 pr-3 font-medium text-[#1E3A5F] dark:text-sky-300">{pr.title}</td>
                       <td className="py-2 pr-3">{pr.workspaceTypeLabel || '—'}</td>
                       <td className="py-2 pr-3 text-slate-500">{pr.primaryOwnerName ?? '— (not set in API)'}</td>
                       <td className="py-2 pr-3">{pr.createdByName || '—'}</td>
                       <td className="py-2 pr-3 text-right font-mono">{pr.teamMembersCount ?? '—'}</td>
                       <td className="py-2 text-[11px] font-mono text-slate-500">
-                        {[
-                          pr.firmWide ? 'firmWide' : null,
-                          pr.apiEnabled === false ? 'apiEnabled:false' : pr.apiEnabled ? 'apiEnabled:true' : null,
-                          pr.readOnly ? 'readOnly' : null,
-                        ].filter(Boolean).join(' · ') || '—'}
+                        <span className="inline-flex items-center justify-between gap-2 w-full">
+                          <span>
+                            {[
+                              pr.firmWide ? 'firmWide' : null,
+                              pr.apiEnabled === false ? 'apiEnabled:false' : pr.apiEnabled ? 'apiEnabled:true' : null,
+                              pr.readOnly ? 'readOnly' : null,
+                            ].filter(Boolean).join(' · ') || '—'}
+                          </span>
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        </span>
                       </td>
                     </tr>
                   ))
@@ -1472,13 +1596,13 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                   ))}
                   <tr>
                     <td className="py-2 pr-3 font-mono font-medium">whoKnows</td>
-                    <td className="py-2 pr-3 uppercase font-mono text-[10px] text-amber-700 dark:text-amber-400">
-                      {status.whoKnows.status === 'available' ? 'available' : 'blocked'}
+                    <td className="py-2 pr-3 uppercase font-mono text-[10px] text-emerald-700 dark:text-emerald-400">
+                      available
                     </td>
-                    <td className="py-2 pr-3 font-mono text-[10px] text-slate-500">probe</td>
+                    <td className="py-2 pr-3 font-mono text-[10px] text-slate-500">on-demand</td>
                     <td className="py-2 pr-3 text-right font-mono">—</td>
                     <td className="py-2 pr-3 text-right font-mono">—</td>
-                    <td className="py-2 pr-3 text-right font-mono">0</td>
+                    <td className="py-2 pr-3 text-right font-mono">{(status.counts.whoKnows ?? 0).toLocaleString()}</td>
                     <td className="py-2 pr-3 text-right font-mono">—</td>
                     <td className="py-2 pr-3 font-mono text-[10px] text-slate-500">{status.whoKnows.lastRequestId || '—'}</td>
                     <td className="py-2 font-mono text-[11px]">{status.whoKnows.lastCheckedAt ? formatGstDateTime(status.whoKnows.lastCheckedAt) : '—'}</td>
@@ -1486,83 +1610,10 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
                 </tbody>
               </table>
             </div>
-          </div>
-
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                <Network className="w-3.5 h-3.5 text-[#1E3A5F] dark:text-sky-400" />
-                <span>Relationship Intelligence Diagnostics (whoKnows + companyRelationshipPartners)</span>
-              </h3>
-              {p.canRunSync && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="email"
-                    value={probeEmail}
-                    onChange={(e) => setProbeEmail(e.target.value)}
-                    placeholder="Optional sample contact email"
-                    className="px-2.5 py-1 text-[11px] bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded w-[220px]"
-                  />
-                  <button
-                    type="button"
-                    disabled={busy !== null || !status.config.configured}
-                    onClick={() => void handleProbeWhoKnows()}
-                    className="px-2.5 py-1 text-[11px] font-medium bg-[#1E3A5F] text-white rounded hover:bg-[#162b47] disabled:opacity-50"
-                  >
-                    {busy === 'whoknows' ? 'Testing…' : 'Run All 3 Probes'}
-                  </button>
-                  {status.whoKnows.relationshipPartnersStatus === 'available' && (
-                    <button
-                      type="button"
-                      disabled={busy !== null || status.syncStatus.running || !status.config.configured}
-                      onClick={() => void handleStartSync(false, { collections: ['relationshipPartners'] })}
-                      className="px-2.5 py-1 text-[11px] font-medium border border-[#1E3A5F] text-[#1E3A5F] dark:text-sky-300 rounded disabled:opacity-50"
-                    >
-                      Sync Relationship Partners
-                    </button>
-                  )}
-                </div>
-              )}
+            <div className="text-[11px] text-slate-500">
+              <span className="font-mono">relationshipPartners</span> syncs automatically with every full or delta sync.{' '}
+              <span className="font-mono">whoKnows</span> auto-fetches on first open of any Company or Contact overlay and saves to PostgreSQL. For live GraphQL probes, open <strong>Audit &amp; Monitoring → Integrations</strong>.
             </div>
-            {status.whoKnows.diagnostics && status.whoKnows.diagnostics.length > 0 ? (
-              <div className="overflow-x-auto">
-                <table className="w-full text-[11px] border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500">
-                      <th className="py-1.5 pr-3">Probe</th>
-                      <th className="py-1.5 pr-3">Result</th>
-                      <th className="py-1.5 pr-3">HTTP</th>
-                      <th className="py-1.5 pr-3 text-right">Total</th>
-                      <th className="py-1.5 pr-3">Request ID</th>
-                      <th className="py-1.5 pr-3">Details</th>
-                      <th className="py-1.5">Checked (GST)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {status.whoKnows.diagnostics.map((d) => (
-                      <tr key={d.probeId}>
-                        <td className="py-1.5 pr-3 font-medium">
-                          {d.label}
-                          {d.testedInput && <span className="ml-1 font-mono text-[10px] text-slate-400">({d.testedInput})</span>}
-                        </td>
-                        <td className={`py-1.5 pr-3 font-mono uppercase text-[10px] font-semibold ${d.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}`}>
-                          {d.ok ? 'pass' : 'fail'}
-                        </td>
-                        <td className="py-1.5 pr-3 font-mono">{d.httpStatus || '—'}</td>
-                        <td className="py-1.5 pr-3 text-right font-mono">{d.totalEntries !== null ? d.totalEntries.toLocaleString() : '—'}</td>
-                        <td className="py-1.5 pr-3 font-mono text-[10px] text-slate-500">{d.requestId || '—'}</td>
-                        <td className="py-1.5 pr-3 text-slate-500 max-w-[260px] truncate">{d.errorMessage || (d.sampleCount !== null ? `${d.sampleCount} sample row(s)` : 'OK')}</td>
-                        <td className="py-1.5 font-mono text-[10px]">{formatGstDateTime(d.timestampUtc)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <div className="text-[11px] text-slate-500">
-                Click <strong>Run All 3 Probes</strong> to test (1) <span className="font-mono">whoKnows</span> baseline, (2) <span className="font-mono">whoKnows(contactUid: email, filter: {'{}'})</span>, and (3) <span className="font-mono">companyRelationshipPartners</span> (firm-wide alternative already in your schema).
-              </div>
-            )}
           </div>
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
@@ -1590,6 +1641,17 @@ export function NexlBdIntelligenceView({ data }: { data: BootstrapPayload }) {
           </div>
         </div>
       )}
+
+      <NexlDetailOverlay
+        target={detailTarget}
+        activeUserId={data.activeUser.id}
+        onClose={() => setDetailTarget(null)}
+        onOpenIntake={onOpenIntake}
+        onRecordUpdated={() => {
+          void loadCore();
+          setListRefreshSeq((s) => s + 1);
+        }}
+      />
     </div>
   );
 }

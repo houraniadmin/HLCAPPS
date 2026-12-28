@@ -566,11 +566,24 @@ export default function App() {
           )}
 
           {data && section === 'lifecycle' && (
-            <Phase7LifecycleDashboardView data={data} onRefresh={() => loadBootstrap(activeUserId)} />
+            <Phase7LifecycleDashboardView
+              data={data}
+              onRefresh={() => loadBootstrap(activeUserId)}
+              onOpenRequest={(id) => {
+                setSection('intake');
+                setSelectedRequestId(id);
+              }}
+            />
           )}
 
           {data && section === 'nexl_bd' && (
-            <NexlBdIntelligenceView data={data} />
+            <NexlBdIntelligenceView
+              data={data}
+              onOpenIntake={(id) => {
+                setSection('intake');
+                setSelectedRequestId(id);
+              }}
+            />
           )}
 
           {data && section === 'users_groups' && (

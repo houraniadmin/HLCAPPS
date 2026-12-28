@@ -22,6 +22,8 @@ import {
   type Elite3EInvoiceRow,
 } from './elite3eInvoicePilot.ts';
 import { getListingStoreSnapshot } from './elite3eListingStore.ts';
+import { loadLocalElite3ECatalog } from './elite3eLocalStore.ts';
+import { loadLocalElite3EPartnersSnapshot } from './elite3ePartnerStore.ts';
 
 /**
  * Elite 3E Verified Business Intelligence Engine
@@ -114,6 +116,7 @@ export interface BusinessIntelSnapshot {
   sites: ThreeESiteRow[];
   receipts: ThreeEReceiptRow[];
   timecards: ThreeETimecardRow[];
+  timekeeperNames?: Record<string, { displayName: string; number: string | null }>;
 }
 
 export interface CurrencyAmountSummary {
@@ -218,6 +221,8 @@ export interface BusinessIntelOverview {
   dormantMattersSample: MatterActivityItem[];
   activeTimekeepersByIndex: Array<{
     timekeeperIndex: number;
+    timekeeperNumber?: string | null;
+    displayName?: string | null;
     lastWorkDate: string | null;
     activeMattersCount: number;
     entryCount: number;
@@ -475,35 +480,281 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
   const snap = loadLocalBusinessIntel();
   snap.instanceId = instanceId;
 
-  // 1. InvMaster (compound cursor, 401 refresh, atomic commit)
-  let invoicesCommitted = 0;
-  const invRes = await syncInvMasterBatchFromPreview({
-    pool: params.pool,
-    actorName: params.actorName,
-    top: 100,
-  });
-  if (invRes.ok) {
-    invoicesCommitted = invRes.rowsCommitted;
-    if (invRes.rateLimitRemaining !== null) lastRate = invRes.rateLimitRemaining;
-  } else if (invRes.error) {
-    warnings.push(`InvMaster: ${invRes.error}`);
-  }
-
   const extractRows = (data?: Record<string, unknown>): Record<string, unknown>[] => {
     const val = data?.value;
     if (!Array.isArray(val)) return [];
     return val.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'));
   };
 
-  // 2. Matter
-  const matterRes = await executeSafeODataPreviewGet({
-    urlOrPath: 'Matter?$select=MattIndex,MatterID,Number,Client,DisplayName,TimeStamp&$top=500',
-    actorName: params.actorName,
-  });
+  const trackRate = (val: number | null | undefined) => {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      lastRate = lastRate === null ? val : Math.min(lastRate, val);
+    }
+  };
+
+  const fetchODataEntityPages = async (opts: {
+    entitySet: string;
+    selectFields: string[];
+    orderBy?: string;
+    pageSize?: number;
+    maxPages?: number;
+    idField: string;
+  }): Promise<{
+    ok: boolean;
+    rows: Record<string, unknown>[];
+    rateLimitRemaining: number | null;
+    error: string | null;
+  }> => {
+    const pageSize = opts.pageSize ?? 500;
+    const maxPages = opts.maxPages ?? 10; // up to 5,000 rows per entity per sync
+    let activeFields = [...opts.selectFields];
+    const allRows: Record<string, unknown>[] = [];
+    const seenIds = new Set<string>();
+    let nextLink: string | null = null;
+    let skip = 0;
+    let localRate: number | null = null;
+    let attrRetries = 0;
+
+    for (let page = 0; page < maxPages; page++) {
+      let urlOrPath: string;
+      if (nextLink) {
+        urlOrPath = nextLink;
+      } else {
+        const qs: string[] = [];
+        if (activeFields.length > 0) qs.push(`$select=${activeFields.join(',')}`);
+        if (opts.orderBy) qs.push(`$orderby=${opts.orderBy}`);
+        qs.push(`$top=${pageSize}`);
+        if (skip > 0) qs.push(`$skip=${skip}`);
+        urlOrPath = `${opts.entitySet}?${qs.join('&')}`;
+      }
+
+      let res: Awaited<ReturnType<typeof executeSafeODataPreviewGet>>;
+      try {
+        res = await executeSafeODataPreviewGet({
+          urlOrPath,
+          actorName: params.actorName,
+        });
+      } catch (err) {
+        return {
+          ok: allRows.length > 0,
+          rows: allRows,
+          rateLimitRemaining: localRate,
+          error: redactAllSecrets((err as Error).message),
+        };
+      }
+
+      if (res.rateLimitRemaining !== null && Number.isFinite(res.rateLimitRemaining)) {
+        localRate = localRate === null ? res.rateLimitRemaining : Math.min(localRate, res.rateLimitRemaining);
+      }
+
+      if (!res.ok) {
+        const errMsg = res.error ?? 'Unknown OData error';
+        // Automatically strip an optional/absent attribute reported by Elite 3E EDM and retry cleanly.
+        const attrMatch = errMsg.match(/does not contain attribute '([^']+)'/i);
+        if (attrMatch && attrRetries < 4 && activeFields.length > 1) {
+          const badAttr = attrMatch[1];
+          const filtered = activeFields.filter((f) => f.toLowerCase() !== badAttr.toLowerCase());
+          if (filtered.length < activeFields.length) {
+            activeFields = filtered;
+            attrRetries++;
+            page--; // retry the same page
+            continue;
+          }
+        }
+        return {
+          ok: allRows.length > 0,
+          rows: allRows,
+          rateLimitRemaining: localRate,
+          error: errMsg,
+        };
+      }
+
+      const batch = extractRows(res.data);
+      let newCount = 0;
+      for (const row of batch) {
+        const rawId = row[opts.idField];
+        const key = rawId !== null && rawId !== undefined ? String(rawId) : null;
+        if (key !== null) {
+          if (seenIds.has(key)) continue;
+          seenIds.add(key);
+        }
+        allRows.push(row);
+        newCount++;
+      }
+
+      if (batch.length === 0 || newCount === 0) break;
+
+      const rawNext =
+        typeof res.data?.['@odata.nextLink'] === 'string'
+          ? (res.data['@odata.nextLink'] as string).trim()
+          : typeof res.data?.['odata.nextLink'] === 'string'
+            ? (res.data['odata.nextLink'] as string).trim()
+            : '';
+
+      if (rawNext) {
+        nextLink = rawNext;
+      } else if (batch.length >= pageSize) {
+        nextLink = null;
+        skip += batch.length;
+      } else {
+        break;
+      }
+    }
+
+    return { ok: true, rows: allRows, rateLimitRemaining: localRate, error: null };
+  };
+
+  // Run all independent OData entity syncs concurrently (paginated up to 5,000 rows each;
+  // InvMaster loops up to 4×250 = 1,000 invoices advancing its compound cursor).
+  const [invOutcome, matterRes, payorRes, siteRes, relateRes, addrRes, rcptRes, tcOutcome, tkRes] = await Promise.all([
+    // 1. InvMaster (compound cursor, 401 refresh, atomic commit, multi-batch loop)
+    (async (): Promise<{
+      ok: boolean;
+      rowsCommitted: number;
+      rateLimitRemaining: number | null;
+      error: string | null;
+    }> => {
+      const batchTop = 250;
+      const maxBatches = 4;
+      let totalCommitted = 0;
+      let localRate: number | null = null;
+      let lastCpKey = '';
+      for (let i = 0; i < maxBatches; i++) {
+        try {
+          const r = await syncInvMasterBatchFromPreview({
+            pool: params.pool,
+            actorName: params.actorName,
+            top: batchTop,
+          });
+          if (r.rateLimitRemaining !== null && Number.isFinite(r.rateLimitRemaining)) {
+            localRate = localRate === null ? r.rateLimitRemaining : Math.min(localRate, r.rateLimitRemaining);
+          }
+          if (!r.ok) {
+            return {
+              ok: totalCommitted > 0,
+              rowsCommitted: totalCommitted,
+              rateLimitRemaining: localRate,
+              error: r.error ?? null,
+            };
+          }
+          totalCommitted += r.rowsCommitted;
+          const cpKey = `${r.checkpoint?.lastTimestamp ?? ''}:${r.checkpoint?.lastIndex ?? 0}`;
+          if (r.rowsFetched < batchTop || cpKey === lastCpKey) break;
+          lastCpKey = cpKey;
+        } catch (err) {
+          return {
+            ok: totalCommitted > 0,
+            rowsCommitted: totalCommitted,
+            rateLimitRemaining: localRate,
+            error: redactAllSecrets((err as Error).message),
+          };
+        }
+      }
+      return { ok: true, rowsCommitted: totalCommitted, rateLimitRemaining: localRate, error: null };
+    })(),
+    // 2. Matter
+    fetchODataEntityPages({
+      entitySet: 'Matter',
+      selectFields: ['MattIndex', 'MatterID', 'Number', 'Client', 'DisplayName', 'TimeStamp'],
+      orderBy: 'MattIndex asc',
+      idField: 'MattIndex',
+    }),
+    // 3. Payor
+    fetchODataEntityPages({
+      entitySet: 'Payor',
+      selectFields: ['PayorIndex', 'Client', 'Entity', 'Site', 'DisplayName', 'TimeStamp'],
+      orderBy: 'PayorIndex asc',
+      idField: 'PayorIndex',
+    }),
+    // 4. Site (no 'Entity' column on E3E.OData.AllTypes.Site; 'Relate' & 'Email' auto-strip if absent)
+    fetchODataEntityPages({
+      entitySet: 'Site',
+      selectFields: ['SiteIndex', 'Relate', 'Address', 'Description', 'IsDefault', 'Email', 'TimeStamp'],
+      orderBy: 'SiteIndex asc',
+      idField: 'SiteIndex',
+    }),
+    // 4b. Relate (optional lookup mapping Site.Relate -> Relate.EntIndex for Entity->Site->Address joins)
+    fetchODataEntityPages({
+      entitySet: 'Relate',
+      selectFields: ['RelIndex', 'EntIndex'],
+      orderBy: 'RelIndex asc',
+      idField: 'RelIndex',
+    }),
+    // 5. Address (no 'Email' column on E3E.OData.AllTypes.Address)
+    fetchODataEntityPages({
+      entitySet: 'Address',
+      selectFields: ['AddrIndex', 'Street', 'City', 'State', 'ZipCode', 'Country', 'TimeStamp'],
+      orderBy: 'AddrIndex asc',
+      idField: 'AddrIndex',
+    }),
+    // 6. RcptMaster
+    fetchODataEntityPages({
+      entitySet: 'RcptMaster',
+      selectFields: ['RcptIndex', 'RcptDate', 'RcptAmt', 'Currency', 'TimeStamp'],
+      orderBy: 'RcptIndex desc',
+      idField: 'RcptIndex',
+    }),
+    // 7. TimeCard / Timecard (PDF p.10 casing caveat — probe cached entity first, then fallback)
+    (async (): Promise<{
+      entityUsed: 'TimeCard' | 'Timecard' | null;
+      rows: ThreeETimecardRow[] | null;
+      rateLimitRemaining: number | null;
+      error: string | null;
+    }> => {
+      const order: ReadonlyArray<'TimeCard' | 'Timecard'> =
+        snap.timecardEntityUsed === 'Timecard' ? ['Timecard', 'TimeCard'] : ['TimeCard', 'Timecard'];
+      let lastErr: string | null = null;
+      for (const entitySet of order) {
+        const tcRes = await fetchODataEntityPages({
+          entitySet,
+          selectFields: ['TimeIndex', 'Matter', 'Timekeeper', 'WorkDate', 'WorkHrs', 'TimeStamp'],
+          orderBy: 'TimeIndex desc',
+          idField: 'TimeIndex',
+        });
+        if (tcRes.ok) {
+          const rows: ThreeETimecardRow[] = [];
+          for (const r of tcRes.rows) {
+            const timeIndex = toInt(r.TimeIndex);
+            if (timeIndex === null) continue;
+            rows.push({
+              instanceId,
+              timeIndex,
+              matterIndex: toInt(r.Matter),
+              timekeeperIndex: toInt(r.Timekeeper),
+              workDate: toIso(r.WorkDate),
+              workHrs: toNum(r.WorkHrs),
+              e3ChangedAt: toIso(r.TimeStamp),
+            });
+          }
+          return { entityUsed: entitySet, rows, rateLimitRemaining: tcRes.rateLimitRemaining, error: null };
+        }
+        lastErr = tcRes.error;
+      }
+      return { entityUsed: snap.timecardEntityUsed, rows: null, rateLimitRemaining: null, error: lastErr };
+    })(),
+
+    // 8. Timekeeper directory (TkprIndex -> Number & DisplayName for Active Fee-Earners)
+    fetchODataEntityPages({
+      entitySet: 'Timekeeper',
+      selectFields: ['TkprIndex', 'Number', 'DisplayName'],
+      orderBy: 'TkprIndex asc',
+      idField: 'TkprIndex',
+      maxPages: 4,
+    }),
+  ]);
+
+  let invoicesCommitted = 0;
+  if (invOutcome.ok) {
+    invoicesCommitted = invOutcome.rowsCommitted;
+    trackRate(invOutcome.rateLimitRemaining);
+  } else if (invOutcome.error) {
+    warnings.push(`InvMaster: ${invOutcome.error}`);
+  }
+
   if (matterRes.ok) {
-    if (matterRes.rateLimitRemaining !== null) lastRate = matterRes.rateLimitRemaining;
+    trackRate(matterRes.rateLimitRemaining);
     const rows: ThreeEMatterIndexRow[] = [];
-    for (const r of extractRows(matterRes.data)) {
+    for (const r of matterRes.rows) {
       const mattIndex = toInt(r.MattIndex);
       if (mattIndex === null) continue;
       rows.push({
@@ -517,20 +768,17 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
         e3ChangedAt: toIso(r.TimeStamp),
       });
     }
-    if (rows.length > 0) snap.matters = rows;
+    if (rows.length > 0) {
+      snap.matters = dedupeByKey([...snap.matters, ...rows], (m) => `${m.instanceId}:${m.mattIndex}`);
+    }
   } else if (matterRes.error) {
     warnings.push(`Matter: ${matterRes.error}`);
   }
 
-  // 3. Payor
-  const payorRes = await executeSafeODataPreviewGet({
-    urlOrPath: 'Payor?$select=PayorIndex,Client,Entity,Site,DisplayName,TimeStamp&$top=500',
-    actorName: params.actorName,
-  });
   if (payorRes.ok) {
-    if (payorRes.rateLimitRemaining !== null) lastRate = payorRes.rateLimitRemaining;
+    trackRate(payorRes.rateLimitRemaining);
     const rows: ThreeEPayorRow[] = [];
-    for (const r of extractRows(payorRes.data)) {
+    for (const r of payorRes.rows) {
       const payorIndex = toInt(r.PayorIndex);
       if (payorIndex === null) continue;
       rows.push({
@@ -543,46 +791,59 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
         e3ChangedAt: toIso(r.TimeStamp),
       });
     }
-    if (rows.length > 0) snap.payors = rows;
+    if (rows.length > 0) {
+      snap.payors = dedupeByKey([...snap.payors, ...rows], (p) => `${p.instanceId}:${p.payorIndex}`);
+    }
   } else if (payorRes.error) {
     warnings.push(`Payor: ${payorRes.error}`);
   }
 
-  // 4. Site
-  const siteRes = await executeSafeODataPreviewGet({
-    urlOrPath: 'Site?$select=SiteIndex,Entity,Address,Description,IsDefault,TimeStamp&$top=500',
-    actorName: params.actorName,
-  });
+  // Optional Relate -> EntIndex lookup map for populating Site.entityIndex
+  const entityByRelate = new Map<number, number>();
+  if (relateRes.ok) {
+    trackRate(relateRes.rateLimitRemaining);
+    for (const r of relateRes.rows) {
+      const relIdx = toInt(r.RelIndex);
+      const entIdx = toInt(r.EntIndex);
+      if (relIdx !== null && entIdx !== null) entityByRelate.set(relIdx, entIdx);
+    }
+  }
+
+  // Capture any email exposed on Site so we can enrich linked Address rows
+  const emailByAddrIndex = new Map<number, string>();
   if (siteRes.ok) {
-    if (siteRes.rateLimitRemaining !== null) lastRate = siteRes.rateLimitRemaining;
+    trackRate(siteRes.rateLimitRemaining);
     const rows: ThreeESiteRow[] = [];
-    for (const r of extractRows(siteRes.data)) {
+    for (const r of siteRes.rows) {
       const siteIndex = toInt(r.SiteIndex);
       if (siteIndex === null) continue;
+      const addrIndex = toInt(r.Address);
+      const relIndex = toInt(r.Relate);
+      const siteEmail = toStr(r.Email);
+      if (addrIndex !== null && siteEmail && !emailByAddrIndex.has(addrIndex)) {
+        emailByAddrIndex.set(addrIndex, siteEmail);
+      }
       rows.push({
         instanceId,
         siteIndex,
-        entityIndex: toInt(r.Entity),
-        addressIndex: toInt(r.Address),
+        entityIndex: toInt(r.Entity) ?? (relIndex !== null ? entityByRelate.get(relIndex) ?? null : null),
+        addressIndex: addrIndex,
         description: toStr(r.Description),
         isDefault: r.IsDefault === true || r.IsDefault === 1 || String(r.IsDefault).toLowerCase() === 'true',
         e3ChangedAt: toIso(r.TimeStamp),
       });
     }
-    if (rows.length > 0) snap.sites = rows;
+    if (rows.length > 0) {
+      snap.sites = dedupeByKey([...snap.sites, ...rows], (s) => `${s.instanceId}:${s.siteIndex}`);
+    }
   } else if (siteRes.error) {
     warnings.push(`Site: ${siteRes.error}`);
   }
 
-  // 5. Address
-  const addrRes = await executeSafeODataPreviewGet({
-    urlOrPath: 'Address?$select=AddrIndex,Street,City,State,ZipCode,Country,Email,TimeStamp&$top=500',
-    actorName: params.actorName,
-  });
   if (addrRes.ok) {
-    if (addrRes.rateLimitRemaining !== null) lastRate = addrRes.rateLimitRemaining;
+    trackRate(addrRes.rateLimitRemaining);
     const rows: ThreeEAddressRow[] = [];
-    for (const r of extractRows(addrRes.data)) {
+    for (const r of addrRes.rows) {
       const addrIndex = toInt(r.AddrIndex);
       if (addrIndex === null) continue;
       const parts = {
@@ -596,25 +857,22 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
         instanceId,
         addrIndex,
         ...parts,
-        email: toStr(r.Email),
+        email: toStr(r.Email) ?? emailByAddrIndex.get(addrIndex) ?? null,
         formatted: formatAddress(parts),
         e3ChangedAt: toIso(r.TimeStamp),
       });
     }
-    if (rows.length > 0) snap.addresses = rows;
+    if (rows.length > 0) {
+      snap.addresses = dedupeByKey([...snap.addresses, ...rows], (a) => `${a.instanceId}:${a.addrIndex}`);
+    }
   } else if (addrRes.error) {
     warnings.push(`Address: ${addrRes.error}`);
   }
 
-  // 6. RcptMaster
-  const rcptRes = await executeSafeODataPreviewGet({
-    urlOrPath: 'RcptMaster?$select=RcptIndex,RcptDate,RcptAmt,Currency,TimeStamp&$orderby=RcptIndex desc&$top=200',
-    actorName: params.actorName,
-  });
   if (rcptRes.ok) {
-    if (rcptRes.rateLimitRemaining !== null) lastRate = rcptRes.rateLimitRemaining;
+    trackRate(rcptRes.rateLimitRemaining);
     const rows: ThreeEReceiptRow[] = [];
-    for (const r of extractRows(rcptRes.data)) {
+    for (const r of rcptRes.rows) {
       const rcptIndex = toInt(r.RcptIndex);
       if (rcptIndex === null) continue;
       rows.push({
@@ -626,63 +884,64 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
         e3ChangedAt: toIso(r.TimeStamp),
       });
     }
-    if (rows.length > 0) snap.receipts = rows;
+    if (rows.length > 0) {
+      snap.receipts = dedupeByKey([...snap.receipts, ...rows], (r) => `${r.instanceId}:${r.rcptIndex}`);
+    }
   } else if (rcptRes.error) {
     warnings.push(`RcptMaster: ${rcptRes.error}`);
   }
 
-  // 7. TimeCard / Timecard (PDF p.10 casing caveat — probe both!)
-  let timecardEntityUsed: 'TimeCard' | 'Timecard' | null = snap.timecardEntityUsed;
-  for (const entitySet of ['TimeCard', 'Timecard'] as const) {
-    const tcRes = await executeSafeODataPreviewGet({
-      urlOrPath: `${entitySet}?$select=TimeIndex,Matter,Timekeeper,WorkDate,WorkHrs,TimeStamp&$orderby=TimeIndex desc&$top=500`,
-      actorName: params.actorName,
-    });
-    if (tcRes.ok) {
-      if (tcRes.rateLimitRemaining !== null) lastRate = tcRes.rateLimitRemaining;
-      timecardEntityUsed = entitySet;
-      const rows: ThreeETimecardRow[] = [];
-      for (const r of extractRows(tcRes.data)) {
-        const timeIndex = toInt(r.TimeIndex);
-        if (timeIndex === null) continue;
-        rows.push({
-          instanceId,
-          timeIndex,
-          matterIndex: toInt(r.Matter),
-          timekeeperIndex: toInt(r.Timekeeper),
-          workDate: toIso(r.WorkDate),
-          workHrs: toNum(r.WorkHrs),
-          e3ChangedAt: toIso(r.TimeStamp),
-        });
-      }
-      if (rows.length > 0) snap.timecards = rows;
-      break;
-    } else if (entitySet === 'Timecard' && tcRes.error) {
-      warnings.push(`TimeCard/Timecard: ${tcRes.error}`);
+  if (tcOutcome.rows) {
+    trackRate(tcOutcome.rateLimitRemaining);
+    if (tcOutcome.rows.length > 0) {
+      snap.timecards = dedupeByKey([...snap.timecards, ...tcOutcome.rows], (t) => `${t.instanceId}:${t.timeIndex}`);
     }
+  } else if (tcOutcome.error) {
+    warnings.push(`TimeCard/Timecard: ${tcOutcome.error}`);
   }
-  snap.timecardEntityUsed = timecardEntityUsed;
+  if (tkRes.ok) {
+    trackRate(tkRes.rateLimitRemaining);
+    const nextTkNames: Record<string, { displayName: string; number: string | null }> = {
+      ...(snap.timekeeperNames ?? {}),
+    };
+    for (const r of tkRes.rows) {
+      const idx = toInt(r.TkprIndex);
+      const name = toStr(r.DisplayName);
+      if (idx === null || !name) continue;
+      nextTkNames[String(idx)] = { displayName: name, number: toStr(r.Number) };
+    }
+    snap.timekeeperNames = nextTkNames;
+  }
+  snap.timecardEntityUsed = tcOutcome.entityUsed;
   snap.lastSyncedAt = new Date().toISOString();
-  saveLocalBusinessIntelAtomic(snap);
+  try {
+    saveLocalBusinessIntelAtomic(snap);
+  } catch (err) {
+    warnings.push(`Local snapshot cache: ${redactAllSecrets((err as Error).message)}`);
+  }
 
   // Enrich locally persisted invoices with LeadMatter -> Client & DefPayor -> Payor -> Client third-party flags
-  const { byIndex } = buildListingClientMaps();
-  const localPilot = loadLocalPilotStore();
-  const invKeys = Object.keys(localPilot.invoices).filter((k) => localPilot.invoices[k]?.instanceId === instanceId);
-  if (invKeys.length > 0) {
-    const enriched = enrichInvoicesWithRelationships({
-      invoices: invKeys.map((k) => localPilot.invoices[k]!),
-      matters: snap.matters,
-      payors: snap.payors,
-      clientByIndex: byIndex,
-    });
-    for (const inv of enriched.enrichedInvoices) {
-      localPilot.invoices[`${inv.instanceId}:${inv.invIndex}`] = inv;
+  try {
+    const { byIndex } = buildListingClientMaps();
+    const localPilot = loadLocalPilotStore();
+    const invKeys = Object.keys(localPilot.invoices).filter((k) => localPilot.invoices[k]?.instanceId === instanceId);
+    if (invKeys.length > 0) {
+      const enriched = enrichInvoicesWithRelationships({
+        invoices: invKeys.map((k) => localPilot.invoices[k]!),
+        matters: snap.matters,
+        payors: snap.payors,
+        clientByIndex: byIndex,
+      });
+      for (const inv of enriched.enrichedInvoices) {
+        localPilot.invoices[`${inv.instanceId}:${inv.invIndex}`] = inv;
+      }
+      saveLocalPilotStoreAtomic(localPilot);
     }
-    saveLocalPilotStoreAtomic(localPilot);
+  } catch (err) {
+    warnings.push(`Local invoice enrichment: ${redactAllSecrets((err as Error).message)}`);
   }
 
-  // Persist enriched lookup tables to PostgreSQL when available (parameterized)
+  // Persist enriched lookup tables to PostgreSQL when available (batched & parameterized)
   if (params.pool) {
     await persistBusinessIntelToDb(params.pool, snap).catch((err) => {
       warnings.push(`PostgreSQL persistence: ${redactAllSecrets((err as Error).message)}`);
@@ -708,71 +967,285 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
   };
 }
 
+function dedupeByKey<T>(rows: T[], keyFn: (r: T) => string): T[] {
+  const map = new Map<string, T>();
+  for (const r of rows) {
+    map.set(keyFn(r), r);
+  }
+  return Array.from(map.values());
+}
+
+async function execBatchedUpsert<T>(params: {
+  client: { query: (text: string, values?: unknown[]) => Promise<unknown> };
+  rows: T[];
+  chunkSize?: number;
+  buildRow: (row: T, addParam: (val: unknown) => string) => string;
+  sqlPrefix: string;
+  sqlSuffix: string;
+}): Promise<void> {
+  const chunkSize = params.chunkSize ?? 100;
+  for (let i = 0; i < params.rows.length; i += chunkSize) {
+    const chunk = params.rows.slice(i, i + chunkSize);
+    const values: unknown[] = [];
+    const addParam = (val: unknown): string => {
+      values.push(val);
+      return `$${values.length}`;
+    };
+    const tuples = chunk.map((row) => `(${params.buildRow(row, addParam)})`);
+    await params.client.query(`${params.sqlPrefix} ${tuples.join(',')} ${params.sqlSuffix}`, values);
+  }
+}
+
+let biTablesEnsured = false;
+
+const FALLBACK_MIGRATION_0021_SQL = `
+CREATE TABLE IF NOT EXISTS public.elite3e_matters_index (
+  instance_id TEXT NOT NULL,
+  matt_index INTEGER NOT NULL,
+  matter_id TEXT,
+  matter_number TEXT,
+  client_index INTEGER,
+  display_name TEXT,
+  is_open BOOLEAN,
+  e3_changed_at TIMESTAMPTZ,
+  synced_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  PRIMARY KEY (instance_id, matt_index)
+);
+CREATE INDEX IF NOT EXISTS idx_elite3e_matters_client ON public.elite3e_matters_index (instance_id, client_index);
+CREATE TABLE IF NOT EXISTS public.elite3e_payors (
+  instance_id TEXT NOT NULL,
+  payor_index INTEGER NOT NULL,
+  client_index INTEGER,
+  entity_index INTEGER,
+  site_index INTEGER,
+  display_name TEXT,
+  e3_changed_at TIMESTAMPTZ,
+  synced_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  PRIMARY KEY (instance_id, payor_index)
+);
+CREATE INDEX IF NOT EXISTS idx_elite3e_payors_client ON public.elite3e_payors (instance_id, client_index);
+CREATE TABLE IF NOT EXISTS public.elite3e_addresses (
+  instance_id TEXT NOT NULL,
+  addr_index INTEGER NOT NULL,
+  street TEXT,
+  city TEXT,
+  state TEXT,
+  zip_code TEXT,
+  country TEXT,
+  email TEXT,
+  formatted TEXT,
+  e3_changed_at TIMESTAMPTZ,
+  synced_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  PRIMARY KEY (instance_id, addr_index)
+);
+CREATE TABLE IF NOT EXISTS public.elite3e_sites (
+  instance_id TEXT NOT NULL,
+  site_index INTEGER NOT NULL,
+  entity_index INTEGER,
+  address_index INTEGER,
+  description TEXT,
+  is_default BOOLEAN NOT NULL DEFAULT FALSE,
+  e3_changed_at TIMESTAMPTZ,
+  synced_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  PRIMARY KEY (instance_id, site_index)
+);
+CREATE INDEX IF NOT EXISTS idx_elite3e_sites_entity ON public.elite3e_sites (instance_id, entity_index);
+CREATE INDEX IF NOT EXISTS idx_elite3e_sites_address ON public.elite3e_sites (instance_id, address_index);
+CREATE TABLE IF NOT EXISTS public.elite3e_receipts (
+  instance_id TEXT NOT NULL,
+  rcpt_index INTEGER NOT NULL,
+  rcpt_date TIMESTAMPTZ,
+  rcpt_amt NUMERIC(18, 4),
+  currency TEXT,
+  e3_changed_at TIMESTAMPTZ,
+  synced_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  PRIMARY KEY (instance_id, rcpt_index)
+);
+CREATE TABLE IF NOT EXISTS public.elite3e_timecards (
+  instance_id TEXT NOT NULL,
+  time_index INTEGER NOT NULL,
+  matter_index INTEGER,
+  timekeeper_index INTEGER,
+  work_date TIMESTAMPTZ,
+  work_hrs NUMERIC(10, 2),
+  e3_changed_at TIMESTAMPTZ,
+  synced_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  PRIMARY KEY (instance_id, time_index)
+);
+CREATE INDEX IF NOT EXISTS idx_elite3e_timecards_matter ON public.elite3e_timecards (instance_id, matter_index);
+CREATE INDEX IF NOT EXISTS idx_elite3e_timecards_tkpr ON public.elite3e_timecards (instance_id, timekeeper_index);
+ALTER TABLE public.elite3e_matters_index ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_matters_index FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_payors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_payors FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_addresses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_addresses FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_sites ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_sites FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_receipts FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_timecards ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_timecards FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS elite3e_matters_read ON public.elite3e_matters_index;
+CREATE POLICY elite3e_matters_read ON public.elite3e_matters_index FOR SELECT USING (auth.uid() IS NOT NULL);
+DROP POLICY IF EXISTS elite3e_matters_write ON public.elite3e_matters_index;
+CREATE POLICY elite3e_matters_write ON public.elite3e_matters_index FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+DROP POLICY IF EXISTS elite3e_payors_read ON public.elite3e_payors;
+CREATE POLICY elite3e_payors_read ON public.elite3e_payors FOR SELECT USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel', 'finance', 'conflicts_analyst', 'conflicts_counsel']));
+DROP POLICY IF EXISTS elite3e_payors_write ON public.elite3e_payors;
+CREATE POLICY elite3e_payors_write ON public.elite3e_payors FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+DROP POLICY IF EXISTS elite3e_addresses_read ON public.elite3e_addresses;
+CREATE POLICY elite3e_addresses_read ON public.elite3e_addresses FOR SELECT USING (auth.uid() IS NOT NULL);
+DROP POLICY IF EXISTS elite3e_addresses_write ON public.elite3e_addresses;
+CREATE POLICY elite3e_addresses_write ON public.elite3e_addresses FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+DROP POLICY IF EXISTS elite3e_sites_read ON public.elite3e_sites;
+CREATE POLICY elite3e_sites_read ON public.elite3e_sites FOR SELECT USING (auth.uid() IS NOT NULL);
+DROP POLICY IF EXISTS elite3e_sites_write ON public.elite3e_sites;
+CREATE POLICY elite3e_sites_write ON public.elite3e_sites FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+DROP POLICY IF EXISTS elite3e_receipts_read ON public.elite3e_receipts;
+CREATE POLICY elite3e_receipts_read ON public.elite3e_receipts FOR SELECT USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel', 'finance']));
+DROP POLICY IF EXISTS elite3e_receipts_write ON public.elite3e_receipts;
+CREATE POLICY elite3e_receipts_write ON public.elite3e_receipts FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+DROP POLICY IF EXISTS elite3e_timecards_read ON public.elite3e_timecards;
+CREATE POLICY elite3e_timecards_read ON public.elite3e_timecards FOR SELECT USING (auth.uid() IS NOT NULL);
+DROP POLICY IF EXISTS elite3e_timecards_write ON public.elite3e_timecards;
+CREATE POLICY elite3e_timecards_write ON public.elite3e_timecards FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+`;
+
+export async function ensureElite3EBusinessIntelTablesPg(pool: Pool): Promise<boolean> {
+  if (biTablesEnsured) return true;
+  try {
+    const check = await pool.query<{ ok: boolean }>(
+      `SELECT to_regclass('public.elite3e_matters_index') IS NOT NULL
+          AND to_regclass('public.elite3e_payors') IS NOT NULL
+          AND to_regclass('public.elite3e_addresses') IS NOT NULL
+          AND to_regclass('public.elite3e_sites') IS NOT NULL
+          AND to_regclass('public.elite3e_receipts') IS NOT NULL
+          AND to_regclass('public.elite3e_timecards') IS NOT NULL AS ok`
+    );
+    if (!check.rows[0]?.ok) {
+      const migPath = path.resolve(process.cwd(), 'supabase/migrations/0021_elite3e_business_intelligence.sql');
+      const sql = fs.existsSync(migPath) ? fs.readFileSync(migPath, 'utf8') : FALLBACK_MIGRATION_0021_SQL;
+      await pool.query(sql);
+      console.info('[Elite3E] Applied 0021 business intelligence tables with RLS.');
+    }
+    const verify = await pool.query<{ ok: boolean }>(
+      `SELECT to_regclass('public.elite3e_matters_index') IS NOT NULL
+          AND to_regclass('public.elite3e_payors') IS NOT NULL
+          AND to_regclass('public.elite3e_addresses') IS NOT NULL
+          AND to_regclass('public.elite3e_sites') IS NOT NULL
+          AND to_regclass('public.elite3e_receipts') IS NOT NULL
+          AND to_regclass('public.elite3e_timecards') IS NOT NULL AS ok`
+    );
+    biTablesEnsured = Boolean(verify.rows[0]?.ok);
+    return biTablesEnsured;
+  } catch (err) {
+    console.warn('[Elite3E] ensureElite3EBusinessIntelTablesPg warning:', redactAllSecrets((err as Error).message));
+    return false;
+  }
+}
+
 async function persistBusinessIntelToDb(pool: Pool, snap: BusinessIntelSnapshot): Promise<void> {
-  for (const m of snap.matters.slice(0, 500)) {
-    await pool.query(
-      `INSERT INTO public.elite3e_matters_index (instance_id, matt_index, matter_id, matter_number, client_index, display_name, is_open, e3_changed_at, synced_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::timestamptz,timezone('utc', now()))
-       ON CONFLICT (instance_id, matt_index) DO UPDATE SET
-         matter_id = EXCLUDED.matter_id, matter_number = EXCLUDED.matter_number,
-         client_index = EXCLUDED.client_index, display_name = EXCLUDED.display_name,
-         e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
-      [m.instanceId, m.mattIndex, m.matterId, m.matterNumber, m.clientIndex, m.displayName, m.isOpen, m.e3ChangedAt]
-    );
+  await ensureElite3EBusinessIntelTablesPg(pool);
+  const matters = dedupeByKey(snap.matters, (m) => `${m.instanceId}:${m.mattIndex}`);
+  const payors = dedupeByKey(snap.payors, (p) => `${p.instanceId}:${p.payorIndex}`);
+  const addresses = dedupeByKey(snap.addresses, (a) => `${a.instanceId}:${a.addrIndex}`);
+  const sites = dedupeByKey(snap.sites, (s) => `${s.instanceId}:${s.siteIndex}`);
+  const receipts = dedupeByKey(snap.receipts, (r) => `${r.instanceId}:${r.rcptIndex}`);
+  const timecards = dedupeByKey(snap.timecards, (t) => `${t.instanceId}:${t.timeIndex}`);
+
+  if (
+    matters.length === 0 &&
+    payors.length === 0 &&
+    addresses.length === 0 &&
+    sites.length === 0 &&
+    receipts.length === 0 &&
+    timecards.length === 0
+  ) {
+    return;
   }
-  for (const p of snap.payors.slice(0, 500)) {
-    await pool.query(
-      `INSERT INTO public.elite3e_payors (instance_id, payor_index, client_index, entity_index, site_index, display_name, e3_changed_at, synced_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,timezone('utc', now()))
-       ON CONFLICT (instance_id, payor_index) DO UPDATE SET
-         client_index = EXCLUDED.client_index, entity_index = EXCLUDED.entity_index,
-         site_index = EXCLUDED.site_index, display_name = EXCLUDED.display_name,
-         e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
-      [p.instanceId, p.payorIndex, p.clientIndex, p.entityIndex, p.siteIndex, p.displayName, p.e3ChangedAt]
-    );
-  }
-  for (const a of snap.addresses.slice(0, 500)) {
-    await pool.query(
-      `INSERT INTO public.elite3e_addresses (instance_id, addr_index, street, city, state, zip_code, country, email, formatted, e3_changed_at, synced_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz,timezone('utc', now()))
-       ON CONFLICT (instance_id, addr_index) DO UPDATE SET
-         street = EXCLUDED.street, city = EXCLUDED.city, state = EXCLUDED.state,
-         zip_code = EXCLUDED.zip_code, country = EXCLUDED.country, email = EXCLUDED.email,
-         formatted = EXCLUDED.formatted, e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
-      [a.instanceId, a.addrIndex, a.street, a.city, a.state, a.zipCode, a.country, a.email, a.formatted, a.e3ChangedAt]
-    );
-  }
-  for (const s of snap.sites.slice(0, 500)) {
-    await pool.query(
-      `INSERT INTO public.elite3e_sites (instance_id, site_index, entity_index, address_index, description, is_default, e3_changed_at, synced_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,timezone('utc', now()))
-       ON CONFLICT (instance_id, site_index) DO UPDATE SET
-         entity_index = EXCLUDED.entity_index, address_index = EXCLUDED.address_index,
-         description = EXCLUDED.description, is_default = EXCLUDED.is_default,
-         e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
-      [s.instanceId, s.siteIndex, s.entityIndex, s.addressIndex, s.description, s.isDefault, s.e3ChangedAt]
-    );
-  }
-  for (const r of snap.receipts.slice(0, 200)) {
-    await pool.query(
-      `INSERT INTO public.elite3e_receipts (instance_id, rcpt_index, rcpt_date, rcpt_amt, currency, e3_changed_at, synced_at)
-       VALUES ($1,$2,$3::timestamptz,$4,$5,$6::timestamptz,timezone('utc', now()))
-       ON CONFLICT (instance_id, rcpt_index) DO UPDATE SET
-         rcpt_date = EXCLUDED.rcpt_date, rcpt_amt = EXCLUDED.rcpt_amt,
-         currency = EXCLUDED.currency, e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
-      [r.instanceId, r.rcptIndex, r.rcptDate, r.rcptAmt, r.currency, r.e3ChangedAt]
-    );
-  }
-  for (const t of snap.timecards.slice(0, 500)) {
-    await pool.query(
-      `INSERT INTO public.elite3e_timecards (instance_id, time_index, matter_index, timekeeper_index, work_date, work_hrs, e3_changed_at, synced_at)
-       VALUES ($1,$2,$3,$4,$5::timestamptz,$6,$7::timestamptz,timezone('utc', now()))
-       ON CONFLICT (instance_id, time_index) DO UPDATE SET
-         matter_index = EXCLUDED.matter_index, timekeeper_index = EXCLUDED.timekeeper_index,
-         work_date = EXCLUDED.work_date, work_hrs = EXCLUDED.work_hrs,
-         e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
-      [t.instanceId, t.timeIndex, t.matterIndex, t.timekeeperIndex, t.workDate, t.workHrs, t.e3ChangedAt]
-    );
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    await execBatchedUpsert({
+      client,
+      rows: matters,
+      sqlPrefix: `INSERT INTO public.elite3e_matters_index (instance_id, matt_index, matter_id, matter_number, client_index, display_name, is_open, e3_changed_at, synced_at) VALUES`,
+      buildRow: (m, p) =>
+        `${p(m.instanceId)},${p(m.mattIndex)},${p(m.matterId)},${p(m.matterNumber)},${p(m.clientIndex)},${p(m.displayName)},${p(m.isOpen)},${p(m.e3ChangedAt)}::timestamptz,timezone('utc', now())`,
+      sqlSuffix: `ON CONFLICT (instance_id, matt_index) DO UPDATE SET
+        matter_id = EXCLUDED.matter_id, matter_number = EXCLUDED.matter_number,
+        client_index = EXCLUDED.client_index, display_name = EXCLUDED.display_name,
+        e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
+    });
+
+    await execBatchedUpsert({
+      client,
+      rows: payors,
+      sqlPrefix: `INSERT INTO public.elite3e_payors (instance_id, payor_index, client_index, entity_index, site_index, display_name, e3_changed_at, synced_at) VALUES`,
+      buildRow: (x, p) =>
+        `${p(x.instanceId)},${p(x.payorIndex)},${p(x.clientIndex)},${p(x.entityIndex)},${p(x.siteIndex)},${p(x.displayName)},${p(x.e3ChangedAt)}::timestamptz,timezone('utc', now())`,
+      sqlSuffix: `ON CONFLICT (instance_id, payor_index) DO UPDATE SET
+        client_index = EXCLUDED.client_index, entity_index = EXCLUDED.entity_index,
+        site_index = EXCLUDED.site_index, display_name = EXCLUDED.display_name,
+        e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
+    });
+
+    await execBatchedUpsert({
+      client,
+      rows: addresses,
+      sqlPrefix: `INSERT INTO public.elite3e_addresses (instance_id, addr_index, street, city, state, zip_code, country, email, formatted, e3_changed_at, synced_at) VALUES`,
+      buildRow: (a, p) =>
+        `${p(a.instanceId)},${p(a.addrIndex)},${p(a.street)},${p(a.city)},${p(a.state)},${p(a.zipCode)},${p(a.country)},${p(a.email)},${p(a.formatted)},${p(a.e3ChangedAt)}::timestamptz,timezone('utc', now())`,
+      sqlSuffix: `ON CONFLICT (instance_id, addr_index) DO UPDATE SET
+        street = EXCLUDED.street, city = EXCLUDED.city, state = EXCLUDED.state,
+        zip_code = EXCLUDED.zip_code, country = EXCLUDED.country, email = EXCLUDED.email,
+        formatted = EXCLUDED.formatted, e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
+    });
+
+    await execBatchedUpsert({
+      client,
+      rows: sites,
+      sqlPrefix: `INSERT INTO public.elite3e_sites (instance_id, site_index, entity_index, address_index, description, is_default, e3_changed_at, synced_at) VALUES`,
+      buildRow: (s, p) =>
+        `${p(s.instanceId)},${p(s.siteIndex)},${p(s.entityIndex)},${p(s.addressIndex)},${p(s.description)},${p(s.isDefault)},${p(s.e3ChangedAt)}::timestamptz,timezone('utc', now())`,
+      sqlSuffix: `ON CONFLICT (instance_id, site_index) DO UPDATE SET
+        entity_index = EXCLUDED.entity_index, address_index = EXCLUDED.address_index,
+        description = EXCLUDED.description, is_default = EXCLUDED.is_default,
+        e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
+    });
+
+    await execBatchedUpsert({
+      client,
+      rows: receipts,
+      sqlPrefix: `INSERT INTO public.elite3e_receipts (instance_id, rcpt_index, rcpt_date, rcpt_amt, currency, e3_changed_at, synced_at) VALUES`,
+      buildRow: (r, p) =>
+        `${p(r.instanceId)},${p(r.rcptIndex)},${p(r.rcptDate)}::timestamptz,${p(r.rcptAmt)},${p(r.currency)},${p(r.e3ChangedAt)}::timestamptz,timezone('utc', now())`,
+      sqlSuffix: `ON CONFLICT (instance_id, rcpt_index) DO UPDATE SET
+        rcpt_date = EXCLUDED.rcpt_date, rcpt_amt = EXCLUDED.rcpt_amt,
+        currency = EXCLUDED.currency, e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
+    });
+
+    await execBatchedUpsert({
+      client,
+      rows: timecards,
+      sqlPrefix: `INSERT INTO public.elite3e_timecards (instance_id, time_index, matter_index, timekeeper_index, work_date, work_hrs, e3_changed_at, synced_at) VALUES`,
+      buildRow: (t, p) =>
+        `${p(t.instanceId)},${p(t.timeIndex)},${p(t.matterIndex)},${p(t.timekeeperIndex)},${p(t.workDate)}::timestamptz,${p(t.workHrs)},${p(t.e3ChangedAt)}::timestamptz,timezone('utc', now())`,
+      sqlSuffix: `ON CONFLICT (instance_id, time_index) DO UPDATE SET
+        matter_index = EXCLUDED.matter_index, timekeeper_index = EXCLUDED.timekeeper_index,
+        work_date = EXCLUDED.work_date, work_hrs = EXCLUDED.work_hrs,
+        e3_changed_at = EXCLUDED.e3_changed_at, synced_at = timezone('utc', now())`,
+    });
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
   }
 }
 
@@ -797,7 +1270,7 @@ function summarizeUnpaidByCurrency(invoices: Elite3EInvoiceRow[]): {
     }
     const bal = inv.balAmt ?? 0;
     if (inv.isPaid === true || bal <= 0) continue;
-    const currency = (inv.currency || 'UNKNOWN').toUpperCase();
+    const currency = inv.currency?.trim() ? inv.currency.trim().toUpperCase() : 'No Currency';
     const age = computeAgingDays(inv.invDate, nowMs);
     if (age > maxAgingDays) maxAgingDays = age;
     const existing = byCurr.get(currency) ?? {
@@ -827,7 +1300,7 @@ function summarizeReceiptsByCurrency(receipts: ThreeEReceiptRow[]): Array<{ curr
   const m = new Map<string, { currency: string; totalAmt: number; count: number }>();
   for (const r of receipts) {
     if (r.rcptAmt === null || !Number.isFinite(r.rcptAmt)) continue;
-    const c = (r.currency || 'UNKNOWN').toUpperCase();
+    const c = r.currency?.trim() ? r.currency.trim().toUpperCase() : 'No Currency';
     const e = m.get(c) ?? { currency: c, totalAmt: 0, count: 0 };
     e.totalAmt = Math.round((e.totalAmt + r.rcptAmt) * 100) / 100;
     e.count++;
@@ -1288,6 +1761,53 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
   const unpaid = summarizeUnpaidByCurrency(enrichedInvoices);
   const activity = computeMatterActivity(snap.matters, snap.timecards);
 
+  const tkLookup = new Map<string, { displayName: string; number: string | null }>();
+  if (snap.timekeeperNames) {
+    for (const [k, v] of Object.entries(snap.timekeeperNames)) {
+      if (v?.displayName) tkLookup.set(k, v);
+    }
+  }
+  try {
+    const partnersSnap = loadLocalElite3EPartnersSnapshot();
+    for (const p of partnersSnap.partners) {
+      if (!p.displayName) continue;
+      const rawIdx = p.rawJson?.TkprIndex ?? p.rawJson?.TimekeeperIndex;
+      if (rawIdx !== undefined && rawIdx !== null && String(rawIdx).trim()) {
+        const key = String(rawIdx).trim();
+        if (!tkLookup.has(key)) tkLookup.set(key, { displayName: p.displayName, number: p.timekeeperId || null });
+      }
+      if (p.timekeeperId) {
+        const numKey = p.timekeeperId.trim();
+        if (!tkLookup.has(numKey)) tkLookup.set(numKey, { displayName: p.displayName, number: numKey });
+        const stripped = numKey.replace(/^0+/, '');
+        if (stripped && !tkLookup.has(stripped)) tkLookup.set(stripped, { displayName: p.displayName, number: numKey });
+      }
+    }
+  } catch {
+    // non-fatal partner lookup fallback
+  }
+  try {
+    const cat = loadLocalElite3ECatalog();
+    const indexNames = cat?.indexMaps?.timekeepers ?? {};
+    for (const [idxKey, displayName] of Object.entries(indexNames)) {
+      if (displayName && !tkLookup.has(idxKey)) {
+        tkLookup.set(idxKey, { displayName, number: null });
+      }
+    }
+    for (const t of cat?.catalog?.timekeepers ?? []) {
+      if (!t.displayName) continue;
+      if (t.timekeeperId && !tkLookup.has(t.timekeeperId)) {
+        tkLookup.set(t.timekeeperId, { displayName: t.displayName, number: t.timekeeperId });
+      }
+      const stripped = t.timekeeperId ? t.timekeeperId.replace(/^0+/, '') : '';
+      if (stripped && !tkLookup.has(stripped)) {
+        tkLookup.set(stripped, { displayName: t.displayName, number: t.timekeeperId });
+      }
+    }
+  } catch {
+    // non-fatal catalog lookup fallback
+  }
+
   return {
     instanceId,
     hasData:
@@ -1315,7 +1835,14 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
     receiptsByCurrency: summarizeReceiptsByCurrency(snap.receipts),
     thirdPartyPayors: thirdPartyPayors.slice(0, 25),
     dormantMattersSample: activity.items.filter((i) => i.isDormant).slice(0, 15),
-    activeTimekeepersByIndex: activity.byTimekeeper.slice(0, 50),
+    activeTimekeepersByIndex: activity.byTimekeeper.slice(0, 50).map((tk) => {
+      const hit = tkLookup.get(String(tk.timekeeperIndex));
+      return {
+        ...tk,
+        timekeeperNumber: hit?.number ?? null,
+        displayName: hit?.displayName ?? null,
+      };
+    }),
     odataCountNote: 'Counts are computed locally from synced rows (API @odata.count is page-scoped and ignored).',
   };
 }

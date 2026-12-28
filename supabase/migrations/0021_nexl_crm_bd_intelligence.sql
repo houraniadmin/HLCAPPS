@@ -182,14 +182,14 @@ CREATE TABLE IF NOT EXISTS public.nexl_party_links (
 -- Power BI-ready read-only view (per-currency pipeline; never mixes currencies)
 CREATE OR REPLACE VIEW public.v_nexl_pipeline_by_currency AS
 SELECT
-  COALESCE(currency_code, 'UNKNOWN') AS currency_code,
+  COALESCE(currency_code, 'No Currency') AS currency_code,
   COALESCE(status_name, 'Unspecified') AS status_name,
   COALESCE(status_outcome, 'unspecified') AS status_outcome,
   COUNT(*) AS opportunity_count,
   SUM(COALESCE(proposed_fee_amount, 0)) AS total_proposed_fee
 FROM public.nexl_opportunities
 WHERE sync_status = 'active'
-GROUP BY COALESCE(currency_code, 'UNKNOWN'), COALESCE(status_name, 'Unspecified'), COALESCE(status_outcome, 'unspecified');
+GROUP BY COALESCE(currency_code, 'No Currency'), COALESCE(status_name, 'Unspecified'), COALESCE(status_outcome, 'unspecified');
 
 -- Strict RLS: deny direct anonymous/client reads; backend service role mediates RBAC + Ethical Walls
 ALTER TABLE public.nexl_companies ENABLE ROW LEVEL SECURITY;

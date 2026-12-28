@@ -411,7 +411,7 @@ export function NexlRelationshipNetworkGraph({
                 No relationship links available yet
               </div>
               <div className="text-[11px] text-slate-500 max-w-md">
-                Run <strong>Sync All Collections</strong> (or <strong>Sync Relationship Partners</strong> after diagnostics) in the Sync tab to populate live colleague-to-company connections. Zero illustrative or mock edges are shown.
+                Run <strong>Sync All Collections</strong> to populate live colleague-to-company connections and relationship partners. Zero illustrative or mock edges are shown.
               </div>
             </div>
           ) : (
@@ -534,7 +534,7 @@ export function NexlRelationshipNetworkGraph({
             </svg>
           )}
           <div className="px-3 py-1.5 border-t border-slate-200 dark:border-slate-800 text-[10px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
-            <span>{disclaimer || 'Excludes email-only traffic until NEXL enables whoKnows.'}</span>
+            <span>{disclaimer || 'Use Who Knows lookup inside Company or Contact overlays for email-level relationship intelligence.'}</span>
             <span className="font-mono flex items-center gap-1">
               <Maximize2 className="w-3 h-3" /> {nodes.length} nodes · {edges.length} edges
             </span>

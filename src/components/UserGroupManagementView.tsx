@@ -205,6 +205,8 @@ export function UserGroupManagementView({
   const [purgingSynthetic, setPurgingSynthetic] = useState(false);
   const [confirmPurgeSynthetic, setConfirmPurgeSynthetic] = useState(false);
   const [purgingSeeded, setPurgingSeeded] = useState(false);
+  const [confirmPurgeAll, setConfirmPurgeAll] = useState(false);
+  const [purgingAll, setPurgingAll] = useState(false);
   const [groupSearch, setGroupSearch] = useState('');
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
 
@@ -976,6 +978,35 @@ export function UserGroupManagementView({
     }
   }
 
+  async function handlePurgeAllIntakes() {
+    setPurgingAll(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        dbSaved: boolean;
+        removedRequests: number;
+        removedWalls: number;
+        removedMlroCases: number;
+        removedRenewals: number;
+        remainingRequests: number;
+      }>('/api/admin/requests/purge-all', activeUserId, {
+        method: 'POST',
+      });
+      setConfirmPurgeAll(false);
+      await loadDirectory();
+      onRefresh();
+      setNotice(
+        `Deleted ${res.removedRequests} intake(s) (walls: ${res.removedWalls}, MLRO: ${res.removedMlroCases}, renewals: ${res.removedRenewals}). ${res.remainingRequests} intake(s) remain${res.dbSaved ? ' — PostgreSQL cleared.' : ' locally.'}`
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPurgingAll(false);
+    }
+  }
+
   async function handlePurgeSyntheticUsers() {
     setPurgingSynthetic(true);
     setError(null);
@@ -1085,6 +1116,40 @@ export function UserGroupManagementView({
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Delete Seeded Intakes</span>
+              </button>
+            )
+          )}
+          {canManage && (
+            confirmPurgeAll ? (
+              <div className="inline-flex items-center gap-1.5 rounded-md border border-rose-400 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/50 px-2 py-1">
+                <span className="text-[11px] font-medium text-rose-900 dark:text-rose-200">
+                  Delete ALL intakes from PostgreSQL?
+                </span>
+                <button
+                  type="button"
+                  disabled={purgingAll}
+                  onClick={() => void handlePurgeAllIntakes()}
+                  className="px-2 py-1 text-[11px] font-medium rounded bg-rose-800 text-white hover:bg-rose-900 disabled:opacity-50"
+                >
+                  {purgingAll ? 'Deleting...' : 'Confirm'}
+                </button>
+                <button
+                  type="button"
+                  disabled={purgingAll}
+                  onClick={() => setConfirmPurgeAll(false)}
+                  className="px-2 py-1 text-[11px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmPurgeAll(true)}
+                className="px-3 py-2 text-xs font-medium rounded-md border border-rose-300 dark:border-rose-700 bg-rose-50/70 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-950/50 flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete All Intakes</span>
               </button>
             )
           )}

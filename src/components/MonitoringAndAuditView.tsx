@@ -18,6 +18,7 @@ import { SanctionsListsPanel } from './SanctionsListsPanel';
 import { Elite3EIntegrationManagement } from './Elite3EIntegrationManagement';
 import { Elite3ETableInspectorPanel } from './Elite3ETableInspectorPanel';
 import { Elite3EPilotGovernancePanel } from './Elite3EPilotGovernancePanel';
+import { NexlIntegrationTestCard } from './NexlIntegrationTestCard';
 import { userHasRole } from '../lib/roles';
 import {
   ReviewableScreeningHit,
@@ -1901,6 +1902,8 @@ export function MonitoringAndAuditView({ data, onRefresh }: MonitoringAndAuditVi
               )}
             </div>
           )}
+
+          <NexlIntegrationTestCard activeUserId={data.activeUser.id} />
 
           <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-lg p-4 text-xs text-amber-900 dark:text-amber-300">
             <strong>Fail-Closed Outage Testing:</strong> Toggle vendor availability below to verify how Elite 3E, Bridger Insight XG, SharePoint, and iManage behave during outages (unavailable Bridger/3E places requests On Hold and never treats missing checks as clear).

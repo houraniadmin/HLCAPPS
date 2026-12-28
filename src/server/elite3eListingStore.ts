@@ -308,6 +308,61 @@ export function mapRawClientToListingRow(
   };
 }
 
+const PERSON_EXPIRY_KEYS = [
+  'ID_PassportExpDt_ccc',
+  'PassportExpDate',
+  'PassportExpiryDate',
+  'IdExpiryDate',
+  'IDExpiryDate',
+  'EidExpiryDate',
+  'EIDExpiryDate',
+  'EmiratesIDExpiryDate',
+  'DocExpiryDate',
+  'DocumentExpiryDate',
+  'ExpiryDate',
+  'ExpirationDate',
+  'ExpDate',
+] as const;
+
+const ORG_EXPIRY_KEYS = [
+  'TradeLicCRExpDt_ccc',
+  'TradeLicenseExpDate',
+  'TradeLicenseExpiryDate',
+  'TradeLicExpDt',
+  'LicenseExpiryDate',
+  'LicenceExpiryDate',
+  'CRExpiryDate',
+  'RegExpiryDate',
+  'RegistrationExpiryDate',
+  'DocExpiryDate',
+  'DocumentExpiryDate',
+  'ExpiryDate',
+  'ExpirationDate',
+  'ExpDate',
+] as const;
+
+export function resolveExpiryDateFromRaw(
+  raw: Record<string, unknown> | null | undefined,
+  kind: Elite3EEntityKind
+): string | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const keys = kind === 'Person' ? PERSON_EXPIRY_KEYS : ORG_EXPIRY_KEYS;
+  for (const k of keys) {
+    const parsed = normalizeListingDate(getPropCI(raw, k));
+    if (parsed) return parsed;
+  }
+  return null;
+}
+
+export function resolveEntityExpiryDate(
+  entity: Pick<Elite3EListingEntityRow, 'kind' | 'expiry_date' | 'raw_json'> | null | undefined
+): string | null {
+  if (!entity) return null;
+  const direct = normalizeListingDate(entity.expiry_date);
+  if (direct) return direct;
+  return resolveExpiryDateFromRaw(entity.raw_json, entity.kind);
+}
+
 export function mapRawEntityToListingRow(
   raw: Record<string, unknown>,
   kind: Elite3EEntityKind
@@ -335,9 +390,7 @@ export function mapRawEntityToListingRow(
     ent_index: entIndex,
     kind,
     display_name: displayName,
-    expiry_date: normalizeListingDate(
-      getPropCI(raw, isPerson ? 'ID_PassportExpDt_ccc' : 'TradeLicCRExpDt_ccc')
-    ),
+    expiry_date: resolveExpiryDateFromRaw(raw, kind),
     ss_number: isPerson ? toCleanNullableStr(getPropCI(raw, 'SSNumber')) : null,
     cr_number: isPerson ? null : toCleanNullableStr(getPropCI(raw, 'DunBNumber')),
     nationality: isPerson ? toCleanNullableStr(getPropCI(raw, 'Nationality_ccc')) : null,

@@ -575,10 +575,132 @@ export function createLocalAtomicInvoiceStore(): TransactionalInvoiceStore {
   };
 }
 
+let invoiceTablesEnsured = false;
+let lastInvoiceEnsureError: string | null = null;
+
+const FALLBACK_MIGRATION_0020_SQL = `
+CREATE TABLE IF NOT EXISTS public.elite3e_invoices (
+  instance_id TEXT NOT NULL,
+  inv_index INTEGER NOT NULL,
+  inv_master_id TEXT,
+  inv_number TEXT,
+  e3_timestamp TIMESTAMPTZ,
+  inv_date TIMESTAMPTZ,
+  currency TEXT,
+  bal_amt NUMERIC(18, 4),
+  lead_matter_index INTEGER,
+  def_payor_index INTEGER,
+  resolved_client_index INTEGER,
+  resolved_client_number TEXT,
+  resolved_payor_client_index INTEGER,
+  is_third_party_payor BOOLEAN NOT NULL DEFAULT FALSE,
+  is_paid BOOLEAN,
+  is_reversed BOOLEAN,
+  sync_status TEXT NOT NULL DEFAULT 'active' CHECK (sync_status IN ('active', 'reversed', 'missing_on_reconcile')),
+  raw_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  first_seen_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  PRIMARY KEY (instance_id, inv_index)
+);
+CREATE INDEX IF NOT EXISTS idx_elite3e_invoices_cursor ON public.elite3e_invoices (instance_id, e3_timestamp, inv_index);
+CREATE INDEX IF NOT EXISTS idx_elite3e_invoices_inv_number ON public.elite3e_invoices (instance_id, inv_number);
+CREATE TABLE IF NOT EXISTS public.elite3e_sync_checkpoints (
+  entity_name TEXT NOT NULL,
+  instance_id TEXT NOT NULL,
+  last_timestamp TIMESTAMPTZ,
+  last_index INTEGER NOT NULL DEFAULT 0,
+  last_run_id TEXT,
+  last_rate_remaining INTEGER,
+  total_rows_synced INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  PRIMARY KEY (entity_name, instance_id)
+);
+CREATE TABLE IF NOT EXISTS public.elite3e_timestamp_observations (
+  id TEXT PRIMARY KEY,
+  instance_id TEXT NOT NULL,
+  inv_index INTEGER NOT NULL,
+  inv_number TEXT,
+  observed_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  prev_timestamp TIMESTAMPTZ,
+  new_timestamp TIMESTAMPTZ,
+  changed_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
+  silent_advance BOOLEAN NOT NULL DEFAULT FALSE,
+  reversal_changed BOOLEAN NOT NULL DEFAULT FALSE,
+  missing_on_reconcile BOOLEAN NOT NULL DEFAULT FALSE,
+  source TEXT NOT NULL DEFAULT 'preview_sync',
+  note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_elite3e_ts_obs_inv ON public.elite3e_timestamp_observations (instance_id, inv_index, observed_at DESC);
+CREATE TABLE IF NOT EXISTS public.elite3e_pilot_runs (
+  id TEXT PRIMARY KEY,
+  run_type TEXT NOT NULL CHECK (run_type IN ('tests_65a_65h', 'live_batch', 'reconciliation')),
+  storage_mode TEXT NOT NULL CHECK (storage_mode IN ('postgresql', 'local_atomic_fallback')),
+  all_passed BOOLEAN NOT NULL DEFAULT FALSE,
+  started_at TIMESTAMPTZ NOT NULL,
+  completed_at TIMESTAMPTZ NOT NULL,
+  actor_name TEXT,
+  rate_limit_remaining INTEGER,
+  summary_json JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+ALTER TABLE public.elite3e_invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_invoices FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_sync_checkpoints ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_sync_checkpoints FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_timestamp_observations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_timestamp_observations FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_pilot_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.elite3e_pilot_runs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS elite3e_invoices_admin_only ON public.elite3e_invoices;
+CREATE POLICY elite3e_invoices_admin_only ON public.elite3e_invoices FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+DROP POLICY IF EXISTS elite3e_sync_checkpoints_admin_only ON public.elite3e_sync_checkpoints;
+CREATE POLICY elite3e_sync_checkpoints_admin_only ON public.elite3e_sync_checkpoints FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+DROP POLICY IF EXISTS elite3e_ts_obs_admin_only ON public.elite3e_timestamp_observations;
+CREATE POLICY elite3e_ts_obs_admin_only ON public.elite3e_timestamp_observations FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+DROP POLICY IF EXISTS elite3e_pilot_runs_admin_only ON public.elite3e_pilot_runs;
+CREATE POLICY elite3e_pilot_runs_admin_only ON public.elite3e_pilot_runs FOR ALL USING (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel'])) WITH CHECK (public.current_user_has_any_role(ARRAY['it_admin', 'compliance_mlro', 'general_counsel']));
+`;
+
+export function getLastElite3EInvoiceEnsureError(): string | null {
+  return lastInvoiceEnsureError;
+}
+
+export async function ensureElite3EInvoiceTablesPg(pool: Pool): Promise<boolean> {
+  if (invoiceTablesEnsured) return true;
+  try {
+    const check = await pool.query<{ ok: boolean }>(
+      `SELECT to_regclass('public.elite3e_invoices') IS NOT NULL
+          AND to_regclass('public.elite3e_sync_checkpoints') IS NOT NULL
+          AND to_regclass('public.elite3e_timestamp_observations') IS NOT NULL
+          AND to_regclass('public.elite3e_pilot_runs') IS NOT NULL AS ok`
+    );
+    if (!check.rows[0]?.ok) {
+      const migPath = path.resolve(process.cwd(), 'supabase/migrations/0020_elite3e_invoice_sync_and_governance.sql');
+      const sql = fs.existsSync(migPath) ? fs.readFileSync(migPath, 'utf8') : FALLBACK_MIGRATION_0020_SQL;
+      await pool.query(sql);
+      console.info('[Elite3E] Applied 0020 invoice sync tables with RLS.');
+    }
+    const verify = await pool.query<{ ok: boolean }>(
+      `SELECT to_regclass('public.elite3e_invoices') IS NOT NULL
+          AND to_regclass('public.elite3e_sync_checkpoints') IS NOT NULL
+          AND to_regclass('public.elite3e_timestamp_observations') IS NOT NULL
+          AND to_regclass('public.elite3e_pilot_runs') IS NOT NULL AS ok`
+    );
+    invoiceTablesEnsured = Boolean(verify.rows[0]?.ok);
+    lastInvoiceEnsureError = invoiceTablesEnsured ? null : 'Verification confirmed one or more 0020 Elite 3E tables are still missing.';
+    return invoiceTablesEnsured;
+  } catch (err) {
+    lastInvoiceEnsureError = redactAllSecrets((err as Error).message);
+    console.warn('[Elite3E] ensureElite3EInvoiceTablesPg warning:', lastInvoiceEnsureError);
+    return false;
+  }
+}
+
 export function createPostgresInvoiceStore(pool: Pool): TransactionalInvoiceStore {
   return {
     mode: 'postgresql',
     async readCheckpoint(entityName, instanceId) {
+      await ensureElite3EInvoiceTablesPg(pool);
       const res = await pool.query(
         `SELECT * FROM public.elite3e_sync_checkpoints WHERE entity_name = $1 AND instance_id = $2`,
         [entityName, instanceId]
@@ -597,6 +719,7 @@ export function createPostgresInvoiceStore(pool: Pool): TransactionalInvoiceStor
       };
     },
     async listInvoices(instanceId) {
+      await ensureElite3EInvoiceTablesPg(pool);
       const res = await pool.query(
         `SELECT * FROM public.elite3e_invoices WHERE instance_id = $1 ORDER BY inv_index ASC`,
         [instanceId]
@@ -630,17 +753,33 @@ export function createPostgresInvoiceStore(pool: Pool): TransactionalInvoiceStor
       if (params.injectDbWriteFailure) {
         throw new Error('SIMULATED_DB_WRITE_FAILURE: Database locked or unavailable before batch write.');
       }
+      await ensureElite3EInvoiceTablesPg(pool);
       const client = await pool.connect();
       const newObs: Elite3ETimeStampObservation[] = [];
       try {
         await client.query('BEGIN');
-        for (const row of params.rows) {
+
+        // Deduplicate by invIndex (keep last occurrence) so multi-row ON CONFLICT never touches the same key twice.
+        const dedupedMap = new Map<number, Elite3EInvoiceRow>();
+        for (const r of params.rows) {
+          dedupedMap.set(r.invIndex, r);
+        }
+        const uniqueRows = Array.from(dedupedMap.values());
+
+        if (uniqueRows.length > 0) {
+          const invIndices = uniqueRows.map((r) => r.invIndex);
           const prevRes = await client.query(
-            `SELECT * FROM public.elite3e_invoices WHERE instance_id = $1 AND inv_index = $2`,
-            [params.instanceId, row.invIndex]
+            `SELECT * FROM public.elite3e_invoices WHERE instance_id = $1 AND inv_index = ANY($2::int[])`,
+            [params.instanceId, invIndices]
           );
-          const pr = prevRes.rows[0] as Record<string, unknown> | undefined;
-          if (pr) {
+          const prevByIdx = new Map<number, Record<string, unknown>>();
+          for (const pr of prevRes.rows as Array<Record<string, unknown>>) {
+            prevByIdx.set(Number(pr.inv_index), pr);
+          }
+
+          for (const row of uniqueRows) {
+            const pr = prevByIdx.get(row.invIndex);
+            if (!pr) continue;
             const prevObj: Elite3EInvoiceRow = {
               instanceId: String(pr.instance_id),
               invIndex: Number(pr.inv_index),
@@ -673,50 +812,44 @@ export function createPostgresInvoiceStore(pool: Pool): TransactionalInvoiceStor
             if (obs) newObs.push(obs);
           }
 
-          await client.query(
-            `INSERT INTO public.elite3e_invoices (
-               instance_id, inv_index, inv_master_id, inv_number, e3_timestamp, inv_date,
-               currency, bal_amt, lead_matter_index, def_payor_index,
-               resolved_client_index, resolved_client_number, resolved_payor_client_index,
-               is_third_party_payor, is_paid, is_reversed, sync_status, raw_json,
-               first_seen_at, last_seen_at, updated_at
-             ) VALUES ($1,$2,$3,$4,$5::timestamptz,$6::timestamptz,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,timezone('utc', now()),timezone('utc', now()),timezone('utc', now()))
-             ON CONFLICT (instance_id, inv_index) DO UPDATE SET
-               inv_master_id = EXCLUDED.inv_master_id,
-               inv_number = EXCLUDED.inv_number,
-               e3_timestamp = EXCLUDED.e3_timestamp,
-               inv_date = EXCLUDED.inv_date,
-               currency = EXCLUDED.currency,
-               bal_amt = EXCLUDED.bal_amt,
-               lead_matter_index = EXCLUDED.lead_matter_index,
-               def_payor_index = EXCLUDED.def_payor_index,
-               is_paid = EXCLUDED.is_paid,
-               is_reversed = EXCLUDED.is_reversed,
-               sync_status = EXCLUDED.sync_status,
-               raw_json = EXCLUDED.raw_json,
-               last_seen_at = timezone('utc', now()),
-               updated_at = timezone('utc', now())`,
-            [
-              params.instanceId,
-              row.invIndex,
-              row.invMasterId,
-              row.invNumber,
-              row.e3Timestamp,
-              row.invDate,
-              row.currency,
-              row.balAmt,
-              row.leadMatterIndex,
-              row.defPayorIndex,
-              row.resolvedClientIndex,
-              row.resolvedClientNumber,
-              row.resolvedPayorClientIndex,
-              row.isThirdPartyPayor,
-              row.isPaid,
-              row.isReversed,
-              row.syncStatus,
-              JSON.stringify(row.rawJson ?? {}),
-            ]
-          );
+          const CHUNK_SIZE = 100;
+          for (let i = 0; i < uniqueRows.length; i += CHUNK_SIZE) {
+            const chunk = uniqueRows.slice(i, i + CHUNK_SIZE);
+            const values: unknown[] = [];
+            const p = (v: unknown): string => {
+              values.push(v);
+              return `$${values.length}`;
+            };
+            const tuples = chunk.map(
+              (row) =>
+                `(${p(params.instanceId)},${p(row.invIndex)},${p(row.invMasterId)},${p(row.invNumber)},${p(row.e3Timestamp)}::timestamptz,${p(row.invDate)}::timestamptz,${p(row.currency)},${p(row.balAmt)},${p(row.leadMatterIndex)},${p(row.defPayorIndex)},${p(row.resolvedClientIndex)},${p(row.resolvedClientNumber)},${p(row.resolvedPayorClientIndex)},${p(row.isThirdPartyPayor)},${p(row.isPaid)},${p(row.isReversed)},${p(row.syncStatus)},${p(JSON.stringify(row.rawJson ?? {}))}::jsonb,timezone('utc', now()),timezone('utc', now()),timezone('utc', now()))`
+            );
+            await client.query(
+              `INSERT INTO public.elite3e_invoices (
+                 instance_id, inv_index, inv_master_id, inv_number, e3_timestamp, inv_date,
+                 currency, bal_amt, lead_matter_index, def_payor_index,
+                 resolved_client_index, resolved_client_number, resolved_payor_client_index,
+                 is_third_party_payor, is_paid, is_reversed, sync_status, raw_json,
+                 first_seen_at, last_seen_at, updated_at
+               ) VALUES ${tuples.join(',')}
+               ON CONFLICT (instance_id, inv_index) DO UPDATE SET
+                 inv_master_id = EXCLUDED.inv_master_id,
+                 inv_number = EXCLUDED.inv_number,
+                 e3_timestamp = EXCLUDED.e3_timestamp,
+                 inv_date = EXCLUDED.inv_date,
+                 currency = EXCLUDED.currency,
+                 bal_amt = EXCLUDED.bal_amt,
+                 lead_matter_index = EXCLUDED.lead_matter_index,
+                 def_payor_index = EXCLUDED.def_payor_index,
+                 is_paid = EXCLUDED.is_paid,
+                 is_reversed = EXCLUDED.is_reversed,
+                 sync_status = EXCLUDED.sync_status,
+                 raw_json = EXCLUDED.raw_json,
+                 last_seen_at = timezone('utc', now()),
+                 updated_at = timezone('utc', now())`,
+              values
+            );
+          }
         }
 
         if (params.injectFailureBeforeCommit) {
@@ -753,29 +886,28 @@ export function createPostgresInvoiceStore(pool: Pool): TransactionalInvoiceStor
           ]
         );
 
-        for (const o of newObs) {
-          await client.query(
-            `INSERT INTO public.elite3e_timestamp_observations (
-               id, instance_id, inv_index, inv_number, observed_at,
-               prev_timestamp, new_timestamp, changed_fields, silent_advance,
-               reversal_changed, missing_on_reconcile, source, note
-             ) VALUES ($1,$2,$3,$4,$5::timestamptz,$6::timestamptz,$7::timestamptz,$8::jsonb,$9,$10,$11,$12,$13)`,
-            [
-              o.id,
-              o.instanceId,
-              o.invIndex,
-              o.invNumber,
-              o.observedAt,
-              o.prevTimestamp,
-              o.newTimestamp,
-              JSON.stringify(o.changedFields),
-              o.silentAdvance,
-              o.reversalChanged,
-              o.missingOnReconcile,
-              o.source,
-              o.note,
-            ]
-          );
+        if (newObs.length > 0) {
+          const OBS_CHUNK = 100;
+          for (let i = 0; i < newObs.length; i += OBS_CHUNK) {
+            const chunk = newObs.slice(i, i + OBS_CHUNK);
+            const values: unknown[] = [];
+            const p = (v: unknown): string => {
+              values.push(v);
+              return `$${values.length}`;
+            };
+            const tuples = chunk.map(
+              (o) =>
+                `(${p(o.id)},${p(o.instanceId)},${p(o.invIndex)},${p(o.invNumber)},${p(o.observedAt)}::timestamptz,${p(o.prevTimestamp)}::timestamptz,${p(o.newTimestamp)}::timestamptz,${p(JSON.stringify(o.changedFields))}::jsonb,${p(o.silentAdvance)},${p(o.reversalChanged)},${p(o.missingOnReconcile)},${p(o.source)},${p(o.note)})`
+            );
+            await client.query(
+              `INSERT INTO public.elite3e_timestamp_observations (
+                 id, instance_id, inv_index, inv_number, observed_at,
+                 prev_timestamp, new_timestamp, changed_fields, silent_advance,
+                 reversal_changed, missing_on_reconcile, source, note
+               ) VALUES ${tuples.join(',')}`,
+              values
+            );
+          }
         }
 
         await client.query('COMMIT');
@@ -802,6 +934,7 @@ export function createPostgresInvoiceStore(pool: Pool): TransactionalInvoiceStor
       }
     },
     async clearInstanceScope(entityName, instanceId) {
+      await ensureElite3EInvoiceTablesPg(pool);
       await pool.query(`DELETE FROM public.elite3e_invoices WHERE instance_id = $1`, [instanceId]);
       await pool.query(`DELETE FROM public.elite3e_sync_checkpoints WHERE entity_name = $1 AND instance_id = $2`, [
         entityName,
@@ -810,6 +943,7 @@ export function createPostgresInvoiceStore(pool: Pool): TransactionalInvoiceStor
       await pool.query(`DELETE FROM public.elite3e_timestamp_observations WHERE instance_id = $1`, [instanceId]);
     },
     async savePilotRun(run) {
+      await ensureElite3EInvoiceTablesPg(pool);
       await pool.query(
         `INSERT INTO public.elite3e_pilot_runs (
            id, run_type, storage_mode, all_passed, started_at, completed_at,

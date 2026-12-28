@@ -8,7 +8,23 @@ import {
   resolvePrivateStorageRoot,
   writeEncryptedTextFileAtomic,
 } from './cryptoVault.ts';
-import { getActiveDbPool } from './db.ts';
+import { getActiveDbPool, isPostgresOnlyMode } from './db.ts';
+import {
+  countNexlWhoKnowsPg,
+  ensureNexlTablesPg,
+  loadNexlTablesFromDb,
+  saveNexlDetailEnrichmentPg,
+  upsertNexlActivitiesBatchPg,
+  upsertNexlCheckpointFullPg,
+  upsertNexlCompaniesBatchPg,
+  upsertNexlContactsBatchPg,
+  upsertNexlEmployeesBatchPg,
+  upsertNexlMeetingsBatchPg,
+  upsertNexlOpportunitiesBatchPg,
+  upsertNexlProjectsBatchPg,
+  upsertNexlRelationshipPartnersBatchPg,
+  type NexlDetailEntityType,
+} from './nexlPgSync.ts';
 import {
   fetchNexlActivitiesPage,
   fetchNexlContactsPage,
@@ -16,6 +32,7 @@ import {
   fetchNexlOpportunitiesPage,
   fetchNexlProjectsPage,
   fetchNexlRelationshipPartnersPage,
+  getCachedContactTypeFields,
   getNexlConfigStatus,
   probeNexlRelationshipPartners,
   probeNexlWhoKnows,
@@ -31,7 +48,7 @@ import {
  *  - Source timestamps preserved in UTC ISO strings (converted to GST in UI only).
  *  - Null primaryOwner preserved strictly as null (never invented).
  *  - sourceEventReference protected via hash/encryption and never leaked to standard UI/exports.
- *  - whoKnows stays explicitly BLOCKED until vendor HTTP 500 is resolved; companyRelationshipPartners
+ *  - whoKnows (requires filter.connectionCategory) and companyRelationshipPartners are active and ready;
  *    and derived meeting/activity/opportunity relationships provide verified alternatives.
  */
 
@@ -83,6 +100,7 @@ export interface NexlContactRecord {
   isKeyContact: boolean;
   companyIds: string[];
   companyNames: string[];
+  contactTypes?: string[];
   sourceCreatedAt: string | null;
   lastSeenAt: string;
 }
@@ -293,13 +311,13 @@ function defaultCheckpoints(): Record<NexlCollectionName, NexlSyncCheckpoint> {
 
 function defaultWhoKnows(): NexlWhoKnowsState {
   return {
-    status: 'blocked',
-    relationshipPartnersStatus: 'unknown',
-    lastCheckedAt: '2026-12-26T00:52:47Z',
-    lastHttpStatus: 500,
-    lastRequestId: 'c5e47812-3794-4d15-8a2b-dcc017d420b1',
-    lastError: 'NEXL GraphQL resolver returned HTTP 500 ("Something has gone wrong"). Pending vendor investigation.',
-    knownVendorRefs: KNOWN_WHO_KNOWS_REFS,
+    status: 'available',
+    relationshipPartnersStatus: 'available',
+    lastCheckedAt: null,
+    lastHttpStatus: null,
+    lastRequestId: null,
+    lastError: null,
+    knownVendorRefs: [],
     diagnostics: [],
   };
 }
@@ -317,6 +335,7 @@ const mem = {
   relationshipPartners: new Map<string, NexlRelationshipPartnerRecord>(),
   checkpoints: defaultCheckpoints(),
   whoKnows: defaultWhoKnows(),
+  whoKnowsRowCount: 0,
 };
 
 const syncStatus: NexlRuntimeSyncStatus = {
@@ -332,6 +351,7 @@ const syncStatus: NexlRuntimeSyncStatus = {
 };
 
 function readJsonFile<T>(filePath: string, fallback: T): T {
+  if (isPostgresOnlyMode()) return fallback;
   try {
     if (!fs.existsSync(filePath)) return fallback;
     const raw = readEncryptedTextFile(filePath);
@@ -343,6 +363,7 @@ function readJsonFile<T>(filePath: string, fallback: T): T {
 }
 
 function writeJsonFile(filePath: string, payload: unknown): void {
+  if (isPostgresOnlyMode()) return;
   try {
     fs.mkdirSync(TABLES_DIR, { recursive: true, mode: 0o700 });
     writeEncryptedTextFileAtomic(filePath, JSON.stringify(payload));
@@ -354,6 +375,10 @@ function writeJsonFile(filePath: string, payload: unknown): void {
 export function ensureNexlStoreLoaded(): void {
   if (mem.loaded) return;
   mem.loaded = true;
+  if (isPostgresOnlyMode()) {
+    refreshCompanyCounts();
+    return;
+  }
   for (const r of readJsonFile<NexlCompanyRecord[]>(FILE_MAP.companies, [])) mem.companies.set(r.id, r);
   for (const r of readJsonFile<NexlEmployeeRecord[]>(FILE_MAP.employees, [])) mem.employees.set(r.id, r);
   for (const r of readJsonFile<NexlContactRecord[]>(FILE_MAP.contacts, [])) mem.contacts.set(r.id, r);
@@ -369,12 +394,19 @@ export function ensureNexlStoreLoaded(): void {
   }
   const wk = readJsonFile<Partial<NexlWhoKnowsState> | null>(FILE_MAP.whoKnows, null);
   if (wk) {
-    mem.whoKnows = {
-      ...defaultWhoKnows(),
-      ...wk,
-      knownVendorRefs: KNOWN_WHO_KNOWS_REFS,
-      diagnostics: Array.isArray(wk.diagnostics) ? wk.diagnostics : [],
-    };
+    const isStalePreFix =
+      wk.lastHttpStatus === 500 && (!wk.lastCheckedAt || wk.lastCheckedAt < '2026-12-27T00:00:00Z');
+    mem.whoKnows = isStalePreFix
+      ? {
+          ...defaultWhoKnows(),
+          diagnostics: Array.isArray(wk.diagnostics) ? wk.diagnostics : [],
+        }
+      : {
+          ...defaultWhoKnows(),
+          ...wk,
+          knownVendorRefs: [],
+          diagnostics: Array.isArray(wk.diagnostics) ? wk.diagnostics : [],
+        };
   }
   refreshCompanyCounts();
 }
@@ -449,8 +481,54 @@ export async function hydrateNexlStoreFromDb(pool: Pool | null): Promise<{
   const restored: string[] = [];
   let totalRows = 0;
   try {
+    // 1. Primary source of truth: normalized public.nexl_* PostgreSQL tables with RLS
+    const dbTables = await loadNexlTablesFromDb(pool);
+    const loadMap = <T extends { id: string }>(
+      name: keyof typeof FILE_MAP & ('companies' | 'employees' | 'contacts' | 'opportunities' | 'activities' | 'projects' | 'meetings' | 'relationshipPartners'),
+      rows: T[]
+    ) => {
+      if (rows.length === 0) return;
+      const target = mem[name] as unknown as Map<string, T>;
+      for (const r of rows) target.set(r.id, r);
+      writeJsonFile(FILE_MAP[name], Array.from(target.values()));
+      restored.push(name);
+      totalRows += rows.length;
+    };
+    loadMap('companies', dbTables.companies);
+    loadMap('employees', dbTables.employees);
+    loadMap('contacts', dbTables.contacts);
+    loadMap('opportunities', dbTables.opportunities);
+    loadMap('activities', dbTables.activities);
+    loadMap('projects', dbTables.projects);
+    loadMap('meetings', dbTables.meetings);
+    loadMap('relationshipPartners', dbTables.relationshipPartners);
+
+    const defaults = defaultCheckpoints();
+    let cpRestored = false;
+    for (const k of Object.keys(defaults) as NexlCollectionName[]) {
+      const incoming = dbTables.checkpoints[k];
+      if (!incoming) continue;
+      const hasInfo = incoming.status !== 'idle' || incoming.rowsStored > 0 || Boolean(incoming.lastSyncedAt) || Boolean(incoming.highWatermarkAt);
+      if (!hasInfo) continue;
+      mem.checkpoints[k] = { ...defaults[k], ...incoming };
+      cpRestored = true;
+    }
+    if (cpRestored) restored.push('checkpoints');
+    try {
+      mem.whoKnowsRowCount = await countNexlWhoKnowsPg(pool);
+    } catch {
+      // ignore if table not ready
+    }
+
+    // 2. One-time fallback/migration from legacy app_nexl_snapshots if normalized tables were empty
     const ready = await ensureNexlSnapshotTablePg(pool);
-    if (!ready) return { restored: [], totalRows: 0 };
+    if (!ready) {
+      refreshCompanyCounts();
+      if (restored.length > 0) {
+        console.info(`[NEXL] Hydrated ${totalRows} record(s) across ${restored.length} PostgreSQL table(s) (${restored.join(', ')}).`);
+      }
+      return { restored, totalRows };
+    }
     const res = await pool.query<{ collection_name: string; payload: unknown; row_count: number }>(
       `SELECT collection_name, payload, row_count FROM public.app_nexl_snapshots`
     );
@@ -491,13 +569,15 @@ export async function hydrateNexlStoreFromDb(pool: Pool | null): Promise<{
       if (name === 'whoKnows') {
         const wk = row.payload as Partial<NexlWhoKnowsState>;
         if (wk && typeof wk === 'object') {
+          const isStalePreFix =
+            wk.lastHttpStatus === 500 && (!wk.lastCheckedAt || wk.lastCheckedAt < '2026-12-27T00:00:00Z');
           const hasDiagnostics = Array.isArray(wk.diagnostics) && wk.diagnostics.length > 0;
           const isNewer = Boolean(wk.lastCheckedAt && wk.lastCheckedAt > (mem.whoKnows.lastCheckedAt ?? ''));
-          if ((mem.whoKnows.diagnostics.length === 0 && hasDiagnostics) || isNewer) {
+          if (!isStalePreFix && ((mem.whoKnows.diagnostics.length === 0 && hasDiagnostics) || isNewer)) {
             mem.whoKnows = {
               ...defaultWhoKnows(),
               ...wk,
-              knownVendorRefs: KNOWN_WHO_KNOWS_REFS,
+              knownVendorRefs: [],
               diagnostics: Array.isArray(wk.diagnostics) ? wk.diagnostics : [],
             };
             writeJsonFile(FILE_MAP.whoKnows, mem.whoKnows);
@@ -519,19 +599,38 @@ export async function hydrateNexlStoreFromDb(pool: Pool | null): Promise<{
       }
     }
 
-    // Backfill PostgreSQL from existing local encrypted store if DB had no snapshot yet
+    // 3. Ensure any records restored from legacy snapshots or local dev cache are backfilled into real PostgreSQL tables
     const allKeys = Object.keys(FILE_MAP) as Array<keyof typeof FILE_MAP>;
     for (const k of allKeys) {
-      if (dbNames.has(k)) continue;
-      if (k === 'checkpoints') {
-        const hasAny = Object.values(mem.checkpoints).some((c) => c.rowsStored > 0 || c.status !== 'idle');
-        if (hasAny) void persistNexlSnapshotPg('checkpoints', mem.checkpoints, 0);
-      } else if (k === 'whoKnows') {
-        if (mem.whoKnows.diagnostics.length > 0) void persistNexlSnapshotPg('whoKnows', mem.whoKnows, mem.whoKnows.diagnostics.length);
-      } else {
-        const m = mem[k] as Map<string, unknown>;
-        if (m.size > 0) {
-          void persistNexlSnapshotPg(k, Array.from(m.values()), m.size);
+      if (k === 'checkpoints' && dbTables.checkpoints && Object.keys(dbTables.checkpoints).length === 0) {
+        for (const cp of Object.values(mem.checkpoints)) {
+          if (cp.status !== 'idle' || cp.rowsStored > 0 || cp.lastSyncedAt) {
+            await upsertNexlCheckpointFullPg(pool, cp).catch(() => {});
+          }
+        }
+      } else if (k === 'companies' && dbTables.companies.length === 0 && mem.companies.size > 0) {
+        await upsertNexlCompaniesBatchPg(pool, Array.from(mem.companies.values())).catch(() => {});
+      } else if (k === 'employees' && dbTables.employees.length === 0 && mem.employees.size > 0) {
+        await upsertNexlEmployeesBatchPg(pool, Array.from(mem.employees.values())).catch(() => {});
+      } else if (k === 'contacts' && dbTables.contacts.length === 0 && mem.contacts.size > 0) {
+        await upsertNexlContactsBatchPg(pool, Array.from(mem.contacts.values())).catch(() => {});
+      } else if (k === 'opportunities' && dbTables.opportunities.length === 0 && mem.opportunities.size > 0) {
+        await upsertNexlOpportunitiesBatchPg(pool, Array.from(mem.opportunities.values())).catch(() => {});
+      } else if (k === 'activities' && dbTables.activities.length === 0 && mem.activities.size > 0) {
+        await upsertNexlActivitiesBatchPg(pool, Array.from(mem.activities.values())).catch(() => {});
+      } else if (k === 'projects' && dbTables.projects.length === 0 && mem.projects.size > 0) {
+        await upsertNexlProjectsBatchPg(pool, Array.from(mem.projects.values())).catch(() => {});
+      } else if (k === 'meetings' && dbTables.meetings.length === 0 && mem.meetings.size > 0) {
+        await upsertNexlMeetingsBatchPg(pool, Array.from(mem.meetings.values())).catch(() => {});
+      } else if (k === 'relationshipPartners' && dbTables.relationshipPartners.length === 0 && mem.relationshipPartners.size > 0) {
+        await upsertNexlRelationshipPartnersBatchPg(pool, Array.from(mem.relationshipPartners.values())).catch(() => {});
+      }
+      if (!isPostgresOnlyMode() && !dbNames.has(k)) {
+        if (k === 'checkpoints') {
+          const hasAny = Object.values(mem.checkpoints).some((c) => c.rowsStored > 0 || c.status !== 'idle');
+          if (hasAny) void persistNexlSnapshotPg('checkpoints', mem.checkpoints, 0);
+        } else if (k === 'whoKnows') {
+          if (mem.whoKnows.diagnostics.length > 0) void persistNexlSnapshotPg('whoKnows', mem.whoKnows, mem.whoKnows.diagnostics.length);
         }
       }
     }
@@ -540,7 +639,7 @@ export async function hydrateNexlStoreFromDb(pool: Pool | null): Promise<{
       refreshCompanyCounts();
       writeJsonFile(FILE_MAP.checkpoints, mem.checkpoints);
       console.info(
-        `[NEXL] Hydrated ${totalRows} record(s) across ${restored.length} collection(s) from PostgreSQL (${restored.join(', ')}).`
+        `[NEXL] Hydrated ${totalRows} record(s) across ${restored.length} PostgreSQL table(s) (${restored.join(', ')}).`
       );
     }
   } catch (err) {
@@ -556,7 +655,6 @@ function saveCollection(name: keyof typeof FILE_MAP): void {
   if (name === 'checkpoints') {
     refreshCompanyCounts();
     writeJsonFile(FILE_MAP.checkpoints, mem.checkpoints);
-    void persistNexlSnapshotPg('checkpoints', mem.checkpoints, 0);
     return;
   }
   if (name === 'whoKnows') {
@@ -566,7 +664,6 @@ function saveCollection(name: keyof typeof FILE_MAP): void {
   }
   const rows = Array.from((mem[name] as Map<string, unknown>).values());
   writeJsonFile(FILE_MAP[name], rows);
-  void persistNexlSnapshotPg(name, rows, rows.length);
 }
 
 function asStr(v: unknown): string | null {
@@ -632,7 +729,7 @@ export function sumCentsByCurrency(opps: NexlOpportunityRecord[]): Array<{
     { currencyCode: string; currencySymbol: string | null; exponent: number; total: bigint; count: number }
   >();
   for (const o of opps) {
-    const code = (o.currencyCode || 'UNKNOWN').toUpperCase();
+    const code = o.currencyCode?.trim() ? o.currencyCode.trim().toUpperCase() : 'No Currency';
     const exp = typeof o.currencyExponent === 'number' && o.currencyExponent >= 0 && o.currencyExponent <= 6 ? o.currencyExponent : 2;
     const b = buckets.get(code) ?? {
       currencyCode: code,
@@ -748,26 +845,11 @@ async function upsertOpportunityPg(pool: Pool, r: NexlOpportunityRecord): Promis
 }
 
 async function persistCheckpointPg(pool: Pool, cp: NexlSyncCheckpoint): Promise<void> {
-  await pool.query(
-    `INSERT INTO public.nexl_sync_checkpoints (
-      entity_name, status, last_page_synced, total_pages, total_entries, rows_stored,
-      last_request_id, last_error, last_synced_at, updated_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, timezone('utc', now()))
-    ON CONFLICT (entity_name) DO UPDATE SET
-      status = EXCLUDED.status,
-      last_page_synced = EXCLUDED.last_page_synced,
-      total_pages = EXCLUDED.total_pages,
-      total_entries = EXCLUDED.total_entries,
-      rows_stored = EXCLUDED.rows_stored,
-      last_request_id = EXCLUDED.last_request_id,
-      last_error = EXCLUDED.last_error,
-      last_synced_at = EXCLUDED.last_synced_at,
-      updated_at = EXCLUDED.updated_at`,
-    [
-      cp.entityName, cp.status, cp.lastPageSynced, cp.totalPages, cp.totalEntries, cp.rowsStored,
-      cp.lastRequestId, cp.lastError, cp.lastSyncedAt,
-    ]
-  );
+  await upsertNexlCheckpointFullPg(pool, cp);
+}
+
+export function setNexlWhoKnowsRowCount(count: number): void {
+  mem.whoKnowsRowCount = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0));
 }
 
 export function getNexlSyncSnapshot() {
@@ -786,6 +868,7 @@ export function getNexlSyncSnapshot() {
       projects: mem.projects.size,
       meetings: mem.meetings.size,
       relationshipPartners: mem.relationshipPartners.size,
+      whoKnows: mem.whoKnowsRowCount,
     },
   };
 }
@@ -804,6 +887,116 @@ export function getNexlCollectionArrays() {
   };
 }
 
+function strOrNull(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  return s || null;
+}
+
+function numOrNull(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() && Number.isFinite(Number(v))) return Number(v);
+  return null;
+}
+
+export async function persistNexlEntityDetailUpdate(
+  pool: Pool | null,
+  entity: NexlDetailEntityType,
+  id: string,
+  fields: Record<string, unknown>,
+  sourceQuery: string | null,
+  enrichedAt: string
+): Promise<{ savedToPg: boolean }> {
+  ensureNexlStoreLoaded();
+  if (entity === 'company') {
+    const rec = mem.companies.get(id);
+    if (rec) {
+      rec.name = strOrNull(fields['info.name'] ?? fields.name) ?? rec.name;
+      rec.domain = strOrNull(fields.domain) ?? rec.domain;
+      rec.website = strOrNull(fields['info.website'] ?? fields.website) ?? rec.website;
+      rec.description = strOrNull(fields['info.description'] ?? fields.description) ?? rec.description;
+      rec.numberOfEmployees =
+        numOrNull(fields['info.numberOfEmployees'] ?? fields.numberOfEmployees) ?? rec.numberOfEmployees;
+      rec.linkedinUrl = strOrNull(fields['info.linkedinUrl'] ?? fields.linkedinUrl) ?? rec.linkedinUrl;
+      rec.openOpportunityCount =
+        numOrNull(fields.openOpportunityCount) ?? rec.openOpportunityCount;
+      rec.lastSeenAt = enrichedAt;
+      if (pool) await upsertNexlCompaniesBatchPg(pool, [rec]);
+    }
+  } else if (entity === 'contact') {
+    const rec = mem.contacts.get(id);
+    if (rec) {
+      rec.displayName = strOrNull(fields['info.displayName'] ?? fields.displayName) ?? rec.displayName;
+      rec.firstName = strOrNull(fields['info.firstName'] ?? fields.firstName) ?? rec.firstName;
+      rec.lastName = strOrNull(fields['info.lastName'] ?? fields.lastName) ?? rec.lastName;
+      rec.jobTitle = strOrNull(fields['info.jobTitle'] ?? fields.jobTitle) ?? rec.jobTitle;
+      rec.department = strOrNull(fields['info.department'] ?? fields.department) ?? rec.department;
+      rec.office = strOrNull(fields['info.office'] ?? fields.office) ?? rec.office;
+      rec.linkedinUrl = strOrNull(fields['info.linkedinUrl'] ?? fields.linkedinUrl) ?? rec.linkedinUrl;
+      rec.primaryEmail = strOrNull(fields.primaryEmail) ?? rec.primaryEmail;
+      if (typeof fields.isKeyContact === 'boolean') rec.isKeyContact = fields.isKeyContact;
+      if (typeof fields.isArchived === 'boolean') rec.isArchived = fields.isArchived;
+      rec.lastSeenAt = enrichedAt;
+      if (pool) await upsertNexlContactsBatchPg(pool, [rec]);
+    }
+  } else if (entity === 'opportunity') {
+    const rec = mem.opportunities.get(id);
+    if (rec) {
+      rec.title = strOrNull(fields.title) ?? rec.title;
+      rec.trackingNumber = strOrNull(fields.trackingNumber) ?? rec.trackingNumber;
+      rec.updatedAt = strOrNull(fields.updatedAt) ?? rec.updatedAt;
+      rec.assignedToTitle = strOrNull(fields['assignedTo.jobTitle']) ?? rec.assignedToTitle;
+      rec.lastSeenAt = enrichedAt;
+      if (pool) await upsertNexlOpportunitiesBatchPg(pool, [rec]);
+    }
+  } else if (entity === 'project') {
+    const rec = mem.projects.get(id);
+    if (rec) {
+      rec.title = strOrNull(fields.title) ?? rec.title;
+      rec.workspaceTypeLabel = strOrNull(fields.workspaceTypeLabel) ?? rec.workspaceTypeLabel;
+      rec.teamMembersCount = numOrNull(fields.teamMembersCount) ?? rec.teamMembersCount;
+      rec.namedMemberCount = numOrNull(fields.namedMemberCount) ?? rec.namedMemberCount;
+      if (typeof fields.firmWide === 'boolean') rec.firmWide = fields.firmWide;
+      if (typeof fields.apiEnabled === 'boolean') rec.apiEnabled = fields.apiEnabled;
+      if (typeof fields.readOnly === 'boolean') rec.readOnly = fields.readOnly;
+      rec.updatedAt = strOrNull(fields.updatedAt) ?? rec.updatedAt;
+      rec.lastSeenAt = enrichedAt;
+      if (pool) await upsertNexlProjectsBatchPg(pool, [rec]);
+    }
+  } else if (entity === 'activity') {
+    const rec = mem.activities.get(id);
+    if (rec) {
+      rec.activityTitle = strOrNull(fields.activityTitle) ?? rec.activityTitle;
+      rec.category = strOrNull(fields.category) ?? rec.category;
+      rec.description = strOrNull(fields.description) ?? rec.description;
+      rec.interactionOn = strOrNull(fields.interactionOn) ?? rec.interactionOn;
+      rec.lastSeenAt = enrichedAt;
+      if (pool) await upsertNexlActivitiesBatchPg(pool, [rec]);
+    }
+  } else if (entity === 'meeting') {
+    const rec = mem.meetings.get(id);
+    if (rec) {
+      rec.title = strOrNull(fields.title) ?? rec.title;
+      rec.displayTitle = strOrNull(fields.displayTitle) ?? rec.displayTitle;
+      rec.startTime = strOrNull(fields.startTime) ?? rec.startTime;
+      rec.endTime = strOrNull(fields.endTime) ?? rec.endTime;
+      if (typeof fields.isCancelled === 'boolean') rec.isCancelled = fields.isCancelled;
+      rec.lastSeenAt = enrichedAt;
+      if (pool) await upsertNexlMeetingsBatchPg(pool, [rec]);
+    }
+  }
+
+  let savedToPg = false;
+  if (pool) {
+    savedToPg = await saveNexlDetailEnrichmentPg(pool, entity, id, {
+      enrichedAt,
+      sourceQuery,
+      fields,
+    });
+  }
+  return { savedToPg };
+}
+
 export function requestCancelNexlSync(): boolean {
   if (!syncStatus.running) return false;
   syncStatus.cancelRequested = true;
@@ -814,11 +1007,11 @@ export async function runNexlWhoKnowsProbe(sampleContactEmail?: string): Promise
   ensureNexlStoreLoaded();
   const diagnostics: NexlDiagnosticProbeResult[] = [];
 
-  // Probe 1: whoKnows baseline (Tests 52/53)
-  const baseRes = await probeNexlWhoKnows();
+  // Probe 1: whoKnows baseline with required connectionCategory: EMPLOYEES
+  const baseRes = await probeNexlWhoKnows('EMPLOYEES');
   diagnostics.push({
     probeId: 'whoknows_baseline',
-    label: 'whoKnows baseline (no contactUid)',
+    label: 'whoKnows(filter: { connectionCategory: EMPLOYEES })',
     ok: baseRes.ok,
     httpStatus: baseRes.httpStatus,
     requestId: baseRes.requestId,
@@ -828,16 +1021,16 @@ export async function runNexlWhoKnowsProbe(sampleContactEmail?: string): Promise
     errorMessage: baseRes.ok ? null : baseRes.errorMessage ?? 'Probe failed',
   });
 
-  // Probe 2: whoKnows with contact email + explicit filter: {}
+  // Probe 2: whoKnows with contact email + required connectionCategory: EMPLOYEES
   const fallbackEmail = Array.from(mem.contacts.values()).find((c) => c.primaryEmail && c.primaryEmail.includes('@'))?.primaryEmail ?? '';
   const targetEmail = (sampleContactEmail ?? '').trim() || fallbackEmail;
   let emailRes: Awaited<ReturnType<typeof probeNexlWhoKnowsWithEmail>> | null = null;
   if (targetEmail && targetEmail.includes('@')) {
-    emailRes = await probeNexlWhoKnowsWithEmail(targetEmail);
+    emailRes = await probeNexlWhoKnowsWithEmail(targetEmail, 'EMPLOYEES');
     const maskedEmail = targetEmail.replace(/(^[^@]{2})[^@]*(@.*)$/, '$1***$2');
     diagnostics.push({
       probeId: 'whoknows_email_filter',
-      label: 'whoKnows(contactUid: email, filter: {})',
+      label: 'whoKnows(contactUid: email, filter: { connectionCategory: EMPLOYEES })',
       ok: emailRes.ok,
       httpStatus: emailRes.httpStatus,
       requestId: emailRes.requestId,
@@ -850,18 +1043,18 @@ export async function runNexlWhoKnowsProbe(sampleContactEmail?: string): Promise
   } else {
     diagnostics.push({
       probeId: 'whoknows_email_filter',
-      label: 'whoKnows(contactUid: email, filter: {})',
+      label: 'whoKnows(contactUid: email, filter: { connectionCategory: EMPLOYEES })',
       ok: false,
       httpStatus: 0,
       requestId: null,
       timestampUtc: new Date().toISOString(),
       sampleCount: null,
       totalEntries: null,
-      errorMessage: 'Provide a sample contact email (or sync contacts first) to test email-based contactUid lookup.',
+      errorMessage: 'Provide a sample contact email (or sync contacts first) to test email-based whoKnows lookup.',
     });
   }
 
-  // Probe 3: companyRelationshipPartners (recommended replacement already in tenant schema)
+  // Probe 3: companyRelationshipPartners (firm-wide partner relationships)
   const relRes = await probeNexlRelationshipPartners();
   diagnostics.push({
     probeId: 'company_relationship_partners',
@@ -891,7 +1084,7 @@ export async function runNexlWhoKnowsProbe(sampleContactEmail?: string): Promise
     lastHttpStatus: chosenWk.httpStatus,
     lastRequestId: chosenWk.requestId,
     lastError: bestWkOk ? null : chosenWk.errorMessage ?? 'Probe failed',
-    knownVendorRefs: KNOWN_WHO_KNOWS_REFS,
+    knownVendorRefs: [],
     diagnostics,
   };
   saveCollection('whoKnows');
@@ -942,11 +1135,15 @@ async function syncOneCollection(params: {
   forceFull: boolean;
   onWarning: (w: string) => void;
 }): Promise<void> {
-  const { collection, pool, resume, forceFull, onWarning } = params;
+  const { collection, resume, forceFull, onWarning } = params;
+  const pool = params.pool ?? getActiveDbPool();
+  if (pool) {
+    await ensureNexlTablesPg(pool).catch(() => false);
+  }
   const cp = mem.checkpoints[collection];
   const hasCompletedLocal =
     !forceFull &&
-    cp.status === 'completed' &&
+    (cp.status === 'completed' || Boolean(cp.highWatermarkAt)) &&
     (mem[collection] as Map<string, unknown>).size > 0;
   const isDeltaRun = hasCompletedLocal;
   const defaultPerPage = collection === 'contacts' || collection === 'meetings' ? 100 : 50;
@@ -965,17 +1162,20 @@ async function syncOneCollection(params: {
   cp.status = 'syncing';
   cp.lastError = null;
   saveCollection('checkpoints');
+  if (pool) await persistCheckpointPg(pool, cp).catch(() => {});
 
   let pagesDoneThisRun = 0;
   const MAX_PAGES_SAFETY = 5000;
 
   while (pagesDoneThisRun < MAX_PAGES_SAFETY) {
     if (syncStatus.cancelRequested) {
-      cp.status = 'partial';
-      cp.lastError = 'Sync paused by user; resume to continue.';
+      cp.status = isDeltaRun ? 'completed' : 'partial';
+      cp.lastError = isDeltaRun ? null : 'Sync paused by user; resume to continue.';
       saveCollection(collection);
       saveCollection('companies');
+      saveCollection('employees');
       saveCollection('checkpoints');
+      if (pool) await persistCheckpointPg(pool, cp).catch(() => {});
       return;
     }
 
@@ -985,6 +1185,9 @@ async function syncOneCollection(params: {
 
     let pageChangedCount = 0;
     let pageAllOlderThanCutoff = true;
+    const dirtyRowIds = new Set<string>();
+    const dirtyCompanyIds = new Set<string>();
+    const dirtyEmployeeIds = new Set<string>();
     const now = new Date().toISOString();
     let res;
     if (collection === 'opportunities') res = await fetchNexlOpportunitiesPage(page, perPage);
@@ -994,9 +1197,22 @@ async function syncOneCollection(params: {
     else if (collection === 'relationshipPartners') res = await fetchNexlRelationshipPartnersPage(page, perPage);
     else res = await fetchNexlMeetingsPage(page, perPage);
 
+    // Check pause IMMEDIATELY after network fetch returns so user never waits for another page
+    if (syncStatus.cancelRequested) {
+      cp.status = isDeltaRun ? 'completed' : 'partial';
+      cp.lastError = isDeltaRun ? null : 'Sync paused by user; resume to continue.';
+      saveCollection(collection);
+      saveCollection('companies');
+      saveCollection('employees');
+      saveCollection('checkpoints');
+      if (pool) await persistCheckpointPg(pool, cp).catch(() => {});
+      return;
+    }
+
     if (!res.ok) {
-      // Auto-step down page size once on page 1 if server dislikes large page
-      if (page === 1 && perPage > 25 && (res.httpStatus === 400 || res.httpStatus === 413 || res.httpStatus === 500)) {
+      const isSchemaError = /field .* doesn't exist|cannot query field|unknown argument/i.test(res.errorMessage ?? '');
+      // Auto-step down page size once on page 1 if server dislikes large page (never on GraphQL schema errors)
+      if (!isSchemaError && page === 1 && perPage > 25 && (res.httpStatus === 400 || res.httpStatus === 413 || res.httpStatus === 500)) {
         perPage = perPage === 100 ? 50 : 25;
         cp.perPage = perPage;
         onWarning(`${collection}: stepped down perPage to ${perPage} after HTTP ${res.httpStatus}.`);
@@ -1035,9 +1251,11 @@ async function syncOneCollection(params: {
       const srcTs = extractRowSourceTs(collection, row);
       const existed = collectionHasId(collection, id);
       const prevTs = existed ? getExistingSourceTs(collection, id) : null;
-      if (!existed || (srcTs && (!prevTs || srcTs > prevTs))) {
+      const isChanged = !existed || (srcTs && (!prevTs || srcTs > prevTs));
+      if (isChanged) {
         pageChangedCount += 1;
         deltaChangedTotal += 1;
+        dirtyRowIds.add(id);
       }
       if (srcTs && (!maxWatermarkSeen || srcTs > maxWatermarkSeen)) {
         maxWatermarkSeen = srcTs;
@@ -1062,9 +1280,11 @@ async function syncOneCollection(params: {
         const companyName = asStr(company?.name);
         const companyDomain = asStr(company?.domain);
         upsertCompanyFromPartial({ id: companyId, name: companyName, domain: companyDomain, now });
-        if (asStr(assignee?.id)) {
-          mem.employees.set(asStr(assignee?.id)!, {
-            id: asStr(assignee?.id)!,
+        if (companyId && (isChanged || !isDeltaRun)) dirtyCompanyIds.add(companyId);
+        const assigneeId = asStr(assignee?.id);
+        if (assigneeId) {
+          mem.employees.set(assigneeId, {
+            id: assigneeId,
             email: asStr(assignee?.email),
             displayName: assigneeName,
             firstName: asStr(assignee?.firstName),
@@ -1074,6 +1294,7 @@ async function syncOneCollection(params: {
             officeName: asStr(assignee?.officeName),
             lastSeenAt: now,
           });
+          if (isChanged || !isDeltaRun) dirtyEmployeeIds.add(assigneeId);
         }
         const rec: NexlOpportunityRecord = {
           id,
@@ -1103,7 +1324,6 @@ async function syncOneCollection(params: {
           lastSeenAt: now,
         };
         mem.opportunities.set(id, rec);
-        if (pool) await upsertOpportunityPg(pool, rec).catch(() => {});
       } else if (collection === 'projects') {
         const owner = asObj(row.primaryOwner);
         const ownerInfo = asObj(owner?.info);
@@ -1147,6 +1367,7 @@ async function syncOneCollection(params: {
             involvedCompanyIds.push(cid);
             if (cname) involvedCompanyNames.push(cname);
             upsertCompanyFromPartial({ id: cid, name: cname, domain: asStr(c?.domain), now });
+            if (isChanged || !isDeltaRun) dirtyCompanyIds.add(cid);
           }
         }
         mem.activities.set(id, {
@@ -1179,7 +1400,11 @@ async function syncOneCollection(params: {
         });
       } else if (collection === 'contacts') {
         const info = asObj(row.info);
-        const compsArr = Array.isArray(row.companies) ? row.companies : [];
+        const compsArr = Array.isArray(row.companies)
+          ? row.companies
+          : row.company && typeof row.company === 'object'
+            ? [row.company]
+            : [];
         const companyIds: string[] = [];
         const companyNames: string[] = [];
         for (const cRaw of compsArr) {
@@ -1201,7 +1426,55 @@ async function syncOneCollection(params: {
               linkedinUrl: asStr(ci?.linkedinUrl),
               now,
             });
+            if (isChanged || !isDeltaRun) dirtyCompanyIds.add(cid);
           }
+        }
+        const typeLabels = new Set<string>();
+        const pushLabel = (val: unknown) => {
+          if (typeof val === 'string') {
+            const s = val.trim();
+            if (
+              s &&
+              s.length <= 80 &&
+              !/^https?:\/\//i.test(s) &&
+              !/^\d{4}-\d{2}-\d{2}/.test(s) &&
+              !(/^[A-Za-z0-9_-]{16,}$/.test(s) && /\d/.test(s) && /[A-Za-z]/.test(s))
+            ) {
+              typeLabels.add(s);
+            }
+          } else if (Array.isArray(val)) {
+            for (const item of val) pushLabel(item);
+          } else if (val && typeof val === 'object') {
+            const o = val as Record<string, unknown>;
+            pushLabel(o.name ?? o.label ?? o.title ?? o.displayName ?? o.value ?? o.category ?? o.type ?? o.slug);
+          }
+        };
+        const candidateKeys = new Set<string>([
+          ...getCachedContactTypeFields(),
+          'contactType',
+          'contactTypes',
+          'type',
+          'types',
+          'category',
+          'categories',
+          'tag',
+          'tags',
+          'list',
+          'lists',
+          'contactList',
+          'contactLists',
+          'segment',
+          'segments',
+          'label',
+          'labels',
+          'group',
+          'groups',
+          'classification',
+          'relationshipType',
+          'relationshipTypes',
+        ]);
+        for (const k of candidateKeys) {
+          if (row[k] !== undefined && row[k] !== null) pushLabel(row[k]);
         }
         mem.contacts.set(id, {
           id,
@@ -1218,17 +1491,22 @@ async function syncOneCollection(params: {
           isKeyContact: row.isKeyContact === true,
           companyIds,
           companyNames,
+          contactTypes: Array.from(typeLabels).sort((a, b) => a.localeCompare(b)),
           sourceCreatedAt: asIso(row.createdAt),
           lastSeenAt: now,
         });
       } else if (collection === 'relationshipPartners') {
         const comp = asObj(row.company);
+        const compInfo = asObj(comp?.info);
         const emp = asObj(row.employee);
         const empInfo = asObj(emp?.info);
         const cid = asStr(comp?.id);
-        const cname = asStr(comp?.name);
+        const cname = asStr(compInfo?.name) ?? asStr(comp?.name);
         const cdomain = asStr(comp?.domain);
-        if (cid) upsertCompanyFromPartial({ id: cid, name: cname, domain: cdomain, now });
+        if (cid) {
+          upsertCompanyFromPartial({ id: cid, name: cname, domain: cdomain, now });
+          if (isChanged || !isDeltaRun) dirtyCompanyIds.add(cid);
+        }
         const totalsObj = asObj(row.interactionsTotal);
         let apiTotal: number | null = null;
         if (totalsObj) {
@@ -1272,6 +1550,7 @@ async function syncOneCollection(params: {
             associatedCompanyIds.push(cid);
             if (cname) associatedCompanyNames.push(cname);
             upsertCompanyFromPartial({ id: cid, name: cname, domain: asStr(c?.domain), now });
+            if (isChanged || !isDeltaRun) dirtyCompanyIds.add(cid);
           }
         }
         mem.meetings.set(id, {
@@ -1307,12 +1586,61 @@ async function syncOneCollection(params: {
     refreshCompanyCounts();
     pagesDoneThisRun += 1;
 
-    // Persist periodically so progress survives restarts
+    // Persist ONLY new/modified delta rows immediately into normalized PostgreSQL tables (survives pause/restart)
+    if (pool && dirtyRowIds.size > 0) {
+      try {
+        if (dirtyCompanyIds.size > 0) {
+          const compRows = Array.from(dirtyCompanyIds)
+            .map((cid) => mem.companies.get(cid))
+            .filter((x): x is NexlCompanyRecord => Boolean(x));
+          await upsertNexlCompaniesBatchPg(pool, compRows);
+        }
+        if (dirtyEmployeeIds.size > 0) {
+          const empRows = Array.from(dirtyEmployeeIds)
+            .map((eid) => mem.employees.get(eid))
+            .filter((x): x is NexlEmployeeRecord => Boolean(x));
+          await upsertNexlEmployeesBatchPg(pool, empRows);
+        }
+        const ids = Array.from(dirtyRowIds);
+        if (collection === 'opportunities') {
+          await upsertNexlOpportunitiesBatchPg(pool, ids.map((i) => mem.opportunities.get(i)!).filter(Boolean));
+        } else if (collection === 'projects') {
+          await upsertNexlProjectsBatchPg(pool, ids.map((i) => mem.projects.get(i)!).filter(Boolean));
+        } else if (collection === 'activities') {
+          await upsertNexlActivitiesBatchPg(pool, ids.map((i) => mem.activities.get(i)!).filter(Boolean));
+        } else if (collection === 'contacts') {
+          await upsertNexlContactsBatchPg(pool, ids.map((i) => mem.contacts.get(i)!).filter(Boolean));
+        } else if (collection === 'meetings') {
+          await upsertNexlMeetingsBatchPg(pool, ids.map((i) => mem.meetings.get(i)!).filter(Boolean));
+        } else if (collection === 'relationshipPartners') {
+          await upsertNexlRelationshipPartnersBatchPg(pool, ids.map((i) => mem.relationshipPartners.get(i)!).filter(Boolean));
+        }
+        await persistCheckpointPg(pool, cp);
+      } catch (err) {
+        const msg = redactAllSecrets((err as Error).message);
+        console.warn(`[nexlStore] PostgreSQL batch upsert failed (${collection} p${page}):`, msg);
+        onWarning(`${collection} p${page} PostgreSQL save error: ${msg}`);
+      }
+    }
+
+    // Persist local encrypted cache periodically (no-op in PostgreSQL-only mode)
     if (pagesDoneThisRun % 10 === 0) {
       saveCollection(collection);
       saveCollection('companies');
+      saveCollection('employees');
+      saveCollection('checkpoints');
+    }
+
+    // Stop cleanly right after saving this page if Pause Sync was clicked mid-flight
+    if (syncStatus.cancelRequested) {
+      cp.status = isDeltaRun ? 'completed' : 'partial';
+      cp.lastError = isDeltaRun ? null : 'Sync paused by user; resume to continue.';
+      saveCollection(collection);
+      saveCollection('companies');
+      saveCollection('employees');
       saveCollection('checkpoints');
       if (pool) await persistCheckpointPg(pool, cp).catch(() => {});
+      return;
     }
 
     // Automatic Delta short-circuits once a full local snapshot exists:
@@ -1334,7 +1662,7 @@ async function syncOneCollection(params: {
       }
     }
 
-    if (entries.length === 0 || (totalPages !== null && page >= totalPages) || entries.length < perPage) {
+    if (entries.length === 0 || (totalPages !== null ? page >= totalPages : entries.length < perPage)) {
       cp.status = 'completed';
       break;
     }
@@ -1378,10 +1706,8 @@ export function startNexlFullSync(params: {
     'activities',
     'contacts',
     'meetings',
+    'relationshipPartners',
   ];
-  if (mem.whoKnows.relationshipPartnersStatus === 'available') {
-    defaultOrder.push('relationshipPartners');
-  }
 
   const order: Array<Exclude<NexlCollectionName, 'companies'>> =
     params.collections && params.collections.length > 0
@@ -1422,10 +1748,15 @@ export function startNexlFullSync(params: {
       mem.checkpoints.companies.rowsStored = mem.companies.size;
       saveCollection('companies');
       saveCollection('checkpoints');
+      const finishPool = params.pool ?? getActiveDbPool();
+      if (finishPool) {
+        await upsertNexlCheckpointFullPg(finishPool, mem.checkpoints.companies).catch(() => {});
+      }
     } catch (err) {
       syncStatus.warnings.push(redactAllSecrets((err as Error).message));
     } finally {
       syncStatus.running = false;
+      syncStatus.cancelRequested = false;
       syncStatus.activeCollection = null;
       syncStatus.finishedAt = new Date().toISOString();
       params.onComplete?.({
@@ -1468,8 +1799,8 @@ export interface NexlDerivedRelationshipRow {
  * Computes a real, non-fabricated Relationship Intelligence index by combining:
  *  - Verified `companyRelationshipPartners` API records (when synced)
  *  - Derived touchpoints from non-cancelled meetings, keyActivities, and opportunities
- *
- * Explicitly excludes email-only traffic until NEXL enables `whoKnows` or `companyRelationshipPartners`.
+ * Uses verified `companyRelationshipPartners` records alongside meetings, keyActivities, and opportunities.
+ * Email-only connection traffic is fetched on demand via `whoKnows` (persisted in `public.nexl_who_knows`).
  */
 export function buildNexlRelationshipIndex(): NexlDerivedRelationshipRow[] {
   ensureNexlStoreLoaded();

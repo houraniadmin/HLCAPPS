@@ -560,28 +560,34 @@ async function startServer() {
           seedSyntheticUserIds.has(r.requesterId) ||
           seedSyntheticUserIds.has(r.responsiblePartnerId) ||
           (r.requesterEmail || '').trim().toLowerCase().endsWith('@hourani-synthetic.ae');
-        const localReqSnap = loadLocalRequestsSnapshot();
         const dbRequests = dbInit.hydrated.requests ?? [];
-        const dbReqIds = new Set(dbRequests.map((r) => r.id));
-        const inMemoryOnly = state.requests.filter(
-          (r) => !dbReqIds.has(r.id) && !isSeededBootReq(r)
-        );
-        const snapOnly = (localReqSnap?.requests ?? []).filter(
-          (r) =>
-            !dbReqIds.has(r.id) &&
-            !isSeededBootReq(r) &&
-            !inMemoryOnly.some((m) => m.id === r.id)
-        );
-        if (dbRequests.length > 0) {
-          state.requests = [...inMemoryOnly, ...snapOnly, ...dbRequests];
+        if (isPostgresOnlyMode()) {
+          // PostgreSQL is strictly authoritative — never resurrect deleted rows from memory or local snapshots
+          state.requests = [...dbRequests];
+          console.info(`[Requests] Hydrated ${dbRequests.length} request(s) strictly from PostgreSQL.`);
         } else {
-          // Do not resurrect old seeded demo intakes if PostgreSQL has been cleared
-          state.requests = [...inMemoryOnly, ...snapOnly];
+          const localReqSnap = loadLocalRequestsSnapshot();
+          const dbReqIds = new Set(dbRequests.map((r) => r.id));
+          const inMemoryOnly = state.requests.filter(
+            (r) => !dbReqIds.has(r.id) && !isSeededBootReq(r)
+          );
+          const snapOnly = (localReqSnap?.requests ?? []).filter(
+            (r) =>
+              !dbReqIds.has(r.id) &&
+              !isSeededBootReq(r) &&
+              !inMemoryOnly.some((m) => m.id === r.id)
+          );
+          if (dbRequests.length > 0) {
+            state.requests = [...inMemoryOnly, ...snapOnly, ...dbRequests];
+          } else {
+            // Do not resurrect old seeded demo intakes if PostgreSQL has been cleared
+            state.requests = [...inMemoryOnly, ...snapOnly];
+          }
+          console.info(
+            `[Requests] Hydrated ${dbRequests.length} request(s) from PostgreSQL (${snapOnly.length} restored from local snapshot, total active: ${state.requests.length}).`
+          );
+          saveLocalRequestsSnapshot(state.requests);
         }
-        console.info(
-          `[Requests] Hydrated ${dbRequests.length} request(s) from PostgreSQL (${snapOnly.length} restored from local snapshot, total active: ${state.requests.length}).`
-        );
-        saveLocalRequestsSnapshot(state.requests);
         for (const r of state.requests) {
           if (!r.requesterEmail) {
             const owner = state.personas.find((u) => u.id === r.requesterId);
@@ -1179,32 +1185,47 @@ async function startServer() {
       cachedAuditVerify = freshAuditVerify;
     }
 
-    if (dbReqs && dbReqs.length > 0) {
-      const dbIds = new Set(dbReqs.map((r) => r.id));
-      const existingMap = new Map(state.requests.map((r) => [r.id, r]));
-      let requestsChanged = dbReqs.length !== state.requests.length;
-      const mergedFromDb = dbReqs.map((dr) => {
-        const prev = existingMap.get(dr.id);
-        if (!dr.requesterEmail) {
-          const owner = state.personas.find((u) => u.id === dr.requesterId);
-          if (owner?.email) dr.requesterEmail = owner.email.toLowerCase();
+    if (dbReqs !== null) {
+      if (isPostgresOnlyMode()) {
+        // PostgreSQL is strictly authoritative — deletions (including 0 remaining rows) reflect immediately
+        const existingMap = new Map(state.requests.map((r) => [r.id, r]));
+        state.requests = dbReqs.map((dr) => {
+          const prev = existingMap.get(dr.id);
+          if (!dr.requesterEmail) {
+            const owner = state.personas.find((u) => u.id === dr.requesterId);
+            if (owner?.email) dr.requesterEmail = owner.email.toLowerCase();
+          }
+          if (prev && prev.updatedAt && dr.updatedAt && prev.updatedAt > dr.updatedAt) {
+            return prev;
+          }
+          return dr;
+        });
+      } else if (dbReqs.length > 0) {
+        const dbIds = new Set(dbReqs.map((r) => r.id));
+        const existingMap = new Map(state.requests.map((r) => [r.id, r]));
+        let requestsChanged = dbReqs.length !== state.requests.length;
+        const mergedFromDb = dbReqs.map((dr) => {
+          const prev = existingMap.get(dr.id);
+          if (!dr.requesterEmail) {
+            const owner = state.personas.find((u) => u.id === dr.requesterId);
+            if (owner?.email) dr.requesterEmail = owner.email.toLowerCase();
+          }
+          if (prev && prev.updatedAt && dr.updatedAt && prev.updatedAt > dr.updatedAt) {
+            return prev;
+          }
+          if (!prev || prev.updatedAt !== dr.updatedAt || prev.state !== dr.state) {
+            requestsChanged = true;
+          }
+          return dr;
+        });
+        const localOnly = state.requests.filter(
+          (r) => !dbIds.has(r.id) && !['req-001', 'req-002', 'req-003', 'req-004', 'req-005'].includes(r.id)
+        );
+        if (localOnly.length > 0) requestsChanged = true;
+        state.requests = [...localOnly, ...mergedFromDb];
+        if (requestsChanged) {
+          saveLocalRequestsSnapshot(state.requests);
         }
-        // Prefer DB payload as authoritative, preserving newer in-memory update if strictly ahead
-        if (prev && prev.updatedAt && dr.updatedAt && prev.updatedAt > dr.updatedAt) {
-          return prev;
-        }
-        if (!prev || prev.updatedAt !== dr.updatedAt || prev.state !== dr.state) {
-          requestsChanged = true;
-        }
-        return dr;
-      });
-      const localOnly = state.requests.filter(
-        (r) => !dbIds.has(r.id) && !['req-001', 'req-002', 'req-003', 'req-004', 'req-005'].includes(r.id)
-      );
-      if (localOnly.length > 0) requestsChanged = true;
-      state.requests = [...localOnly, ...mergedFromDb];
-      if (requestsChanged) {
-        saveLocalRequestsSnapshot(state.requests);
       }
     }
     const mlroAllowed = canUserAccessMlroStore(user, state.delegations, state.personas);
@@ -7492,18 +7513,29 @@ async function startServer() {
       });
       return res.status(403).json({ error: 'Access denied.' });
     }
-    const result = await syncVerifiedBusinessIntelligenceFromPreview({
-      pool: getActiveDbPool(),
-      actorName: user.name,
-    });
-    await recordAudit(req, user, {
-      action: 'ELITE3E_BUSINESS_INTEL_SYNCED',
-      objectType: 'Elite3EBusinessIntelligence',
-      objectId: 'preview-odata',
-      afterValue: `ok=${result.ok} inv=${result.counts.invoicesCommitted} mat=${result.counts.matters} payor=${result.counts.payors} site=${result.counts.sites} addr=${result.counts.addresses} rcpt=${result.counts.receipts} tc=${result.counts.timecards}`,
-      reason: 'Synced verified Elite 3E EDM business intelligence entities (Matter, Payor, Site, Address, RcptMaster, TimeCard, InvMaster).',
-    });
-    res.json(result);
+    try {
+      const result = await syncVerifiedBusinessIntelligenceFromPreview({
+        pool: getActiveDbPool(),
+        actorName: user.name,
+      });
+      await recordAudit(req, user, {
+        action: 'ELITE3E_BUSINESS_INTEL_SYNCED',
+        objectType: 'Elite3EBusinessIntelligence',
+        objectId: 'preview-odata',
+        afterValue: `ok=${result.ok} inv=${result.counts.invoicesCommitted} mat=${result.counts.matters} payor=${result.counts.payors} site=${result.counts.sites} addr=${result.counts.addresses} rcpt=${result.counts.receipts} tc=${result.counts.timecards}`,
+        reason: 'Synced verified Elite 3E EDM business intelligence entities (Matter, Payor, Site, Address, RcptMaster, TimeCard, InvMaster).',
+      }).catch(() => {});
+      return res.json(result);
+    } catch (err) {
+      const msg = redactAllSecrets(err instanceof Error ? err.message : String(err));
+      console.error('[elite3e/intelligence/sync] unexpected error:', msg);
+      return res.status(500).json({
+        ok: false,
+        configured: true,
+        error: msg || 'Elite 3E intelligence sync failed unexpectedly.',
+        warnings: [msg || 'Elite 3E intelligence sync failed unexpectedly.'],
+      });
+    }
   });
 
   app.get('/api/elite3e/intelligence/client-summary', async (req: Request, res: Response) => {
@@ -7772,6 +7804,7 @@ async function startServer() {
     let deletedBridgerDb = 0;
     let dbSaved = false;
 
+    let dbError: string | null = null;
     if (pool) {
       try {
         const found = await pool.query<{ id: string }>(
@@ -7817,8 +7850,16 @@ async function startServer() {
         deletedRequestsDb = rDel.rowCount ?? 0;
         dbSaved = true;
       } catch (err) {
-        console.warn('[purge-seeded] PostgreSQL delete warning:', (err as Error).message);
+        dbError = (err as Error).message;
+        console.warn('[purge-seeded] PostgreSQL delete warning:', dbError);
       }
+    }
+
+    if (isPostgresOnlyMode() && !dbSaved) {
+      return res.status(503).json({
+        error: `Could not delete seeded intakes from PostgreSQL: ${dbError || 'database disconnected'}`,
+        code: 'POSTGRESQL_REQUIRED',
+      });
     }
 
     const purgeSet = new Set([...seedIds, ...matchedMemIds, ...matchedDbIds]);
@@ -7850,7 +7891,16 @@ async function startServer() {
       (e) => !purgeSet.has(e.requestId)
     );
 
+    lastRequestsDbSyncAt = 0;
     saveLocalRequestsSnapshot(state.requests);
+
+    let dbRemainingCount: number | null = null;
+    if (pool && dbSaved) {
+      const cntRes = await pool
+        .query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM public.requests`)
+        .catch(() => null);
+      if (cntRes?.rows[0]) dbRemainingCount = Number(cntRes.rows[0].cnt);
+    }
 
     const remainingPreview = state.requests.slice(0, 10).map((r) => ({
       id: r.id,
@@ -7864,7 +7914,7 @@ async function startServer() {
       action: 'SEEDED_INTAKES_PURGED',
       objectType: 'IntakeRequest',
       objectId: Array.from(purgeSet).join(','),
-      afterValue: `removedMem=${removedRequestsMem} deletedDb=${deletedRequestsDb} wallsRemoved=${removedWallsMem} mlroRemoved=${Math.max(removedMlroMem, deletedMlroDb)} renewalsRemoved=${Math.max(removedRenewalsMem, deletedRenewalsDb)} bridgerRemoved=${deletedBridgerDb} remainingRequests=${state.requests.length}`,
+      afterValue: `removedMem=${removedRequestsMem} deletedDb=${deletedRequestsDb} wallsRemoved=${removedWallsMem} mlroRemoved=${Math.max(removedMlroMem, deletedMlroDb)} renewalsRemoved=${Math.max(removedRenewalsMem, deletedRenewalsDb)} bridgerRemoved=${deletedBridgerDb} remainingRequests=${dbRemainingCount ?? state.requests.length}`,
       reason: 'Deleted old seeded demo intake requests and any intakes associated with removed synthetic users.',
     });
 
@@ -7876,8 +7926,98 @@ async function startServer() {
       removedMlroCases: Math.max(removedMlroMem, deletedMlroDb),
       removedRenewals: Math.max(removedRenewalsMem, deletedRenewalsDb),
       removedBridgerRuns: deletedBridgerDb,
-      remainingRequests: state.requests.length,
+      remainingRequests: dbRemainingCount ?? state.requests.length,
       remainingPreview,
+    });
+  });
+
+  app.post('/api/admin/requests/purge-all', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!userHasAnyRole(actor, ['it_admin', 'general_counsel'])) {
+      return res.status(403).json({
+        error: 'Access denied. Only IT Administrator or General Counsel can delete all intake requests.',
+      });
+    }
+    const pool = getActiveDbPool();
+    let deletedRequestsDb = 0;
+    let deletedWallsDb = 0;
+    let deletedMlroDb = 0;
+    let deletedRenewalsDb = 0;
+    let deletedBridgerDb = 0;
+    let dbSaved = false;
+    let dbError: string | null = null;
+
+    if (pool) {
+      try {
+        const bDel = await pool.query(`DELETE FROM public.bridger_screening_runs`).catch(() => ({ rowCount: 0 }));
+        deletedBridgerDb = bDel.rowCount ?? 0;
+        const dDel = await pool.query(`DELETE FROM public.document_renewal_requests`).catch(() => ({ rowCount: 0 }));
+        deletedRenewalsDb = dDel.rowCount ?? 0;
+        const mDel = await pool.query(`DELETE FROM public.mlro_restricted_cases`).catch(() => ({ rowCount: 0 }));
+        deletedMlroDb = mDel.rowCount ?? 0;
+        await pool.query(`DELETE FROM public.mlro_cases`).catch(() => null);
+        await pool.query(`DELETE FROM public.monitoring_alerts`).catch(() => null);
+        const wDel = await pool.query(`DELETE FROM public.ethical_walls`).catch(() => ({ rowCount: 0 }));
+        deletedWallsDb = wDel.rowCount ?? 0;
+        const rDel = await pool.query(`DELETE FROM public.requests`);
+        deletedRequestsDb = rDel.rowCount ?? 0;
+        dbSaved = true;
+      } catch (err) {
+        dbError = (err as Error).message;
+        console.warn('[purge-all] PostgreSQL delete warning:', dbError);
+      }
+    }
+
+    if (isPostgresOnlyMode() && !dbSaved) {
+      return res.status(503).json({
+        error: `Could not delete all intakes from PostgreSQL: ${dbError || 'database disconnected'}`,
+        code: 'POSTGRESQL_REQUIRED',
+      });
+    }
+
+    const removedMem = state.requests.length;
+    const removedWallsMem = state.ethicalWalls.length;
+    const removedMlroMem = state.mlroCases.length;
+    const removedRenewalsMem = state.documentRenewalRequests.length;
+
+    state.requests = [];
+    state.ethicalWalls = [];
+    state.mlroCases = [];
+    state.documentRenewalRequests = [];
+    state.monitoringAlerts = [];
+    phase567Extra.ocgObligations = [];
+    phase567Extra.periodicReviews = [];
+    phase567Extra.processRuleEvaluations = [];
+
+    lastRequestsDbSyncAt = 0;
+    saveLocalRequestsSnapshot([]);
+
+    let remainingDb = 0;
+    if (pool && dbSaved) {
+      const cntRes = await pool
+        .query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM public.requests`)
+        .catch(() => null);
+      if (cntRes?.rows[0]) remainingDb = Number(cntRes.rows[0].cnt);
+    }
+
+    await recordAudit(req, actor, {
+      action: 'ALL_INTAKES_PURGED',
+      objectType: 'IntakeRequest',
+      objectId: 'ALL',
+      afterValue: `removedMem=${removedMem} deletedDb=${deletedRequestsDb} wallsRemoved=${Math.max(removedWallsMem, deletedWallsDb)} mlroRemoved=${Math.max(removedMlroMem, deletedMlroDb)} renewalsRemoved=${Math.max(removedRenewalsMem, deletedRenewalsDb)} bridgerRemoved=${deletedBridgerDb} remainingDb=${remainingDb}`,
+      reason: 'Administrator deleted all intake requests from PostgreSQL and active state for a fresh reset.',
+    });
+
+    res.json({
+      ok: true,
+      dbSaved,
+      removedRequests: Math.max(removedMem, deletedRequestsDb),
+      removedWalls: Math.max(removedWallsMem, deletedWallsDb),
+      removedMlroCases: Math.max(removedMlroMem, deletedMlroDb),
+      removedRenewals: Math.max(removedRenewalsMem, deletedRenewalsDb),
+      removedBridgerRuns: deletedBridgerDb,
+      remainingRequests: remainingDb,
+      remainingPreview: [],
     });
   });
 
