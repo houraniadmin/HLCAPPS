@@ -24,6 +24,7 @@ import {
   getListingStoreSnapshot,
   mapRawClientToListingRow,
   mapRawEntityToListingRow,
+  resolveClientStatusLabel,
   type Elite3EListingClientRow,
   type Elite3EListingEntityRow,
   type Elite3EListingMeta,
@@ -2895,7 +2896,9 @@ export async function syncFromElite3EODataPreview(params: {
       const resolvedTk = rawTk ? tkprLookup.get(rawTk.toLowerCase()) || rawTk : 'UNKNOWN';
       if (resolvedTk === 'UNKNOWN') clientsMissingTk++;
 
-      const rawStatus = pickRef(r, ['CliStatusType', 'Status', 'ClientStatus', 'StatusType'], 'Active').toLowerCase();
+      const rawStatusStr = pickRef(r, ['CliStatusType', 'Status', 'ClientStatus', 'StatusType'], '');
+      const resolvedStatusText = resolveClientStatusLabel(r, rawStatusStr || null, !/clos|inact/i.test(rawStatusStr));
+      const rawStatus = `${rawStatusStr} ${resolvedStatusText}`.toLowerCase();
       const status: ThreeEClientRecord['status'] = rawStatus.includes('hold')
         ? 'OnHold'
         : rawStatus.includes('pend')

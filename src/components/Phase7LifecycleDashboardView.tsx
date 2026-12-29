@@ -6,7 +6,6 @@ import {
   ChevronRight,
   Clock,
   CreditCard,
-  Database,
   Play,
   RefreshCw,
   Search,
@@ -16,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, BootstrapPayload, formatGstDateTime } from '../lib/api';
+import { UNIFIED_3E_SOURCE_LABEL } from '../lib/unifiedThreeESync';
 import type { AcceptanceTestResult, MonitoringAlert, OcgObligation, PeriodicReviewItem } from '../types/domain';
 import { Elite3EClientIntelStrip } from './Elite3EClientIntelStrip';
 
@@ -191,6 +191,8 @@ interface ThreeEBiOverview {
     mattIndex: number;
     matterNumber: string | null;
     clientIndex: number | null;
+    clientNumber?: string | null;
+    clientName?: string | null;
     displayName: string | null;
     lastWorkDate: string | null;
     daysSinceLastWork: number | null;
@@ -255,8 +257,6 @@ export function Phase7LifecycleDashboardView({
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [syncing3E, setSyncing3E] = useState(false);
-  const [syncingListing, setSyncingListing] = useState(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
 
   // Interactive filter states
@@ -379,87 +379,6 @@ export function Phase7LifecycleDashboardView({
     }
   }
 
-  async function handleSync3E() {
-    setSyncing3E(true);
-    setFeedback(null);
-    try {
-      const res = await apiRequest<{
-        ok: boolean;
-        counts?: {
-          invoicesCommitted: number;
-          matters: number;
-          payors: number;
-          sites?: number;
-          addresses?: number;
-          receipts: number;
-          timecards: number;
-        };
-        warnings?: string[];
-        error?: string;
-      }>('/api/admin/elite3e/intelligence/sync', data.activeUser.id, { method: 'POST' });
-      if (res.ok) {
-        const c = res.counts;
-        const summary = c
-          ? `Synced Elite 3E Preview: ${c.matters} matters, ${c.invoicesCommitted} invoices, ${c.payors} payors, ${c.sites ?? 0} sites, ${c.addresses ?? 0} addresses, ${c.receipts} receipts, ${c.timecards} timecards.`
-          : 'Elite 3E business intelligence synced.';
-        const warnSuffix = res.warnings?.length ? ` Warnings: ${res.warnings.join(' · ')}` : '';
-        setFeedback({
-          type: 'ok',
-          msg: `${summary}${warnSuffix}`,
-        });
-      } else {
-        setFeedback({
-          type: 'err',
-          msg: res.warnings?.join(' · ') || res.error || 'Elite 3E sync completed with warnings.',
-        });
-      }
-      await loadAll(false);
-    } catch (e) {
-      setFeedback({ type: 'err', msg: (e as Error).message || 'Elite 3E sync failed.' });
-    } finally {
-      setSyncing3E(false);
-    }
-  }
-
-  async function handleSyncListing(mode: 'delta' | 'full') {
-    setSyncingListing(true);
-    setFeedback(null);
-    try {
-      const res = await apiRequest<{
-        ok: boolean;
-        dbSaved?: boolean;
-        counts?: {
-          clients: number;
-          persons: number;
-          organizations: number;
-        };
-        warnings?: string[];
-        error?: string;
-      }>('/api/admin/elite3e/listing-sync', data.activeUser.id, {
-        method: 'POST',
-        body: JSON.stringify({ mode }),
-      });
-      if (res.ok) {
-        const c = res.counts;
-        const summary = c
-          ? `Synced 3E Client Listing (${mode}): ${c.clients} clients, ${c.persons} persons, ${c.organizations} orgs.`
-          : `Synced 3E Client Listing (${mode}).`;
-        const warnSuffix = res.warnings?.length ? ` Warnings: ${res.warnings.join(' · ')}` : '';
-        setFeedback({ type: 'ok', msg: `${summary}${warnSuffix}` });
-      } else {
-        setFeedback({
-          type: 'err',
-          msg: res.warnings?.join(' · ') || res.error || 'Elite 3E client listing sync failed.',
-        });
-      }
-      await loadAll(false);
-    } catch (e) {
-      setFeedback({ type: 'err', msg: (e as Error).message || 'Elite 3E client listing sync failed.' });
-    } finally {
-      setSyncingListing(false);
-    }
-  }
-
   async function handleScreenBridger() {
     setScreeningBridger(true);
     setFeedback(null);
@@ -569,11 +488,19 @@ export function Phase7LifecycleDashboardView({
       if (!q) return true;
       return (
         (m.matterNumber ?? '').toLowerCase().includes(q) ||
-        (m.displayName ?? '').toLowerCase().includes(q)
+        (m.displayName ?? '').toLowerCase().includes(q) ||
+        (m.clientName ?? '').toLowerCase().includes(q) ||
+        (m.clientNumber ?? '').toLowerCase().includes(q)
       );
     });
     if (dormantSort === 'inactive') {
-      out.sort((a, b) => (b.daysSinceLastWork ?? 999999) - (a.daysSinceLastWork ?? 999999));
+      out.sort((a, b) => {
+        const aHas = a.lastWorkDate !== null;
+        const bHas = b.lastWorkDate !== null;
+        if (aHas !== bHas) return aHas ? -1 : 1;
+        if (aHas && bHas) return (b.daysSinceLastWork ?? 0) - (a.daysSinceLastWork ?? 0);
+        return (a.matterNumber ?? '').localeCompare(b.matterNumber ?? '');
+      });
     } else {
       out.sort((a, b) => (a.matterNumber ?? '').localeCompare(b.matterNumber ?? ''));
     }
@@ -684,18 +611,9 @@ export function Phase7LifecycleDashboardView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {overview?.canSyncThreeE && (
-            <button
-              type="button"
-              disabled={syncing3E || !overview.threeEPreviewConfigured}
-              onClick={() => void handleSync3E()}
-              className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded flex items-center gap-1.5 hover:bg-[#162b47] disabled:opacity-50"
-              title={!overview.threeEPreviewConfigured ? 'Configure Elite 3E Preview credentials in server secrets first.' : 'Fetch fresh Matters, Payors, Invoices, Receipts & TimeCards from Elite 3E Preview.'}
-            >
-              <Database className={`w-3.5 h-3.5 ${syncing3E ? 'animate-spin' : ''}`} />
-              <span>{syncing3E ? 'Syncing 3E…' : 'Sync Elite 3E Data'}</span>
-            </button>
-          )}
+          <span className="hidden sm:inline text-[11px] text-slate-500 dark:text-slate-400">
+            {UNIFIED_3E_SOURCE_LABEL}
+          </span>
           <button
             type="button"
             disabled={refreshing}
@@ -865,33 +783,15 @@ export function Phase7LifecycleDashboardView({
                   <span className="text-[10px] font-mono text-slate-500">
                     {threeEListing?.lastSyncedAt ? `Synced ${formatGstDateTime(threeEListing.lastSyncedAt)}` : 'Not synced'}
                   </span>
-                  {overview?.canSyncThreeE && (
-                    <button
-                      type="button"
-                      disabled={syncingListing || !overview.threeEPreviewConfigured}
-                      onClick={() => void handleSyncListing(threeEListing?.hasData ? 'delta' : 'full')}
-                      className="px-2 py-1 text-[11px] font-medium border border-[#1E3A5F] text-[#1E3A5F] dark:border-sky-500 dark:text-sky-300 rounded flex items-center gap-1 hover:bg-sky-50 dark:hover:bg-sky-950/30 disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3 h-3 ${syncingListing ? 'animate-spin' : ''}`} />
-                      <span>{syncingListing ? 'Syncing…' : threeEListing?.hasData ? 'Sync Delta' : 'Sync Clients'}</span>
-                    </button>
-                  )}
-                  {overview?.canSyncThreeE && threeEListing?.hasData && (
-                    <button
-                      type="button"
-                      disabled={syncingListing || !overview.threeEPreviewConfigured}
-                      onClick={() => void handleSyncListing('full')}
-                      className="px-2 py-1 text-[11px] border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 rounded hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
-                    >
-                      Full
-                    </button>
-                  )}
                 </div>
               </div>
 
               {!threeEListing?.hasData ? (
                 <div className="py-6 text-center text-slate-500 space-y-2">
-                  <div>No Elite 3E Client Listing synced yet. Sync Client Listing to populate live Trade License/EID expiry &amp; PEP risk counts.</div>
+                  <div>
+                    No Elite 3E Client Listing synced yet. Run Full or Delta Sync under{' '}
+                    <strong>Parties &amp; Ethical Walls → Elite 3E Read/Sync Adapter</strong> to populate live Trade License/EID expiry &amp; PEP risk counts.
+                  </div>
                 </div>
               ) : (
                 <>
@@ -1045,9 +945,7 @@ export function Phase7LifecycleDashboardView({
             <div className="p-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-center space-y-2">
               <div className="font-semibold text-slate-900 dark:text-slate-100">No Elite 3E business intelligence synced yet</div>
               <p className="text-slate-500">
-                {overview?.canSyncThreeE
-                  ? 'Click "Sync Elite 3E Data" above to fetch live Matters, Payors, Unpaid Invoices, Receipts, and TimeCards from Elite 3E Preview.'
-                  : 'Ask an IT Administrator, Compliance MLRO, or General Counsel to run the Elite 3E data sync.'}
+                Run Full or Delta Sync under <strong>Parties &amp; Ethical Walls → Elite 3E Read/Sync Adapter</strong> to populate Matters, Payors, Unpaid Invoices, Receipts, and TimeCards.
               </p>
             </div>
           ) : (
@@ -1084,7 +982,7 @@ export function Phase7LifecycleDashboardView({
                   {bi.unpaidByCurrency.length === 0 ? (
                     <div className="py-4 text-slate-500">
                       {bi.counts.invoices === 0
-                        ? 'No invoices or AR rows available yet — run Master 3E Sync (or click "Sync Elite 3E Data" above) to load unpaid balances and aging risk.'
+                        ? 'No invoices or AR rows available yet — run Full or Delta Sync under Parties & Ethical Walls → Elite 3E Read/Sync Adapter to load unpaid balances and aging risk.'
                         : 'No unpaid balances across synced records.'}
                     </div>
                   ) : (
@@ -1165,9 +1063,9 @@ export function Phase7LifecycleDashboardView({
                 {filteredTpp.length === 0 ? (
                   <div className="py-4 text-center text-slate-500">
                     {bi.invoiceSource === 'master_ar_billing'
-                      ? 'Master 3E Sync AR/Billing rows do not include Payor (DefPayor) links. Run "Sync Elite 3E Data" above once to add InvMaster + Payor joins for third-party payor flags.'
+                      ? 'Master 3E Sync AR/Billing rows do not include Payor (DefPayor) links. Run Full or Delta Sync under Parties & Ethical Walls → Elite 3E Read/Sync Adapter to refresh InvMaster + Payor joins.'
                       : bi.counts.invoices === 0
-                        ? 'No InvMaster invoices synced yet — click "Sync Elite 3E Data" above to evaluate third-party payor flags.'
+                        ? 'No InvMaster invoices synced yet — run Full or Delta Sync under Parties & Ethical Walls → Elite 3E Read/Sync Adapter to evaluate third-party payor flags.'
                         : 'No third-party payor flags match the current filter.'}
                   </div>
                 ) : (
@@ -1228,8 +1126,8 @@ export function Phase7LifecycleDashboardView({
                       <input
                         value={dormantQuery}
                         onChange={(e) => setDormantQuery(e.target.value)}
-                        placeholder="Search matter…"
-                        className="px-2 py-1 text-[11px] border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-slate-950 w-32"
+                        placeholder="Search matter or client…"
+                        className="px-2 py-1 text-[11px] border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-slate-950 w-40"
                       />
                     </div>
                   </div>
@@ -1241,6 +1139,7 @@ export function Phase7LifecycleDashboardView({
                         <thead className="sticky top-0 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-left text-slate-500">
                           <tr>
                             <th className="py-1.5 px-2">Matter</th>
+                            <th className="py-1.5 px-2">Client</th>
                             <th className="py-1.5 px-2">Last Work</th>
                             <th className="py-1.5 px-2 text-right">Inactive</th>
                           </tr>
@@ -1250,9 +1149,25 @@ export function Phase7LifecycleDashboardView({
                             <tr key={m.mattIndex}>
                               <td className="py-1.5 px-2">
                                 <div className="font-mono font-medium">{m.matterNumber || `#${m.mattIndex}`}</div>
-                                {m.displayName && <div className="text-[10px] text-slate-500 truncate max-w-[200px]">{m.displayName}</div>}
+                                {m.displayName && <div className="text-[10px] text-slate-500 truncate max-w-[180px]">{m.displayName}</div>}
                               </td>
-                              <td className="py-1.5 px-2 font-mono text-[10px] text-slate-500">{m.lastWorkDate || 'No entries'}</td>
+                              <td className="py-1.5 px-2">
+                                {m.clientName ? (
+                                  <>
+                                    <div className="text-slate-900 dark:text-slate-100 truncate max-w-[180px]">{m.clientName}</div>
+                                    {m.clientNumber && (
+                                      <div className="font-mono text-[10px] text-slate-500">#{m.clientNumber}</div>
+                                    )}
+                                  </>
+                                ) : m.clientNumber ? (
+                                  <div className="font-mono text-[10px] text-slate-500">#{m.clientNumber}</div>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
+                              </td>
+                              <td className="py-1.5 px-2 font-mono text-[10px] text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                                {m.lastWorkDate ? m.lastWorkDate.slice(0, 10) : 'No entries'}
+                              </td>
                               <td className="py-1.5 px-2 text-right font-mono text-amber-700 dark:text-amber-400">
                                 {m.daysSinceLastWork !== null ? `${m.daysSinceLastWork}d` : '—'}
                               </td>
@@ -1355,7 +1270,7 @@ export function Phase7LifecycleDashboardView({
                     !overview.bridgerConfigured
                       ? 'Configure Bridger SOAP credentials in server environment first.'
                       : !threeEListing?.hasData
-                        ? 'Sync Elite 3E Client Listing first.'
+                        ? 'Run Full or Delta Sync under Parties & Ethical Walls → Elite 3E Read/Sync Adapter first.'
                         : !overview.canScreenBridger
                           ? 'Your role cannot initiate Bridger monitoring runs.'
                           : 'Screen selected Elite 3E clients against live Bridger SOAP.'
@@ -1949,7 +1864,8 @@ export function Phase7LifecycleDashboardView({
               {effectiveClosureSource === 'three_e' ? (
                 (overview.threeEMatters?.length ?? 0) === 0 ? (
                   <div className="py-4 text-slate-500">
-                    No Elite 3E matters synced yet. Click <strong>Sync Elite 3E Data</strong> above to load matters for closure.
+                    No Elite 3E matters synced yet. Run Full or Delta Sync under{' '}
+                    <strong>Parties &amp; Ethical Walls → Elite 3E Read/Sync Adapter</strong> to load matters for closure.
                   </div>
                 ) : (
                   <div className="space-y-2.5">

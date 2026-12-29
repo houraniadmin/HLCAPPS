@@ -12,6 +12,7 @@ import {
   Activity,
 } from 'lucide-react';
 import { apiRequest, formatGstDateTime } from '../lib/api';
+import { UNIFIED_3E_SOURCE_LABEL } from '../lib/unifiedThreeESync';
 
 interface PilotCaseResult {
   id: string;
@@ -297,36 +298,6 @@ export function Elite3EPilotGovernancePanel({ activeUserId }: Elite3EPilotGovern
       a.remove();
       URL.revokeObjectURL(url);
       setFeedback({ type: 'success', message: `Exported sanitized ${exportFormat.toUpperCase()} readiness evidence bundle.` });
-    } catch (err) {
-      setFeedback({ type: 'error', message: (err as Error).message });
-    } finally {
-      setBusyAction(null);
-    }
-  }
-
-  async function syncBusinessIntelligence() {
-    setBusyAction('intel_sync');
-    setFeedback(null);
-    try {
-      const res = await apiRequest<{
-        ok: boolean;
-        configured: boolean;
-        warnings: string[];
-        counts: { invoicesCommitted: number; matters: number; payors: number; sites: number; addresses: number; receipts: number; timecards: number };
-        timecardEntityUsed: string | null;
-      }>('/api/admin/elite3e/intelligence/sync', activeUserId, { method: 'POST' });
-      if (!res.configured) {
-        setFeedback({
-          type: 'info',
-          message: 'Elite 3E Preview OAuth secret is not configured yet. Once configured, this sync populates InvMaster, Matter, Payor, Site, Address, RcptMaster, and TimeCard.',
-        });
-      } else {
-        setFeedback({
-          type: res.ok ? 'success' : 'error',
-          message: `Synced verified 3E entities: ${res.counts.invoicesCommitted} invoices, ${res.counts.matters} matters, ${res.counts.payors} payors, ${res.counts.sites} sites, ${res.counts.addresses} addresses, ${res.counts.receipts} receipts, ${res.counts.timecards} timecards${res.timecardEntityUsed ? ` (${res.timecardEntityUsed})` : ''}.`,
-        });
-      }
-      await loadStatus();
     } catch (err) {
       setFeedback({ type: 'error', message: (err as Error).message });
     } finally {
@@ -742,18 +713,12 @@ export function Elite3EPilotGovernancePanel({ activeUserId }: Elite3EPilotGovern
               <span>4 · Verified 3E Business Intelligence Sync (Intake, AML, Dossiers, Conflicts &amp; Activity)</span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Populates <span className="font-mono">Matter</span>, <span className="font-mono">Payor</span>, <span className="font-mono">Site</span>, <span className="font-mono">Address</span>, <span className="font-mono">RcptMaster</span>, <span className="font-mono">TimeCard/Timecard</span>, and <span className="font-mono">InvMaster</span> joins for credit-hold gating, third-party payor AML flags, dossier addresses, shared-affiliation conflict checks, and active working fee-earner visibility.
+              Populates <span className="font-mono">Matter</span>, <span className="font-mono">Payor</span>, <span className="font-mono">Site</span>, <span className="font-mono">Address</span>, <span className="font-mono">RcptMaster</span>, <span className="font-mono">TimeCard/Timecard</span>, and <span className="font-mono">InvMaster</span> joins for credit-hold gating, third-party payor AML flags, dossier addresses, shared-affiliation conflict checks, and active working fee-earner visibility. {UNIFIED_3E_SOURCE_LABEL}.
             </p>
           </div>
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={syncBusinessIntelligence}
-            className="px-3.5 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'intel_sync' ? 'animate-spin' : ''}`} />
-            <span>{busyAction === 'intel_sync' ? 'Syncing Entities…' : 'Sync Verified 3E Intelligence'}</span>
-          </button>
+          <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded px-2.5 py-1 whitespace-nowrap">
+            Run Full or Delta Sync in Parties &amp; Ethical Walls
+          </span>
         </div>
 
         {intelOverview && (

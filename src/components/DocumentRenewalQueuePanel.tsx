@@ -24,6 +24,7 @@ import {
   formatGstDateTime,
 } from '../lib/api';
 import { Elite3EClientIntelStrip } from './Elite3EClientIntelStrip';
+import { UNIFIED_3E_SOURCE_LABEL } from '../lib/unifiedThreeESync';
 import { userHasAnyRole, userHasRole } from '../lib/roles';
 import type {
   DocumentRenewalRequest,
@@ -341,17 +342,6 @@ export function DocumentRenewalQueuePanel({
     'it_admin',
   ]);
   const isEa = userHasRole(data.activeUser, 'executive_assistant');
-  const canSync3E = userHasAnyRole(data.activeUser, [
-    'it_admin',
-    'compliance_mlro',
-    'general_counsel',
-    'finance',
-    'conflicts_analyst',
-    'conflicts_counsel',
-    'kyc_analyst',
-    'responsible_partner',
-  ]);
-  const [syncing3E, setSyncing3E] = useState(false);
 
   // Top mode: directory (All Clients / Person / Organization) vs EA Upload Queue
   const [surface, setSurface] = useState<'directory' | 'ea_queue'>('directory');
@@ -840,43 +830,6 @@ export function DocumentRenewalQueuePanel({
     }
   };
 
-  const handleSync3EClients = async () => {
-    setSyncing3E(true);
-    setFeedback(null);
-    try {
-      const res = await apiRequest<{
-        ok?: boolean;
-        protocolUsed?: string | null;
-        dbSaved?: boolean;
-        counts?: {
-          clients: number;
-          persons: number;
-          organizations: number;
-          skippedClients?: number;
-          skippedPersons?: number;
-          skippedOrganizations?: number;
-        };
-        warnings?: string[];
-        error?: string;
-      }>('/api/admin/elite3e/listing-sync', data.activeUser.id, {
-        method: 'POST',
-        body: JSON.stringify({ mode: 'full' }),
-      });
-      const warnSuffix =
-        res.warnings && res.warnings.length > 0 ? ` (${res.warnings[0]})` : '';
-      setFeedback({
-        type: 'success',
-        msg: `Synced ${(res.counts?.clients ?? 0).toLocaleString()} client(s), ${(res.counts?.persons ?? 0).toLocaleString()} person(s), and ${(res.counts?.organizations ?? 0).toLocaleString()} organization(s) via ${(res.protocolUsed ?? 'odata').toUpperCase()}. Persisted locally${res.dbSaved ? ' and to PostgreSQL' : ''}.${warnSuffix}`,
-      });
-      await Promise.all([loadDirectory(), loadOverview()]);
-      onRefresh();
-    } catch (e) {
-      setFeedback({ type: 'error', msg: (e as Error).message });
-    } finally {
-      setSyncing3E(false);
-    }
-  };
-
   const userNameById = (id?: string) =>
     id ? data.personas.find((u) => u.id === id)?.name ?? id : 'Unassigned';
 
@@ -999,21 +952,14 @@ export function DocumentRenewalQueuePanel({
         </div>
 
         <div className="flex items-center gap-2">
-          {directory?.syncedAtUtc && (
-            <span className="hidden md:inline text-[11px] text-stone-500 dark:text-slate-400">
+          {directory?.syncedAtUtc ? (
+            <span className="hidden md:inline text-[11px] text-stone-500 dark:text-slate-400" title={UNIFIED_3E_SOURCE_LABEL}>
               3E synced {formatGstDateTime(directory.syncedAtUtc)}
             </span>
-          )}
-          {canSync3E && (
-            <button
-              type="button"
-              disabled={syncing3E}
-              onClick={() => void handleSync3EClients()}
-              className="px-3 py-1.5 rounded-md text-xs font-medium border border-stone-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-stone-700 dark:text-slate-200 hover:bg-stone-50 dark:hover:bg-slate-800 disabled:opacity-50 inline-flex items-center gap-1.5"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncing3E ? 'animate-spin' : ''}`} />
-              {syncing3E ? 'Syncing 3E…' : 'Sync 3E'}
-            </button>
+          ) : (
+            <span className="hidden md:inline text-[11px] text-stone-500 dark:text-slate-400">
+              {UNIFIED_3E_SOURCE_LABEL}
+            </span>
           )}
           <button
             type="button"
@@ -1039,21 +985,10 @@ export function DocumentRenewalQueuePanel({
                 </div>
                 <div className="text-[11px] text-amber-900/90 dark:text-amber-300/90">
                   {directory.elite3ePreviewReady
-                    ? 'Showing intake requests and canonical party records only. Run a Full 3E Sync now to load all Elite 3E clients and save them persistently to PostgreSQL.'
-                    : `${directory.elite3ePreviewReason || 'Elite 3E OData connection is not configured in this environment.'} Showing intake requests and canonical party records only. Configure Elite 3E under Audit, Security & Monitoring → Elite 3E Management, then run a Full 3E Sync.`}
+                    ? 'Showing intake requests and canonical party records only. Run Full or Delta Sync under Parties & Ethical Walls → Elite 3E Read/Sync Adapter to load all Elite 3E clients and save them persistently to PostgreSQL.'
+                    : `${directory.elite3ePreviewReason || 'Elite 3E OData connection is not configured in this environment.'} Showing intake requests and canonical party records only. Configure Elite 3E under Audit, Security & Monitoring → Elite 3E Management, then run Full or Delta Sync under Parties & Ethical Walls → Elite 3E Read/Sync Adapter.`}
                 </div>
               </div>
-              {canSync3E && (
-                <button
-                  type="button"
-                  disabled={syncing3E}
-                  onClick={() => void handleSync3EClients()}
-                  className="px-3 py-1.5 rounded bg-stone-900 text-white text-xs font-medium hover:bg-stone-800 disabled:opacity-50 inline-flex items-center gap-1.5 shrink-0 dark:bg-amber-600 dark:hover:bg-amber-500"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${syncing3E ? 'animate-spin' : ''}`} />
-                  {syncing3E ? 'Syncing…' : directory.elite3ePreviewReady ? 'Sync 3E Clients Now' : 'Retry Sync Check'}
-                </button>
-              )}
             </div>
           )}
 

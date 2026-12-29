@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { apiRequest, BootstrapPayload, formatGstDateTime, getAuthHeaders } from '../lib/api';
+import { UNIFIED_3E_SOURCE_LABEL } from '../lib/unifiedThreeESync';
 import { userHasAnyRole } from '../lib/roles';
 import type {
   HitDisposition,
@@ -106,7 +107,6 @@ export function ConflictsWorkbenchTab({
     }>
   >([]);
   const [affLoading, setAffLoading] = useState(false);
-  const [affSyncing, setAffSyncing] = useState(false);
   const [affChecked, setAffChecked] = useState(false);
   const [affError, setAffError] = useState<string | null>(null);
   const [affMeta, setAffMeta] = useState<{
@@ -116,7 +116,6 @@ export function ConflictsWorkbenchTab({
     resolvedClient?: { clientIndex: number | null; clientNumber: string | null; entityNo: number | null; name: string | null } | null;
     checkedIdentifiersCount?: number;
   } | null>(null);
-  const canSyncIntel = userHasAnyRole(data.activeUser, ['it_admin', 'compliance_mlro', 'general_counsel']);
 
   useEffect(() => {
     setAffiliations([]);
@@ -168,30 +167,6 @@ export function ConflictsWorkbenchTab({
       setAffChecked(true);
     } finally {
       setAffLoading(false);
-    }
-  }
-
-  async function syncAndRecheck3EAffiliations() {
-    setAffSyncing(true);
-    setAffError(null);
-    try {
-      const syncRes = await apiRequest<{
-        ok: boolean;
-        configured: boolean;
-        warnings: string[];
-      }>('/api/admin/elite3e/intelligence/sync', data.activeUser.id, { method: 'POST' });
-      if (!syncRes.configured) {
-        setAffError(syncRes.warnings?.[0] || 'Elite 3E Preview OAuth credentials are not configured in server secrets.');
-        return;
-      }
-      if (!syncRes.ok && syncRes.warnings?.length) {
-        setAffError(syncRes.warnings.join(' · '));
-      }
-      await check3EAffiliations();
-    } catch (err) {
-      setAffError((err as Error).message || 'Could not sync verified 3E Business Intelligence entities.');
-    } finally {
-      setAffSyncing(false);
     }
   }
 
@@ -1100,16 +1075,10 @@ export function ConflictsWorkbenchTab({
                   {affMeta.intelStats.lastSyncedAt ? ` · Last sync ${formatGstDateTime(affMeta.intelStats.lastSyncedAt)}` : ''}
                 </div>
               )}
-              {affMeta.status === 'not_synced' && canSyncIntel && (
-                <button
-                  type="button"
-                  disabled={affSyncing || affLoading}
-                  onClick={syncAndRecheck3EAffiliations}
-                  className="px-2.5 py-1 text-[11px] font-medium bg-[#1E3A5F] text-white rounded hover:bg-[#162b47] disabled:opacity-60 inline-flex items-center gap-1.5"
-                >
-                  <RefreshCw className={`w-3 h-3 ${affSyncing ? 'animate-spin' : ''}`} />
-                  <span>{affSyncing ? 'Syncing 3E Entities…' : 'Sync Verified 3E Entities Now'}</span>
-                </button>
+              {affMeta.status === 'not_synced' && (
+                <div className="text-[11px] font-medium text-amber-900 dark:text-amber-200">
+                  Run Full or Delta Sync under <strong>Parties &amp; Ethical Walls → Elite 3E Read/Sync Adapter</strong> ({UNIFIED_3E_SOURCE_LABEL}).
+                </div>
               )}
             </div>
           )}

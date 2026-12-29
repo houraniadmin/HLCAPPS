@@ -1157,9 +1157,11 @@ async function startServer() {
   app.get('/api/bootstrap', async (req: Request, res: Response) => {
     const user = getActiveUser(req);
     const dbStatusForSync = getDbStatus();
-    const onlySeedPresent = state.requests.every((r) =>
-      ['req-001', 'req-002', 'req-003', 'req-004', 'req-005'].includes(r.id)
-    );
+    const onlySeedPresent =
+      state.requests.length > 0 &&
+      state.requests.every((r) =>
+        ['req-001', 'req-002', 'req-003', 'req-004', 'req-005'].includes(r.id)
+      );
     const nowMs = Date.now();
     const shouldSyncRequests =
       dbStatusForSync.connected && (onlySeedPresent || nowMs - lastRequestsDbSyncAt > 15_000);
@@ -1225,6 +1227,16 @@ async function startServer() {
         state.requests = [...localOnly, ...mergedFromDb];
         if (requestsChanged) {
           saveLocalRequestsSnapshot(state.requests);
+        }
+      } else if (dbReqs.length === 0) {
+        // PostgreSQL is connected and empty: never keep leftover seeded demo rows in memory
+        const beforeLen = state.requests.length;
+        state.requests = state.requests.filter(
+          (r) => !['req-001', 'req-002', 'req-003', 'req-004', 'req-005'].includes(r.id)
+        );
+        if (state.requests.length !== beforeLen) {
+          saveLocalRequestsSnapshot(state.requests);
+          saveLocalTable('requests', state.requests);
         }
       }
     }
@@ -6191,6 +6203,28 @@ async function startServer() {
       correlationId: string;
       syncedAtUtc: string;
     };
+    linkedTables?: {
+      listing: {
+        ok: boolean;
+        clients: number;
+        persons: number;
+        organizations: number;
+        dbSaved: boolean;
+        error?: string;
+      };
+      businessIntel: {
+        ok: boolean;
+        invoicesCommitted: number;
+        matters: number;
+        payors: number;
+        sites: number;
+        addresses: number;
+        receipts: number;
+        timecards: number;
+        timecardEntityUsed?: string | null;
+        error?: string;
+      };
+    };
     job: IntegrationJob;
   }
 
@@ -6207,6 +6241,7 @@ async function startServer() {
 
   const threeESyncStatus: {
     running: boolean;
+    stage: 'catalog' | 'linked_tables' | 'completed' | null;
     syncType: 'full' | 'delta' | null;
     correlationId: string | null;
     startedAt: string | null;
@@ -6216,6 +6251,7 @@ async function startServer() {
     lastResult: ThreeESyncSummaryPayload | null;
   } = {
     running: false,
+    stage: null,
     syncType: null,
     correlationId: null,
     startedAt: null,
@@ -6249,6 +6285,7 @@ async function startServer() {
       mode === 'full' || !priorLocalMeta.hasLocalSnapshot ? 'full' : 'delta';
 
     threeESyncStatus.syncType = effectiveSyncType;
+    threeESyncStatus.stage = 'catalog';
 
     if (!useLiveODataPreview) {
       const heldError =
@@ -6480,12 +6517,109 @@ async function startServer() {
       );
     }
 
+    // Orchestrate linked local Elite 3E tables (Client Listing KYC/PEP + Billing & Activity BI)
+    // in parallel with isolated error handling so one failing entity never blocks the other stores.
+    threeESyncStatus.stage = 'linked_tables';
+    const combinedWarnings: string[] = [...(syncResponse.warnings ?? [])];
+    let linkedTables: ThreeESyncSummaryPayload['linkedTables'];
+
+    if (useLiveODataPreview) {
+      const activePool = getActiveDbPool();
+      const [listingOutcome, biOutcome] = await Promise.all([
+        (async (): Promise<NonNullable<ThreeESyncSummaryPayload['linkedTables']>['listing']> => {
+          try {
+            const listingRes = await syncElite3EListingFromPreview({
+              mode: effectiveSyncType,
+              existingMeta: getListingMeta(),
+              actorName: user.name,
+            });
+            if (!listingRes.ok) {
+              const errMsg = listingRes.error ?? 'Elite 3E client listing sync failed.';
+              combinedWarnings.push(`Client Listing: ${errMsg}`);
+              return { ok: false, clients: 0, persons: 0, organizations: 0, dbSaved: false, error: errMsg };
+            }
+            const persisted = applyAndSaveListingSync({
+              mode: effectiveSyncType,
+              protocolUsed: listingRes.protocolUsed ?? 'odata',
+              clients: listingRes.clients,
+              persons: listingRes.persons,
+              organizations: listingRes.organizations,
+            });
+            const dbSaved = await saveListingToDb(activePool, {
+              mode: effectiveSyncType,
+              clients: persisted.clients,
+              entities: persisted.entities,
+            }).catch(() => false);
+            for (const w of listingRes.warnings ?? []) {
+              combinedWarnings.push(`Client Listing: ${w}`);
+            }
+            return {
+              ok: true,
+              clients: listingRes.clients.length,
+              persons: listingRes.persons.length,
+              organizations: listingRes.organizations.length,
+              dbSaved,
+            };
+          } catch (err) {
+            const errMsg = redactAllSecrets((err as Error)?.message || 'Client listing sync failed.');
+            combinedWarnings.push(`Client Listing: ${errMsg}`);
+            return { ok: false, clients: 0, persons: 0, organizations: 0, dbSaved: false, error: errMsg };
+          }
+        })(),
+        (async (): Promise<NonNullable<ThreeESyncSummaryPayload['linkedTables']>['businessIntel']> => {
+          try {
+            const biRes = await syncVerifiedBusinessIntelligenceFromPreview({
+              pool: activePool,
+              actorName: user.name,
+              mode: effectiveSyncType,
+            });
+            for (const w of biRes.warnings ?? []) {
+              combinedWarnings.push(`Billing & Activity BI: ${w}`);
+            }
+            return {
+              ok: biRes.ok,
+              invoicesCommitted: biRes.counts.invoicesCommitted,
+              matters: biRes.counts.matters,
+              payors: biRes.counts.payors,
+              sites: biRes.counts.sites,
+              addresses: biRes.counts.addresses,
+              receipts: biRes.counts.receipts,
+              timecards: biRes.counts.timecards,
+              timecardEntityUsed: biRes.timecardEntityUsed,
+              error: !biRes.ok && biRes.warnings.length > 0 ? biRes.warnings[0] : undefined,
+            };
+          } catch (err) {
+            const errMsg = redactAllSecrets((err as Error)?.message || 'Billing & Activity BI sync failed.');
+            combinedWarnings.push(`Billing & Activity BI: ${errMsg}`);
+            return {
+              ok: false,
+              invoicesCommitted: 0,
+              matters: 0,
+              payors: 0,
+              sites: 0,
+              addresses: 0,
+              receipts: 0,
+              timecards: 0,
+              error: errMsg,
+            };
+          }
+        })(),
+      ]);
+      linkedTables = { listing: listingOutcome, businessIntel: biOutcome };
+    }
+
+    threeESyncStatus.stage = 'completed';
+
+    const linkedAuditSuffix = linkedTables
+      ? ` · Listing(ok=${linkedTables.listing.ok}): ${linkedTables.listing.clients} clients, ${linkedTables.listing.persons} persons, ${linkedTables.listing.organizations} orgs · BI(ok=${linkedTables.businessIntel.ok}): ${linkedTables.businessIntel.invoicesCommitted} inv, ${linkedTables.businessIntel.matters} matters, ${linkedTables.businessIntel.payors} payors, ${linkedTables.businessIntel.sites} sites, ${linkedTables.businessIntel.addresses} addr, ${linkedTables.businessIntel.receipts} rcpt, ${linkedTables.businessIntel.timecards} tc`
+      : '';
+
     await recordAudit(req, user, {
       action: 'INTEGRATION_3E_SYNC_COMPLETED',
       objectType: 'ThreeESyncRun',
       objectId: runRecord.id,
-      afterValue: `[${syncResponse.mode}/${effectiveSyncType}] Fetched ${fetchedCounts.clients} clients, ${fetchedCounts.matters} matters, ${fetchedCounts.parties} parties (${newlyImportedParties} new), ${fetchedCounts.timekeepers} timekeepers, ${fetchedCounts.arBilling} AR · Saved locally: ${localSyncMeta.totalRecords} total`,
-      reason: `${sourceLabel} (Idempotency: ${runRecord.idempotencyKey})${syncResponse.warnings?.length ? ` · Warnings: ${syncResponse.warnings.join('; ')}` : ''}`,
+      afterValue: `[${syncResponse.mode}/${effectiveSyncType}] Fetched ${fetchedCounts.clients} clients, ${fetchedCounts.matters} matters, ${fetchedCounts.parties} parties (${newlyImportedParties} new), ${fetchedCounts.timekeepers} timekeepers, ${fetchedCounts.arBilling} AR · Saved locally: ${localSyncMeta.totalRecords} total${linkedAuditSuffix}`,
+      reason: `${sourceLabel} (Idempotency: ${runRecord.idempotencyKey})${combinedWarnings.length ? ` · Warnings: ${combinedWarnings.join('; ')}` : ''}`,
       correlationId: syncResponse.correlationId,
     });
 
@@ -6509,11 +6643,12 @@ async function startServer() {
       },
       syncResponse: {
         mode: syncResponse.mode,
-        warnings: syncResponse.warnings,
+        warnings: combinedWarnings.length > 0 ? combinedWarnings : undefined,
         error: syncResponse.error,
         correlationId: syncResponse.correlationId,
         syncedAtUtc: syncResponse.syncedAtUtc,
       },
+      linkedTables,
       job,
     };
 
@@ -6527,6 +6662,60 @@ async function startServer() {
     }
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ...threeESyncStatus });
+  });
+
+  app.get('/api/integrations/3e-sync/overview', async (req: Request, res: Response) => {
+    const user = getActiveUser(req);
+    if (!userHasAnyRole(user, THREE_E_SYNC_ROLES)) {
+      return res.status(403).json({ error: 'Not authorized to view unified Elite 3E sync overview.' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const readiness = getElite3EPreviewReadiness();
+    const masterMeta = getLocalElite3ESyncMeta();
+    const listingMeta = getListingMeta();
+    const biOverview = await getBusinessIntelligenceOverview(getActiveDbPool()).catch(() => null);
+    res.json({
+      sourceOfTruth: 'Parties & Ethical Walls → Elite 3E Read/Sync Adapter (/api/integrations/3e-sync)',
+      threeEAvailable: state.vendorStatus.threeEAvailable,
+      previewReady: readiness.ready,
+      previewReason: readiness.ready ? null : readiness.reason ?? null,
+      syncStatus: { ...threeESyncStatus },
+      masterCatalog: {
+        hasData: masterMeta.hasLocalSnapshot,
+        totalRecords: masterMeta.totalRecords,
+        counts: masterMeta.counts,
+        lastFullSyncAt: masterMeta.lastFullSyncAt,
+        lastDeltaSyncAt: masterMeta.lastDeltaSyncAt,
+        syncedAtUtc: masterMeta.syncedAtUtc,
+      },
+      listing: {
+        hasData: listingMeta.hasData,
+        clientsCount: listingMeta.clientsCount,
+        personsCount: listingMeta.personsCount,
+        organizationsCount: listingMeta.organizationsCount,
+        lastFullSyncAt: listingMeta.lastFullSyncAt,
+        lastDeltaSyncAt: listingMeta.lastDeltaSyncAt,
+        lastProtocolUsed: listingMeta.lastProtocolUsed,
+      },
+      businessIntel: biOverview
+        ? {
+            hasData: biOverview.hasData,
+            lastSyncedAt: biOverview.lastSyncedAt,
+            invoiceSource: biOverview.invoiceSource,
+            mattersSource: biOverview.mattersSource,
+            timecardEntityUsed: biOverview.timecardEntityUsed,
+            counts: biOverview.counts,
+          }
+        : null,
+      linkedPages: [
+        'Lifecycle, Risk & Tests',
+        'Document Renewal Queue',
+        'Conflicts Workbench',
+        'NEXL Company Overlays',
+        'Elite 3E Table Inspector',
+        'Pilot Governance',
+      ],
+    });
   });
 
   app.post('/api/integrations/3e-sync', async (req: Request, res: Response) => {
@@ -6558,6 +6747,7 @@ async function startServer() {
 
     if (body.async === true) {
       threeESyncStatus.running = true;
+      threeESyncStatus.stage = 'catalog';
       threeESyncStatus.syncType = plannedType;
       threeESyncStatus.correlationId = correlationId;
       threeESyncStatus.startedAt = new Date().toISOString();
@@ -6602,6 +6792,7 @@ async function startServer() {
     }
 
     threeESyncStatus.running = true;
+    threeESyncStatus.stage = 'catalog';
     threeESyncStatus.syncType = plannedType;
     threeESyncStatus.correlationId = correlationId;
     threeESyncStatus.startedAt = new Date().toISOString();
@@ -7077,71 +7268,70 @@ async function startServer() {
 
     const body = (req.body ?? {}) as Record<string, unknown>;
     const mode: 'full' | 'delta' = body.mode === 'delta' ? 'delta' : 'full';
-    const existingMeta = getListingMeta();
-
-    const syncRes = await syncElite3EListingFromPreview({
-      mode,
-      existingMeta,
-      actorName: user.name,
-    });
-
-    if (!syncRes.ok) {
-      await recordAudit(req, user, {
-        action: 'ELITE3E_LISTING_SYNC_FAILED',
-        objectType: 'Elite3EListing',
-        objectId: mode,
-        afterValue: syncRes.error ?? 'Unknown error',
-        reason: 'Bounded index-range read to Elite 3E Preview failed.',
-      });
-      return res.status(502).json({
+    if (threeESyncStatus.running) {
+      return res.status(409).json({
         ok: false,
-        error: syncRes.error ?? 'Elite 3E listing sync failed.',
-        warnings: syncRes.warnings,
+        error: 'A unified Elite 3E sync is already running via Parties & Ethical Walls → Elite 3E Read/Sync Adapter.',
+        status: { ...threeESyncStatus },
       });
     }
-
-    const persisted = applyAndSaveListingSync({
-      mode,
-      protocolUsed: syncRes.protocolUsed ?? 'odata',
-      clients: syncRes.clients,
-      persons: syncRes.persons,
-      organizations: syncRes.organizations,
-    });
-
-    const pool = getActiveDbPool();
-    const dbSaved = await saveListingToDb(pool, {
-      mode,
-      clients: persisted.clients,
-      entities: persisted.entities,
-    });
-
-    await recordAudit(req, user, {
-      action: 'ELITE3E_LISTING_SYNC_COMPLETED',
-      objectType: 'Elite3EListing',
-      objectId: mode,
-      afterValue: `protocol=${syncRes.protocolUsed} clients=${syncRes.clients.length} persons=${syncRes.persons.length} orgs=${syncRes.organizations.length} skipped=${syncRes.skippedClients + syncRes.skippedPersons + syncRes.skippedOrganizations} deletedClients=${persisted.deletedClients} deletedEntities=${persisted.deletedEntities} dbSaved=${dbSaved}`,
-      reason: `Bounded index-range Elite 3E ${mode} sync persisted locally${dbSaved ? ' and to PostgreSQL' : ''}.`,
-    });
-
-    res.json({
-      ok: true,
-      mode,
-      protocolUsed: syncRes.protocolUsed,
-      dbSaved,
-      endpointsUsed: syncRes.endpointsUsed,
-      counts: {
-        clients: syncRes.clients.length,
-        persons: syncRes.persons.length,
-        organizations: syncRes.organizations.length,
-        skippedClients: syncRes.skippedClients,
-        skippedPersons: syncRes.skippedPersons,
-        skippedOrganizations: syncRes.skippedOrganizations,
-        deletedClients: persisted.deletedClients,
-        deletedEntities: persisted.deletedEntities,
-      },
-      warnings: syncRes.warnings,
-      meta: persisted.meta,
-    });
+    const idempotencyKey = `idem-3e-listing-compat-${mode}-${Date.now()}`;
+    const correlationId = `corr-${crypto.randomUUID().slice(0, 8)}`;
+    threeESyncStatus.running = true;
+    threeESyncStatus.stage = 'catalog';
+    threeESyncStatus.syncType = mode;
+    threeESyncStatus.correlationId = correlationId;
+    threeESyncStatus.startedAt = new Date().toISOString();
+    threeESyncStatus.finishedAt = null;
+    threeESyncStatus.triggeredBy = user.name;
+    threeESyncStatus.lastError = null;
+    threeESyncStatus.lastResult = null;
+    try {
+      const outcome = await executeThreeECatalogSync({
+        req,
+        user,
+        idempotencyKey,
+        correlationId,
+        mode,
+      });
+      if (!outcome.ok) {
+        threeESyncStatus.lastError = outcome.error;
+        return res.status(outcome.statusCode).json({
+          ok: false,
+          error: outcome.error,
+          warnings: [outcome.error],
+        });
+      }
+      threeESyncStatus.lastResult = outcome.summary;
+      const l = outcome.summary.linkedTables?.listing;
+      const meta = getListingMeta();
+      return res.json({
+        ok: l ? l.ok : true,
+        mode: outcome.summary.syncType,
+        protocolUsed: meta.lastProtocolUsed ?? 'odata',
+        dbSaved: l?.dbSaved ?? false,
+        sourceOfTruth: 'Parties & Ethical Walls → Elite 3E Read/Sync Adapter (/api/integrations/3e-sync)',
+        counts: {
+          clients: l?.clients ?? meta.clientsCount,
+          persons: l?.persons ?? meta.personsCount,
+          organizations: l?.organizations ?? meta.organizationsCount,
+          skippedClients: 0,
+          skippedPersons: 0,
+          skippedOrganizations: 0,
+          deletedClients: 0,
+          deletedEntities: 0,
+        },
+        warnings: outcome.summary.syncResponse.warnings ?? [],
+        meta,
+      });
+    } catch (err) {
+      const msg = redactAllSecrets(err instanceof Error ? err.message : String(err));
+      threeESyncStatus.lastError = msg;
+      return res.status(502).json({ ok: false, error: msg, warnings: [msg] });
+    } finally {
+      threeESyncStatus.running = false;
+      threeESyncStatus.finishedAt = new Date().toISOString();
+    }
   });
 
   app.get('/api/admin/elite3e/table-inspector', async (req: Request, res: Response) => {
@@ -7513,21 +7703,71 @@ async function startServer() {
       });
       return res.status(403).json({ error: 'Access denied.' });
     }
-    try {
-      const result = await syncVerifiedBusinessIntelligenceFromPreview({
-        pool: getActiveDbPool(),
-        actorName: user.name,
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const mode: 'auto' | 'full' | 'delta' =
+      body.mode === 'full' ? 'full' : body.mode === 'delta' ? 'delta' : 'auto';
+    if (threeESyncStatus.running) {
+      return res.status(409).json({
+        ok: false,
+        configured: getElite3EPreviewReadiness().ready,
+        error: 'A unified Elite 3E sync is already running via Parties & Ethical Walls → Elite 3E Read/Sync Adapter.',
+        warnings: ['A unified Elite 3E sync is already running.'],
       });
-      await recordAudit(req, user, {
-        action: 'ELITE3E_BUSINESS_INTEL_SYNCED',
-        objectType: 'Elite3EBusinessIntelligence',
-        objectId: 'preview-odata',
-        afterValue: `ok=${result.ok} inv=${result.counts.invoicesCommitted} mat=${result.counts.matters} payor=${result.counts.payors} site=${result.counts.sites} addr=${result.counts.addresses} rcpt=${result.counts.receipts} tc=${result.counts.timecards}`,
-        reason: 'Synced verified Elite 3E EDM business intelligence entities (Matter, Payor, Site, Address, RcptMaster, TimeCard, InvMaster).',
-      }).catch(() => {});
-      return res.json(result);
+    }
+    const idempotencyKey = `idem-3e-intel-compat-${mode}-${Date.now()}`;
+    const correlationId = `corr-${crypto.randomUUID().slice(0, 8)}`;
+    const priorLocalMeta = getLocalElite3ESyncMeta();
+    const plannedType: 'full' | 'delta' =
+      mode === 'full' || !priorLocalMeta.hasLocalSnapshot ? 'full' : 'delta';
+    threeESyncStatus.running = true;
+    threeESyncStatus.stage = 'catalog';
+    threeESyncStatus.syncType = plannedType;
+    threeESyncStatus.correlationId = correlationId;
+    threeESyncStatus.startedAt = new Date().toISOString();
+    threeESyncStatus.finishedAt = null;
+    threeESyncStatus.triggeredBy = user.name;
+    threeESyncStatus.lastError = null;
+    threeESyncStatus.lastResult = null;
+    try {
+      const outcome = await executeThreeECatalogSync({
+        req,
+        user,
+        idempotencyKey,
+        correlationId,
+        mode,
+      });
+      if (!outcome.ok) {
+        threeESyncStatus.lastError = outcome.error;
+        return res.status(outcome.statusCode).json({
+          ok: false,
+          configured: getElite3EPreviewReadiness().ready,
+          error: outcome.error,
+          warnings: [outcome.error],
+        });
+      }
+      threeESyncStatus.lastResult = outcome.summary;
+      const b = outcome.summary.linkedTables?.businessIntel;
+      return res.json({
+        ok: b ? b.ok : true,
+        configured: true,
+        mode: outcome.summary.syncType,
+        sourceOfTruth: 'Parties & Ethical Walls → Elite 3E Read/Sync Adapter (/api/integrations/3e-sync)',
+        warnings: outcome.summary.syncResponse.warnings ?? [],
+        counts: {
+          invoicesCommitted: b?.invoicesCommitted ?? 0,
+          matters: b?.matters ?? 0,
+          payors: b?.payors ?? 0,
+          sites: b?.sites ?? 0,
+          addresses: b?.addresses ?? 0,
+          receipts: b?.receipts ?? 0,
+          timecards: b?.timecards ?? 0,
+        },
+        timecardEntityUsed: b?.timecardEntityUsed ?? null,
+        lastSyncedAt: outcome.summary.syncResponse.syncedAtUtc,
+      });
     } catch (err) {
       const msg = redactAllSecrets(err instanceof Error ? err.message : String(err));
+      threeESyncStatus.lastError = msg;
       console.error('[elite3e/intelligence/sync] unexpected error:', msg);
       return res.status(500).json({
         ok: false,
@@ -7535,6 +7775,9 @@ async function startServer() {
         error: msg || 'Elite 3E intelligence sync failed unexpectedly.',
         warnings: [msg || 'Elite 3E intelligence sync failed unexpectedly.'],
       });
+    } finally {
+      threeESyncStatus.running = false;
+      threeESyncStatus.finishedAt = new Date().toISOString();
     }
   });
 
@@ -7805,60 +8048,100 @@ async function startServer() {
     let dbSaved = false;
 
     let dbError: string | null = null;
+    const isMissingTableErr = (err: unknown): boolean =>
+      Boolean(err && typeof err === 'object' && (err as { code?: string }).code === '42P01');
+
     if (pool) {
-      try {
-        const found = await pool.query<{ id: string }>(
-          `SELECT id FROM public.requests
-           WHERE id = ANY($1::text[])
-              OR reference_number = ANY($2::text[])
-              OR requester_id = ANY($3::text[])
-              OR responsible_partner_id = ANY($3::text[])
-              OR LOWER(COALESCE(payload_jsonb->>'requesterEmail', '')) LIKE '%@hourani-synthetic.ae'
-              OR LOWER(title) LIKE 'al madar holding%'
-              OR LOWER(title) LIKE 'gulf horizon logistics%'
-              OR LOWER(title) LIKE 'crescent dune real estate%'
-              OR LOWER(title) LIKE 'sovereign digital infrastructure fund%'
-              OR LOWER(title) LIKE 'confidential diac arbitration — oasis sovereign%'`,
-          [seedIds, seedRefs, seedSyntheticUserIds]
-        );
-        for (const row of found.rows) {
-          if (row.id) matchedDbIds.push(row.id);
-        }
-        const targetIds = Array.from(new Set([...seedIds, ...matchedMemIds, ...matchedDbIds]));
-        const bDel = await pool
-          .query(`DELETE FROM public.bridger_screening_runs WHERE request_id = ANY($1::text[])`, [targetIds])
-          .catch(() => ({ rowCount: 0 }));
-        deletedBridgerDb = bDel.rowCount ?? 0;
-        const dDel = await pool
-          .query(`DELETE FROM public.document_renewal_requests WHERE request_id = ANY($1::text[])`, [targetIds])
-          .catch(() => ({ rowCount: 0 }));
-        deletedRenewalsDb = dDel.rowCount ?? 0;
-        const mDel = await pool
-          .query(`DELETE FROM public.mlro_restricted_cases WHERE linked_request_id = ANY($1::text[])`, [targetIds])
-          .catch(() => ({ rowCount: 0 }));
-        deletedMlroDb = mDel.rowCount ?? 0;
-        await pool
-          .query(`DELETE FROM public.mlro_cases WHERE linked_request_id = ANY($1::text[])`, [targetIds])
-          .catch(() => null);
-        await pool
-          .query(`DELETE FROM public.monitoring_alerts WHERE request_id = ANY($1::text[])`, [targetIds])
-          .catch(() => null);
-        await pool
-          .query(`DELETE FROM public.ethical_walls WHERE request_id = ANY($1::text[])`, [targetIds])
-          .catch(() => null);
-        const rDel = await pool.query(`DELETE FROM public.requests WHERE id = ANY($1::text[])`, [targetIds]);
-        deletedRequestsDb = rDel.rowCount ?? 0;
-        dbSaved = true;
-      } catch (err) {
+      const client = await pool.connect().catch((err) => {
         dbError = (err as Error).message;
-        console.warn('[purge-seeded] PostgreSQL delete warning:', dbError);
+        return null;
+      });
+      if (client) {
+        try {
+          await client.query('BEGIN');
+          await client.query(
+            `SELECT set_config('app.current_user_id', $1, true),
+                    set_config('app.current_user_role', $2, true),
+                    set_config('app.current_user_practice', $3, true),
+                    set_config('app.allow_admin_intake_purge', 'true', true)`,
+            [actor.id, actor.role, actor.practice]
+          );
+          const found = await client.query<{ id: string }>(
+            `SELECT id FROM public.requests
+             WHERE id = ANY($1::text[])
+                OR reference_number = ANY($2::text[])
+                OR requester_id = ANY($3::text[])
+                OR responsible_partner_id = ANY($3::text[])
+                OR LOWER(COALESCE(payload_jsonb->>'requesterEmail', '')) LIKE '%@hourani-synthetic.ae'
+                OR LOWER(title) LIKE 'al madar holding%'
+                OR LOWER(title) LIKE 'gulf horizon logistics%'
+                OR LOWER(title) LIKE 'crescent dune real estate%'
+                OR LOWER(title) LIKE 'sovereign digital infrastructure fund%'
+                OR LOWER(title) LIKE 'confidential diac arbitration — oasis sovereign%'`,
+            [seedIds, seedRefs, seedSyntheticUserIds]
+          );
+          for (const row of found.rows) {
+            if (row.id) matchedDbIds.push(row.id);
+          }
+          const targetIds = Array.from(new Set([...seedIds, ...matchedMemIds, ...matchedDbIds]));
+          const execSafeDelete = async (sql: string, params: unknown[]): Promise<number> => {
+            await client.query('SAVEPOINT sp_del');
+            try {
+              const r = await client.query(sql, params);
+              await client.query('RELEASE SAVEPOINT sp_del');
+              return r.rowCount ?? 0;
+            } catch (e) {
+              await client.query('ROLLBACK TO SAVEPOINT sp_del');
+              if (isMissingTableErr(e)) return 0;
+              throw e;
+            }
+          };
+          deletedBridgerDb = await execSafeDelete(
+            `DELETE FROM public.bridger_screening_runs WHERE request_id = ANY($1::text[])`,
+            [targetIds]
+          );
+          deletedRenewalsDb = await execSafeDelete(
+            `DELETE FROM public.document_renewal_requests WHERE request_id = ANY($1::text[])`,
+            [targetIds]
+          );
+          await execSafeDelete(`DELETE FROM public.kyc_document_reviews WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.conflict_waivers WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.conflict_search_snapshots WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.client_portal_sessions WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.ocg_obligations WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.periodic_reviews WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.process_rule_evaluations WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.request_conditions WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.request_documents WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.request_parties WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.comments WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.documents WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.matter_parties WHERE request_id = ANY($1::text[])`, [targetIds]);
+          deletedMlroDb = await execSafeDelete(
+            `DELETE FROM public.mlro_restricted_cases WHERE linked_request_id = ANY($1::text[])`,
+            [targetIds]
+          );
+          await execSafeDelete(`DELETE FROM public.mlro_cases WHERE linked_request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.monitoring_alerts WHERE request_id = ANY($1::text[])`, [targetIds]);
+          await execSafeDelete(`DELETE FROM public.ethical_walls WHERE request_id = ANY($1::text[])`, [targetIds]);
+          const rDel = await client.query(`DELETE FROM public.requests WHERE id = ANY($1::text[])`, [targetIds]);
+          deletedRequestsDb = rDel.rowCount ?? 0;
+          await client.query('COMMIT');
+          dbSaved = true;
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          dbError = (err as Error).message;
+          console.warn('[purge-seeded] PostgreSQL delete failed:', dbError);
+        } finally {
+          client.release();
+        }
       }
     }
 
-    if (isPostgresOnlyMode() && !dbSaved) {
-      return res.status(503).json({
+    if ((pool && !dbSaved) || (isPostgresOnlyMode() && !dbSaved)) {
+      return res.status(pool ? 500 : 503).json({
         error: `Could not delete seeded intakes from PostgreSQL: ${dbError || 'database disconnected'}`,
-        code: 'POSTGRESQL_REQUIRED',
+        code: isPostgresOnlyMode() ? 'POSTGRESQL_REQUIRED' : 'POSTGRESQL_DELETE_FAILED',
       });
     }
 
@@ -7891,8 +8174,18 @@ async function startServer() {
       (e) => !purgeSet.has(e.requestId)
     );
 
-    lastRequestsDbSyncAt = 0;
-    saveLocalRequestsSnapshot(state.requests);
+    lastRequestsDbSyncAt = Date.now();
+    if (!isPostgresOnlyMode()) {
+      saveLocalRequestsSnapshot(state.requests);
+      saveLocalTable('requests', state.requests);
+      saveLocalTable('ethical_walls', state.ethicalWalls);
+      saveLocalTable('mlro_cases', state.mlroCases);
+      saveLocalTable('document_renewal_requests', state.documentRenewalRequests);
+      saveLocalTable('monitoring_alerts', state.monitoringAlerts);
+      saveLocalTable('ocg_obligations', phase567Extra.ocgObligations);
+      saveLocalTable('periodic_reviews', phase567Extra.periodicReviews);
+      saveLocalTable('process_rule_evaluations', phase567Extra.processRuleEvaluations);
+    }
 
     let dbRemainingCount: number | null = null;
     if (pool && dbSaved) {
@@ -7947,32 +8240,88 @@ async function startServer() {
     let dbSaved = false;
     let dbError: string | null = null;
 
+    const isMissingTableErr = (err: unknown): boolean =>
+      Boolean(err && typeof err === 'object' && (err as { code?: string }).code === '42P01');
+
     if (pool) {
-      try {
-        const bDel = await pool.query(`DELETE FROM public.bridger_screening_runs`).catch(() => ({ rowCount: 0 }));
-        deletedBridgerDb = bDel.rowCount ?? 0;
-        const dDel = await pool.query(`DELETE FROM public.document_renewal_requests`).catch(() => ({ rowCount: 0 }));
-        deletedRenewalsDb = dDel.rowCount ?? 0;
-        const mDel = await pool.query(`DELETE FROM public.mlro_restricted_cases`).catch(() => ({ rowCount: 0 }));
-        deletedMlroDb = mDel.rowCount ?? 0;
-        await pool.query(`DELETE FROM public.mlro_cases`).catch(() => null);
-        await pool.query(`DELETE FROM public.monitoring_alerts`).catch(() => null);
-        const wDel = await pool.query(`DELETE FROM public.ethical_walls`).catch(() => ({ rowCount: 0 }));
-        deletedWallsDb = wDel.rowCount ?? 0;
-        const rDel = await pool.query(`DELETE FROM public.requests`);
-        deletedRequestsDb = rDel.rowCount ?? 0;
-        dbSaved = true;
-      } catch (err) {
+      const client = await pool.connect().catch((err) => {
         dbError = (err as Error).message;
-        console.warn('[purge-all] PostgreSQL delete warning:', dbError);
+        return null;
+      });
+      if (client) {
+        try {
+          await client.query('BEGIN');
+          await client.query(
+            `SELECT set_config('app.current_user_id', $1, true),
+                    set_config('app.current_user_role', $2, true),
+                    set_config('app.current_user_practice', $3, true),
+                    set_config('app.allow_admin_intake_purge', 'true', true)`,
+            [actor.id, actor.role, actor.practice]
+          );
+          const execSafeDeleteAll = async (sql: string): Promise<number> => {
+            await client.query('SAVEPOINT sp_del_all');
+            try {
+              const r = await client.query(sql);
+              await client.query('RELEASE SAVEPOINT sp_del_all');
+              return r.rowCount ?? 0;
+            } catch (e) {
+              await client.query('ROLLBACK TO SAVEPOINT sp_del_all');
+              if (isMissingTableErr(e)) return 0;
+              throw e;
+            }
+          };
+          deletedBridgerDb = await execSafeDeleteAll(`DELETE FROM public.bridger_screening_runs`);
+          deletedRenewalsDb = await execSafeDeleteAll(`DELETE FROM public.document_renewal_requests`);
+          await execSafeDeleteAll(`DELETE FROM public.kyc_document_reviews`);
+          await execSafeDeleteAll(`DELETE FROM public.conflict_waivers`);
+          await execSafeDeleteAll(`DELETE FROM public.conflict_search_snapshots`);
+          await execSafeDeleteAll(`DELETE FROM public.client_portal_sessions`);
+          await execSafeDeleteAll(`DELETE FROM public.ocg_obligations`);
+          await execSafeDeleteAll(`DELETE FROM public.periodic_reviews`);
+          await execSafeDeleteAll(`DELETE FROM public.process_rule_evaluations`);
+          await execSafeDeleteAll(`DELETE FROM public.request_conditions`);
+          await execSafeDeleteAll(`DELETE FROM public.request_documents`);
+          await execSafeDeleteAll(`DELETE FROM public.request_parties`);
+          await execSafeDeleteAll(`DELETE FROM public.comments`);
+          await execSafeDeleteAll(`DELETE FROM public.documents`);
+          await execSafeDeleteAll(`DELETE FROM public.matter_parties`);
+          deletedMlroDb = await execSafeDeleteAll(`DELETE FROM public.mlro_restricted_cases`);
+          await execSafeDeleteAll(`DELETE FROM public.mlro_cases`);
+          await execSafeDeleteAll(`DELETE FROM public.monitoring_alerts`);
+          deletedWallsDb = await execSafeDeleteAll(`DELETE FROM public.ethical_walls`);
+          const rDel = await client.query(`DELETE FROM public.requests`);
+          deletedRequestsDb = rDel.rowCount ?? 0;
+          await client.query('COMMIT');
+          dbSaved = true;
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          dbError = (err as Error).message;
+          console.warn('[purge-all] PostgreSQL delete failed:', dbError);
+        } finally {
+          client.release();
+        }
       }
     }
 
-    if (isPostgresOnlyMode() && !dbSaved) {
-      return res.status(503).json({
+    if ((pool && !dbSaved) || (isPostgresOnlyMode() && !dbSaved)) {
+      return res.status(pool ? 500 : 503).json({
         error: `Could not delete all intakes from PostgreSQL: ${dbError || 'database disconnected'}`,
-        code: 'POSTGRESQL_REQUIRED',
+        code: isPostgresOnlyMode() ? 'POSTGRESQL_REQUIRED' : 'POSTGRESQL_DELETE_FAILED',
       });
+    }
+
+    let remainingDb = 0;
+    if (pool && dbSaved) {
+      const cntRes = await pool
+        .query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM public.requests`)
+        .catch(() => null);
+      if (cntRes?.rows[0]) remainingDb = Number(cntRes.rows[0].cnt);
+      if (remainingDb > 0) {
+        return res.status(500).json({
+          error: `PostgreSQL still contains ${remainingDb} intake row(s) after delete (check DB role delete permissions or RLS policies on public.requests).`,
+          code: 'POSTGRESQL_DELETE_INCOMPLETE',
+        });
+      }
     }
 
     const removedMem = state.requests.length;
@@ -7989,15 +8338,17 @@ async function startServer() {
     phase567Extra.periodicReviews = [];
     phase567Extra.processRuleEvaluations = [];
 
-    lastRequestsDbSyncAt = 0;
-    saveLocalRequestsSnapshot([]);
-
-    let remainingDb = 0;
-    if (pool && dbSaved) {
-      const cntRes = await pool
-        .query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM public.requests`)
-        .catch(() => null);
-      if (cntRes?.rows[0]) remainingDb = Number(cntRes.rows[0].cnt);
+    lastRequestsDbSyncAt = Date.now();
+    if (!isPostgresOnlyMode()) {
+      saveLocalRequestsSnapshot([]);
+      saveLocalTable('requests', []);
+      saveLocalTable('ethical_walls', []);
+      saveLocalTable('mlro_cases', []);
+      saveLocalTable('document_renewal_requests', []);
+      saveLocalTable('monitoring_alerts', []);
+      saveLocalTable('ocg_obligations', []);
+      saveLocalTable('periodic_reviews', []);
+      saveLocalTable('process_rule_evaluations', []);
     }
 
     await recordAudit(req, actor, {

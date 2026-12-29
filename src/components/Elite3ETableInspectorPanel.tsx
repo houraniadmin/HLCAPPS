@@ -5,13 +5,13 @@ import {
   Download,
   Loader2,
   Lock,
-  RefreshCw,
   Search,
   Table2,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { apiRequest, fetchApiBlob, formatGstDateTime } from '../lib/api';
+import { UNIFIED_3E_SOURCE_LABEL } from '../lib/unifiedThreeESync';
 
 type InspectorTableName = 'clients' | 'persons' | 'organizations';
 
@@ -100,7 +100,6 @@ export function Elite3ETableInspectorPanel({
 
   const [payload, setPayload] = useState<InspectorResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [syncingMode, setSyncingMode] = useState<'full' | 'delta' | null>(null);
   const [exporting, setExporting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
   const [selectedRecord, setSelectedRecord] = useState<Record<string, unknown> | null>(null);
@@ -130,45 +129,6 @@ export function Elite3ETableInspectorPanel({
   useEffect(() => {
     void loadData();
   }, [loadData]);
-
-  const handleSync = async (mode: 'full' | 'delta') => {
-    setSyncingMode(mode);
-    setFeedback(null);
-    try {
-      const res = await apiRequest<{
-        ok: boolean;
-        mode: string;
-        protocolUsed: string | null;
-        dbSaved: boolean;
-        counts: {
-          clients: number;
-          persons: number;
-          organizations: number;
-          skippedClients: number;
-          skippedPersons: number;
-          skippedOrganizations: number;
-          deletedClients: number;
-          deletedEntities: number;
-        };
-        warnings?: string[];
-      }>('/api/admin/elite3e/listing-sync', activeUserId, {
-        method: 'POST',
-        body: JSON.stringify({ mode }),
-      });
-      const warnSuffix =
-        res.warnings && res.warnings.length > 0 ? ` Warnings: ${res.warnings.join(' | ')}` : '';
-      setFeedback({
-        type: 'success',
-        msg: `${mode === 'full' ? 'Full re-check' : 'Delta refresh'} (${(res.protocolUsed ?? 'odata').toUpperCase()}) completed: ${res.counts.clients.toLocaleString()} client(s), ${res.counts.persons.toLocaleString()} person(s), ${res.counts.organizations.toLocaleString()} organization(s). Saved to local store${res.dbSaved ? ' and PostgreSQL' : ''}.${warnSuffix}`,
-      });
-      setPage(1);
-      await loadData();
-    } catch (err) {
-      setFeedback({ type: 'error', msg: (err as Error).message });
-    } finally {
-      setSyncingMode(null);
-    }
-  };
 
   const handleExportColumnsCsv = async () => {
     setExporting(true);
@@ -225,37 +185,14 @@ export function Elite3ETableInspectorPanel({
               </span>
             </div>
             <p className="text-xs text-stone-500 dark:text-slate-400">
-              Inspect every column, data type, populated count, and record stored from Elite 3E bounded index-range reads to confirm exact field mappings for Expiring Documents. All views and exports are audit-logged.
+              Inspect every column, data type, populated count, and record stored from Elite 3E reads to confirm exact field mappings for Expiring Documents. {UNIFIED_3E_SOURCE_LABEL}. All views and exports are audit-logged.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={syncingMode !== null}
-              onClick={() => void handleSync('delta')}
-              className="px-3 py-1.5 rounded border border-stone-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-stone-800 dark:text-slate-200 hover:bg-stone-50 dark:hover:bg-slate-800 disabled:opacity-50 inline-flex items-center gap-1.5"
-            >
-              {syncingMode === 'delta' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="w-3.5 h-3.5" />
-              )}
-              Delta Refresh (TimeStamp)
-            </button>
-            <button
-              type="button"
-              disabled={syncingMode !== null}
-              onClick={() => void handleSync('full')}
-              className="px-3 py-1.5 rounded bg-stone-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium hover:bg-stone-800 disabled:opacity-50 inline-flex items-center gap-1.5"
-            >
-              {syncingMode === 'full' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Database className="w-3.5 h-3.5" />
-              )}
-              Full Re-check Sync
-            </button>
+            <span className="text-[11px] text-stone-500 dark:text-slate-400">
+              {UNIFIED_3E_SOURCE_LABEL}
+            </span>
             <button
               type="button"
               disabled={exporting || !payload || payload.columns.length === 0}
@@ -362,7 +299,7 @@ export function Elite3ETableInspectorPanel({
               No synced records found yet in <span className="font-mono">{tableInfo.label}</span>.
             </div>
             <div>
-              Run <strong>Full Re-check Sync</strong> above once Elite 3E Preview credentials are active to populate{' '}
+              Run Full or Delta Sync under <strong>Parties &amp; Ethical Walls → Elite 3E Read/Sync Adapter</strong> once Elite 3E Preview credentials are active to populate{' '}
               <span className="font-mono">elite3e_listing_clients</span> and{' '}
               <span className="font-mono">elite3e_listing_entities</span> and inspect all returned columns.
             </div>

@@ -190,6 +190,8 @@ export interface MatterActivityItem {
   mattIndex: number;
   matterNumber: string | null;
   clientIndex: number | null;
+  clientNumber?: string | null;
+  clientName?: string | null;
   displayName: string | null;
   lastWorkDate: string | null;
   daysSinceLastWork: number | null;
@@ -465,6 +467,7 @@ async function loadInvoicesForInstance(pool: Pool | null | undefined, instanceId
 export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
   pool?: Pool | null;
   actorName: string;
+  mode?: 'full' | 'delta';
 }): Promise<{
   ok: boolean;
   configured: boolean;
@@ -514,10 +517,18 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
     }
   };
 
+  const effectiveMode: 'full' | 'delta' =
+    params.mode === 'delta' && snap.lastSyncedAt ? 'delta' : 'full';
+  const deltaFilter =
+    effectiveMode === 'delta' && snap.lastSyncedAt
+      ? `TimeStamp gt ${snap.lastSyncedAt}`
+      : null;
+
   const fetchODataEntityPages = async (opts: {
     entitySet: string;
     selectFields: string[];
     orderBy?: string;
+    filter?: string;
     pageSize?: number;
     maxPages?: number;
     idField: string;
@@ -530,12 +541,14 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
     const pageSize = opts.pageSize ?? 500;
     const maxPages = opts.maxPages ?? 10; // up to 5,000 rows per entity per sync
     let activeFields = [...opts.selectFields];
+    let activeFilter = opts.filter ?? null;
     const allRows: Record<string, unknown>[] = [];
     const seenIds = new Set<string>();
     let nextLink: string | null = null;
     let skip = 0;
     let localRate: number | null = null;
     let attrRetries = 0;
+    let filterRetried = false;
 
     for (let page = 0; page < maxPages; page++) {
       let urlOrPath: string;
@@ -544,6 +557,7 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
       } else {
         const qs: string[] = [];
         if (activeFields.length > 0) qs.push(`$select=${activeFields.join(',')}`);
+        if (activeFilter) qs.push(`$filter=${encodeURIComponent(activeFilter)}`);
         if (opts.orderBy) qs.push(`$orderby=${opts.orderBy}`);
         qs.push(`$top=${pageSize}`);
         if (skip > 0) qs.push(`$skip=${skip}`);
@@ -582,6 +596,13 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
             page--; // retry the same page
             continue;
           }
+        }
+        // Automatically fall back to unfiltered read if Elite 3E rejects the delta $filter syntax on TimeStamp.
+        if (activeFilter && !filterRetried && page === 0) {
+          activeFilter = null;
+          filterRetried = true;
+          page--;
+          continue;
         }
         return {
           ok: allRows.length > 0,
@@ -674,11 +695,12 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
       }
       return { ok: true, rowsCommitted: totalCommitted, rateLimitRemaining: localRate, error: null };
     })(),
-    // 2. Matter
+    // 2. Matter (optional MattStatus / CloseDate auto-strip if absent on instance)
     fetchODataEntityPages({
       entitySet: 'Matter',
-      selectFields: ['MattIndex', 'MatterID', 'Number', 'Client', 'DisplayName', 'TimeStamp'],
+      selectFields: ['MattIndex', 'MatterID', 'Number', 'Client', 'DisplayName', 'MattStatus', 'CloseDate', 'OpenDate', 'TimeStamp'],
       orderBy: 'MattIndex asc',
+      filter: deltaFilter ?? undefined,
       idField: 'MattIndex',
     }),
     // 3. Payor
@@ -686,6 +708,7 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
       entitySet: 'Payor',
       selectFields: ['PayorIndex', 'Client', 'Entity', 'Site', 'DisplayName', 'TimeStamp'],
       orderBy: 'PayorIndex asc',
+      filter: deltaFilter ?? undefined,
       idField: 'PayorIndex',
     }),
     // 4. Site (no 'Entity' column on E3E.OData.AllTypes.Site; 'Relate' & 'Email' auto-strip if absent)
@@ -693,6 +716,7 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
       entitySet: 'Site',
       selectFields: ['SiteIndex', 'Relate', 'Address', 'Description', 'IsDefault', 'Email', 'TimeStamp'],
       orderBy: 'SiteIndex asc',
+      filter: deltaFilter ?? undefined,
       idField: 'SiteIndex',
     }),
     // 4b. Relate (optional lookup mapping Site.Relate -> Relate.EntIndex for Entity->Site->Address joins)
@@ -707,6 +731,7 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
       entitySet: 'Address',
       selectFields: ['AddrIndex', 'Street', 'City', 'State', 'ZipCode', 'Country', 'TimeStamp'],
       orderBy: 'AddrIndex asc',
+      filter: deltaFilter ?? undefined,
       idField: 'AddrIndex',
     }),
     // 6. RcptMaster
@@ -714,6 +739,7 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
       entitySet: 'RcptMaster',
       selectFields: ['RcptIndex', 'RcptDate', 'RcptAmt', 'Currency', 'TimeStamp'],
       orderBy: 'RcptIndex desc',
+      filter: deltaFilter ?? undefined,
       idField: 'RcptIndex',
     }),
     // 7. TimeCard / Timecard (PDF p.10 casing caveat — probe cached entity first, then fallback)
@@ -731,6 +757,7 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
           entitySet,
           selectFields: ['TimeIndex', 'Matter', 'Timekeeper', 'WorkDate', 'WorkHrs', 'TimeStamp'],
           orderBy: 'TimeIndex desc',
+          filter: deltaFilter ?? undefined,
           idField: 'TimeIndex',
         });
         if (tcRes.ok) {
@@ -779,6 +806,13 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
     for (const r of matterRes.rows) {
       const mattIndex = toInt(r.MattIndex);
       if (mattIndex === null) continue;
+      const closeDateStr = toStr(r.CloseDate);
+      const hasValidCloseDate = Boolean(
+        closeDateStr && !/^(0001|1753|1900)-01-01/.test(closeDateStr) && !/^9999-12-31/.test(closeDateStr)
+      );
+      const mattStatusStr = toStr(r.MattStatus) ?? '';
+      const isClosedByStatus = /clos|inact|term|arch/i.test(mattStatusStr);
+      const isOpen = hasValidCloseDate || isClosedByStatus ? false : true;
       rows.push({
         instanceId,
         mattIndex,
@@ -786,7 +820,7 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
         matterNumber: toStr(r.Number), // preserve leading zeroes!
         clientIndex: toInt(r.Client),
         displayName: toStr(r.DisplayName),
-        isOpen: true,
+        isOpen,
         e3ChangedAt: toIso(r.TimeStamp),
       });
     }
@@ -944,7 +978,7 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
 
   // Enrich locally persisted invoices with LeadMatter -> Client & DefPayor -> Payor -> Client third-party flags
   try {
-    const { byIndex } = buildListingClientMaps();
+    const { byIndex, byEntityNo } = buildListingClientMaps();
     const localPilot = loadLocalPilotStore();
     const invKeys = Object.keys(localPilot.invoices).filter((k) => localPilot.invoices[k]?.instanceId === instanceId);
     if (invKeys.length > 0) {
@@ -953,6 +987,7 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
         matters: snap.matters,
         payors: snap.payors,
         clientByIndex: byIndex,
+        clientByEntityNo: byEntityNo,
       });
       for (const inv of enriched.enrichedInvoices) {
         localPilot.invoices[`${inv.instanceId}:${inv.invIndex}`] = inv;
@@ -1765,7 +1800,7 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
   const snap = loadLocalBusinessIntel();
   const previewCfg = getElite3EPreviewConfigSummary();
   const instanceId = snap.instanceId || previewCfg.instanceId || ELITE3E_PREVIEW_INSTANCE_ID;
-  const { byIndex, byEntityNo } = buildListingClientMaps();
+  const { byIndex, byNumber, byEntityNo } = buildListingClientMaps();
 
   let cat: ReturnType<typeof loadLocalElite3ECatalog> | null = null;
   try {
@@ -1881,6 +1916,47 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
   const masterCatalogSyncedAt =
     cat?.meta?.syncedAtUtc ?? cat?.meta?.lastFullSyncAt ?? cat?.meta?.lastDeltaSyncAt ?? null;
 
+  const masterMatterClientNumByNo = new Map<string, string>();
+  const masterClientNameByNum = new Map<string, string>();
+  for (const cm of cat?.catalog?.matters ?? []) {
+    if (cm.matterNumber && cm.clientNumber) {
+      masterMatterClientNumByNo.set(cm.matterNumber.trim().toLowerCase(), cm.clientNumber.trim());
+    }
+  }
+  for (const cc of cat?.catalog?.clients ?? []) {
+    if (cc.clientNumber && cc.nameEn) {
+      masterClientNameByNum.set(cc.clientNumber.trim().toLowerCase(), cc.nameEn.trim());
+    }
+  }
+
+  const enrichedDormant = activity.items
+    .filter((i) => i.isDormant)
+    .map((item) => {
+      const fromIdx = item.clientIndex !== null ? byIndex.get(item.clientIndex) : undefined;
+      const fallbackCliNum = item.matterNumber
+        ? masterMatterClientNumByNo.get(item.matterNumber.trim().toLowerCase()) ?? null
+        : null;
+      const cliNum = fromIdx?.clientNumber ?? fallbackCliNum;
+      const cliNumKey = cliNum ? cliNum.trim().toLowerCase() : '';
+      const fromNum = cliNumKey ? byNumber.get(cliNumKey) : undefined;
+      const cliName = fromIdx?.name ?? fromNum?.name ?? (cliNumKey ? masterClientNameByNum.get(cliNumKey) ?? null : null);
+      return {
+        ...item,
+        clientNumber: cliNum ?? null,
+        clientName: cliName ?? null,
+      };
+    })
+    .sort((a, b) => {
+      // Surface dormant matters with a real TimeCard lastWorkDate first (oldest/most inactive at top),
+      // followed by matters with no synced TimeCard entries.
+      const aHas = a.lastWorkDate !== null;
+      const bHas = b.lastWorkDate !== null;
+      if (aHas !== bHas) return aHas ? -1 : 1;
+      if (aHas && bHas) return (b.daysSinceLastWork ?? 0) - (a.daysSinceLastWork ?? 0);
+      return (a.matterNumber ?? '').localeCompare(b.matterNumber ?? '');
+    })
+    .slice(0, 50);
+
   return {
     instanceId,
     hasData:
@@ -1910,7 +1986,7 @@ export async function getBusinessIntelligenceOverview(pool?: Pool | null): Promi
     unpaidByCurrency,
     receiptsByCurrency: summarizeReceiptsByCurrency(snap.receipts),
     thirdPartyPayors: thirdPartyPayors.slice(0, 25),
-    dormantMattersSample: activity.items.filter((i) => i.isDormant).slice(0, 15),
+    dormantMattersSample: enrichedDormant,
     activeTimekeepersByIndex: activity.byTimekeeper.slice(0, 50).map((tk) => {
       const hit = tkLookup.get(String(tk.timekeeperIndex));
       return {

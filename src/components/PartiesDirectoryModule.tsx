@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, BootstrapPayload, formatAed, formatGstDateTime } from '../lib/api';
+import type { UnifiedThreeEOverview, UnifiedThreeESyncStage } from '../lib/unifiedThreeESync';
 import { isReadOnlyAuditorOnly, userHasAnyRole } from '../lib/roles';
 import type {
   PartyClientType,
@@ -166,10 +167,12 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
   const [expandedSyncRunId, setExpandedSyncRunId] = useState<string | null>(null);
   const [syncJobState, setSyncJobState] = useState<{
     running: boolean;
+    stage?: UnifiedThreeESyncStage;
     syncType?: 'full' | 'delta' | null;
     startedAt?: string | null;
     correlationId?: string | null;
   } | null>(null);
+  const [unifiedOverview, setUnifiedOverview] = useState<UnifiedThreeEOverview | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const onFeedbackRef = useRef(onFeedback);
   const onRefreshRef = useRef(onRefresh);
@@ -392,6 +395,28 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
     };
     localSyncMeta?: BootstrapPayload['elite3eLocalSyncMeta'];
     syncResponse?: { mode?: string; warnings?: string[] };
+    linkedTables?: {
+      listing: {
+        ok: boolean;
+        clients: number;
+        persons: number;
+        organizations: number;
+        dbSaved: boolean;
+        error?: string;
+      };
+      businessIntel: {
+        ok: boolean;
+        invoicesCommitted: number;
+        matters: number;
+        payors: number;
+        sites: number;
+        addresses: number;
+        receipts: number;
+        timecards: number;
+        timecardEntityUsed?: string | null;
+        error?: string;
+      };
+    };
     runRecord: { correlationId: string };
   };
 
@@ -423,15 +448,32 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
       : result.liveFallbackReason
         ? ` · Fallback reason: ${result.liveFallbackReason}`
         : '';
+    const linkedSummary = result.linkedTables
+      ? ` · Listing: ${result.linkedTables.listing.ok ? `${result.linkedTables.listing.clients.toLocaleString()} clients, ${result.linkedTables.listing.persons.toLocaleString()} persons, ${result.linkedTables.listing.organizations.toLocaleString()} orgs` : `warn (${result.linkedTables.listing.error ?? 'failed'})`} · BI: ${result.linkedTables.businessIntel.ok ? `${result.linkedTables.businessIntel.invoicesCommitted.toLocaleString()} inv, ${result.linkedTables.businessIntel.matters.toLocaleString()} matters, ${result.linkedTables.businessIntel.payors.toLocaleString()} payors, ${result.linkedTables.businessIntel.sites.toLocaleString()} sites, ${result.linkedTables.businessIntel.addresses.toLocaleString()} addr, ${result.linkedTables.businessIntel.receipts.toLocaleString()} rcpt, ${result.linkedTables.businessIntel.timecards.toLocaleString()} tc` : `warn (${result.linkedTables.businessIntel.error ?? 'failed'})`}`
+      : '';
     const warnText =
       warnings.length > 0 ? ` · ${warnings.length} warning(s): ${warnings[0]}` : '';
-    return `Elite 3E [${modeText}] sync completed (${result.runRecord.correlationId}) — ${result.newlyImportedParties.toLocaleString()} new party record(s) imported.${fetchedSummary ? ` ${fetchedSummary}${deltaDetail}.` : ''}${savedSummary ? ` ${savedSummary}.` : ''}${metaText}${warnText}`;
+    return `Elite 3E [${modeText}] sync completed (${result.runRecord.correlationId}) — ${result.newlyImportedParties.toLocaleString()} new party record(s) imported.${fetchedSummary ? ` ${fetchedSummary}${deltaDetail}.` : ''}${savedSummary ? ` ${savedSummary}.` : ''}${linkedSummary}${metaText}${warnText}`;
   }, []);
+
+  const loadUnifiedOverview = useCallback(async () => {
+    try {
+      const ov = await apiRequest<UnifiedThreeEOverview>(
+        '/api/integrations/3e-sync/overview',
+        data.activeUser.id,
+        { cache: 'no-store' }
+      );
+      setUnifiedOverview(ov);
+    } catch {
+      // Non-fatal overview fetch
+    }
+  }, [data.activeUser.id]);
 
   const pollThreeESyncStatus = useCallback(async () => {
     try {
       const status = await apiRequest<{
         running: boolean;
+        stage?: UnifiedThreeESyncStage;
         syncType?: 'full' | 'delta' | null;
         startedAt?: string | null;
         correlationId?: string | null;
@@ -443,6 +485,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
         setBusy(true);
         setSyncJobState({
           running: true,
+          stage: status.stage ?? null,
           syncType: status.syncType,
           startedAt: status.startedAt,
           correlationId: status.correlationId,
@@ -458,9 +501,11 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
       setBusy(false);
       if (status.lastError) {
         setErrorMsg(status.lastError);
+        void loadUnifiedOverview();
         onRefreshRef.current();
       } else if (status.lastResult) {
         onFeedbackRef.current(formatThreeESyncFeedback(status.lastResult));
+        void loadUnifiedOverview();
         onRefreshRef.current();
       }
     } catch {
@@ -475,10 +520,12 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
   useEffect(() => {
     if (view !== 'sync3e') return;
     let cancelled = false;
+    void loadUnifiedOverview();
     void (async () => {
       try {
         const status = await apiRequest<{
           running: boolean;
+          stage?: UnifiedThreeESyncStage;
           syncType?: 'full' | 'delta' | null;
           startedAt?: string | null;
           correlationId?: string | null;
@@ -487,6 +534,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
           setBusy(true);
           setSyncJobState({
             running: true,
+            stage: status.stage ?? null,
             syncType: status.syncType,
             startedAt: status.startedAt,
             correlationId: status.correlationId,
@@ -503,7 +551,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
     return () => {
       cancelled = true;
     };
-  }, [view, data.activeUser.id, pollThreeESyncStatus]);
+  }, [view, data.activeUser.id, pollThreeESyncStatus, loadUnifiedOverview]);
 
   async function handleRunThreeESync(mode: 'auto' | 'full' = 'auto') {
     setBusy(true);
@@ -1638,7 +1686,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                 </h3>
               </div>
               <p className="text-xs text-slate-500">
-                Read-only typed contract for Elite 3E Clients, Matters, Parties, Timekeepers, Offices, Practices &amp; AR/Billing status managed from the dedicated Elite 3E Management page. Never writes directly to a 3E database.
+                Single source of truth for Elite 3E API synchronization. Updates Master Catalog (Clients, Matters, Parties, Timekeepers, Offices, Practices, AR/Billing), Client Listing (KYC/Expiry/PEP), and Billing &amp; Activity Intelligence (InvMaster, Payor, Site, Address, RcptMaster, TimeCard) in one run — never writes back to 3E.
               </p>
               <div className="text-[11px] font-mono text-slate-500">
                 Adapter Status: {!data.vendorStatus.threeEAvailable
@@ -1718,10 +1766,88 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
             <div className="p-3 bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 rounded-lg text-xs text-sky-900 dark:text-sky-200 flex items-center gap-2">
               <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
               <span>
-                Running Elite 3E {syncJobState.syncType === 'delta' ? 'Delta' : 'Full'} Sync in the background
+                Running unified Elite 3E {syncJobState.syncType === 'delta' ? 'Delta' : 'Full'} Sync —{' '}
+                {syncJobState.stage === 'linked_tables'
+                  ? 'Syncing Client Listing (KYC/Expiry/PEP) & Billing/Activity tables…'
+                  : 'Syncing Master Catalog (Clients, Matters, Parties, Timekeepers, AR)…'}
                 {syncJobState.startedAt ? ` (started ${formatGstDateTime(syncJobState.startedAt)})` : ''}
                 {syncJobState.correlationId ? ` · ${syncJobState.correlationId}` : ''}. Results will appear automatically when finished.
               </span>
+            </div>
+          )}
+
+          {unifiedOverview && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 space-y-1">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  1 · Master Catalog
+                </div>
+                <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                  {unifiedOverview.masterCatalog.totalRecords.toLocaleString()} records
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 leading-relaxed">
+                  {unifiedOverview.masterCatalog.counts.clients.toLocaleString()} clients ·{' '}
+                  {unifiedOverview.masterCatalog.counts.matters.toLocaleString()} matters ·{' '}
+                  {unifiedOverview.masterCatalog.counts.parties.toLocaleString()} entities ·{' '}
+                  {unifiedOverview.masterCatalog.counts.timekeepers.toLocaleString()} timekeepers ·{' '}
+                  {unifiedOverview.masterCatalog.counts.arBilling.toLocaleString()} AR
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  {unifiedOverview.masterCatalog.syncedAtUtc
+                    ? `Updated ${formatGstDateTime(unifiedOverview.masterCatalog.syncedAtUtc)}`
+                    : 'Not synced yet'}
+                </div>
+              </div>
+
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 space-y-1">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  2 · Client Listing (KYC / Expiry / PEP)
+                </div>
+                <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                  {(
+                    unifiedOverview.listing.clientsCount +
+                    unifiedOverview.listing.personsCount +
+                    unifiedOverview.listing.organizationsCount
+                  ).toLocaleString()}{' '}
+                  records
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 leading-relaxed">
+                  {unifiedOverview.listing.clientsCount.toLocaleString()} clients ·{' '}
+                  {unifiedOverview.listing.personsCount.toLocaleString()} persons ·{' '}
+                  {unifiedOverview.listing.organizationsCount.toLocaleString()} organizations
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  {unifiedOverview.listing.lastDeltaSyncAt || unifiedOverview.listing.lastFullSyncAt
+                    ? `Updated ${formatGstDateTime(unifiedOverview.listing.lastDeltaSyncAt || unifiedOverview.listing.lastFullSyncAt!)}`
+                    : 'Not synced yet'}
+                </div>
+              </div>
+
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 space-y-1">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  3 · Billing &amp; Activity Intelligence
+                </div>
+                <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                  {unifiedOverview.businessIntel
+                    ? `${unifiedOverview.businessIntel.counts.invoices.toLocaleString()} invoices / AR`
+                    : 'Unavailable'}
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 leading-relaxed">
+                  {unifiedOverview.businessIntel
+                    ? `${unifiedOverview.businessIntel.counts.matters.toLocaleString()} matters · ${unifiedOverview.businessIntel.counts.payors.toLocaleString()} payors · ${unifiedOverview.businessIntel.counts.sites.toLocaleString()} sites · ${unifiedOverview.businessIntel.counts.addresses.toLocaleString()} addr · ${unifiedOverview.businessIntel.counts.receipts.toLocaleString()} rcpt · ${unifiedOverview.businessIntel.counts.timecards.toLocaleString()} tc`
+                    : 'No intelligence snapshot loaded'}
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  {unifiedOverview.businessIntel?.lastSyncedAt
+                    ? `Updated ${formatGstDateTime(unifiedOverview.businessIntel.lastSyncedAt)}`
+                    : 'Not synced yet'}
+                </div>
+              </div>
+
+              <div className="md:col-span-3 text-[11px] text-slate-500 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-md px-3 py-2">
+                <span className="font-medium text-slate-700 dark:text-slate-300">Linked pages using this single sync connection:</span>{' '}
+                {unifiedOverview.linkedPages.join(' · ')}
+              </div>
             </div>
           )}
 

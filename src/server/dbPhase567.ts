@@ -323,6 +323,37 @@ export async function runPhase567Migration(p: Pool) {
     console.warn('Migration 0023 warning (continuing with core DB):', (err as Error).message);
   }
 
+  // Idempotently allow transaction-scoped admin intake purge on append-only child triggers
+  try {
+    const fnCheck = await p.query<{ ok: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+           FROM pg_proc
+          WHERE pronamespace = 'public'::regnamespace
+            AND proname = 'fn_block_snapshot_mutation'
+            AND pg_get_functiondef(oid) ILIKE '%allow_admin_intake_purge%'
+       ) AND EXISTS (
+         SELECT 1
+           FROM pg_proc
+          WHERE pronamespace = 'public'::regnamespace
+            AND proname = 'fn_prevent_proc_eval_mutation'
+            AND pg_get_functiondef(oid) ILIKE '%allow_admin_intake_purge%'
+       ) AS ok`
+    );
+    if (!fnCheck.rows[0]?.ok) {
+      const mig24Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0024_allow_admin_intake_purge_triggers.sql'
+      );
+      if (fs.existsSync(mig24Path)) {
+        await p.query(fs.readFileSync(mig24Path, 'utf8'));
+        console.info('[DB] Applied 0024_allow_admin_intake_purge_triggers.sql (admin purge trigger gate enabled).');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0024 warning (continuing with core DB):', (err as Error).message);
+  }
+
   // Idempotently ensure normalized NEXL CRM & BD tables, RLS, and delta checkpoint columns exist
   try {
     const { ensureNexlTablesPg } = await import('./nexlPgSync.ts');
