@@ -25,7 +25,7 @@ import {
  *   "Elite 3E Preview | Master Integration Reference v1.0 (26 Dec 2026)"
  *
  * Key verified EDM rules enforced here:
- *   - Invoice identity is (instanceId, invIndex) — NEVER InvNumber (non-unique: 1583 & 1584 share HP/INV10000168).
+ *   - Invoice identity is (instanceId, invIndex) - NEVER InvNumber (non-unique: 1583 & 1584 share HP/INV10000168).
  *   - InvMaster.ClientIndex and InvMaster.Entity are NOT structural properties; join via LeadMatter & DefPayor.
  *   - InvPayors is a complex collection (c_InvPayor); never query standalone /InvPayor.
  *   - Canonical compound cursor: TimeStamp gt {ts} or (TimeStamp eq {ts} and InvIndex gt {idx}),
@@ -351,7 +351,7 @@ export function diffInvoiceRowAndBuildObservation(params: {
 }): Elite3ETimeStampObservation | null {
   const { prev, next, source } = params;
   if (!prev) {
-    return null; // Baseline capture — nothing to diff yet
+    return null; // Baseline capture - nothing to diff yet
   }
 
   const changedFields: FieldDiffEntry[] = [];
@@ -431,7 +431,7 @@ export function buildAdminVerificationChecklist(observations: Elite3ETimeStampOb
       category: 'identity',
       question:
         'Is InvIndex unique only within a single X-3E-InstanceId, or globally across Preview and Production?',
-      evidenceRef: 'PDF Section 14 (EDM metadata reconciliation — cross-instance uniqueness unverified)',
+      evidenceRef: 'PDF Section 14 (EDM metadata reconciliation - cross-instance uniqueness unverified)',
       status: 'awaiting_elite_admin',
     },
     {
@@ -968,7 +968,7 @@ export function createPostgresInvoiceStore(pool: Pool): TransactionalInvoiceStor
 // Representative Preview InvMaster fixture matching PDF Test 64 + Test 56A/56D shapes
 const PILOT_SAMPLE_TS = '2026-01-15T18:42:29.130Z';
 const PILOT_SOURCE_ROWS: Array<Record<string, unknown>> = [
-  // Batch 1 (after checkpoint 24 — exact Test 64 invoice rows)
+  // Batch 1 (after checkpoint 24 - exact Test 64 invoice rows)
   { InvIndex: 25, InvNumber: '039/1117', TimeStamp: PILOT_SAMPLE_TS, Currency: 'USD', BalAmt: 0, IsPaid: true, IsReversed: false, LeadMatter: 1001, DefPayor: 2001 },
   { InvIndex: 26, InvNumber: '068/1117', TimeStamp: PILOT_SAMPLE_TS, Currency: 'USD', BalAmt: 0, IsPaid: true, IsReversed: false, LeadMatter: 1002, DefPayor: 2002 },
   { InvIndex: 27, InvNumber: '062/1117', TimeStamp: PILOT_SAMPLE_TS, Currency: 'USD', BalAmt: 120.5, IsPaid: false, IsReversed: false, LeadMatter: 1003, DefPayor: 2003 },
@@ -1059,7 +1059,7 @@ export async function runTests65Ato65H(params: {
     });
   }
 
-  // 65B: Restart with zero in-memory state — read cursor strictly from persisted store
+  // 65B: Restart with zero in-memory state - read cursor strictly from persisted store
   {
     const t0 = Date.now();
     const freshStore = params.pool ? createPostgresInvoiceStore(params.pool) : createLocalAtomicInvoiceStore();
@@ -1118,7 +1118,7 @@ export async function runTests65Ato65H(params: {
     });
   }
 
-  // 65D: Recovery after 65C — retry same uncommitted batch and commit once
+  // 65D: Recovery after 65C - retry same uncommitted batch and commit once
   {
     const t0 = Date.now();
     const before = await store.readCheckpoint(entityName, PILOT_INSTANCE_ID);
@@ -1132,7 +1132,7 @@ export async function runTests65Ato65H(params: {
     });
     const after = await store.readCheckpoint(entityName, PILOT_INSTANCE_ID);
     const rows = await store.listInvoices(PILOT_INSTANCE_ID);
-    // Notice InvIndex 30 & 31 share identical InvNumber DUP/INV100 — BOTH must be preserved!
+    // Notice InvIndex 30 & 31 share identical InvNumber DUP/INV100 - BOTH must be preserved!
     const dupCount = rows.filter((r) => r.invNumber === 'DUP/INV100').length;
     const passed = rows.length === 8 && dupCount === 2 && after?.lastIndex === 32;
     cases.push({
@@ -1636,8 +1636,8 @@ export function runTokenHygieneAudit(options?: { scrubLogs?: boolean }): {
     auditedAt: new Date().toISOString(),
     encryptionAtRestEnabled: encActive,
     encryptionNote: encActive
-      ? 'APP_ENCRYPTION_KEY is active — local fallback files use AES-256-GCM encryption.'
-      : 'APP_ENCRYPTION_KEY is not configured — local fallback files currently run unencrypted until that server secret is added.',
+      ? 'APP_ENCRYPTION_KEY is active - local fallback files use AES-256-GCM encryption.'
+      : 'APP_ENCRYPTION_KEY is not configured - local fallback files currently run unencrypted until that server secret is added.',
     logsScanned: logScan.logCount,
     connectionErrorsScanned: logScan.connectionErrorCount,
     snapshotFilesScanned,

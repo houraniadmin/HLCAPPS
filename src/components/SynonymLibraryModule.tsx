@@ -157,7 +157,7 @@ export function SynonymLibraryModule({ data, onRefresh }: SynonymLibraryModulePr
               <tr key={s.id} className={!s.active ? 'opacity-50' : ''}>
                 <td className="py-2.5 pr-3 font-medium text-slate-900 dark:text-slate-100">{s.term}</td>
                 <td className="py-2.5 pr-3 text-slate-600 dark:text-slate-300">
-                  {(showArabicFields ? s.variants : s.variants.filter((v) => !/[\u0600-\u06FF]/.test(v))).join(' · ') || '—'}
+                  {(showArabicFields ? s.variants : s.variants.filter((v) => !/[\u0600-\u06FF]/.test(v))).join(' · ') || '-'}
                 </td>
                 <td className="py-2.5 pr-3 font-mono text-[11px]">
                   {!showArabicFields && s.category === 'arabic_transliteration'

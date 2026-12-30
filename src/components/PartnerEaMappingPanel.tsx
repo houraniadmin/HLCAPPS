@@ -394,7 +394,7 @@ export function PartnerEaMappingPanel({
       if (res.accepted) {
         setNotice(
           res.alreadyRunning
-            ? 'Partner sync is already running in the background — waiting for results…'
+            ? 'Partner sync is already running in the background - waiting for results…'
             : 'Elite 3E Partner Sync started in the background (resolving titles via TkprDate → Title and emails via WF_User). Results will appear automatically.'
         );
         pollTimerRef.current = window.setTimeout(() => {
@@ -490,7 +490,7 @@ export function PartnerEaMappingPanel({
       });
       setNotice(
         `Mapped ${eaById.get(selectedEaId)?.name ?? 'EA'} to ${addPartner.name}${
-          !addPartner.partnerUserId ? ' (saved on unlinked 3E partner — will auto-promote when matched by email)' : ''
+          !addPartner.partnerUserId ? ' (saved on unlinked 3E partner - will auto-promote when matched by email)' : ''
         }.`
       );
       setAddPartner(null);
@@ -845,7 +845,7 @@ export function PartnerEaMappingPanel({
                   <td className="py-3 px-3 min-w-[160px] space-y-0.5">
                     <div className="text-slate-800 dark:text-slate-200">
                       {partner.office}
-                      {partner.practice && partner.practice !== '—' ? ` · ${partner.practice}` : ''}
+                      {partner.practice && partner.practice !== '-' ? ` · ${partner.practice}` : ''}
                     </div>
                     <div className="text-[11px] text-slate-500">{sourceLabel(partner.source)}</div>
                     <div className="text-[10px] text-slate-400">{partner.title}</div>
@@ -1064,7 +1064,7 @@ export function PartnerEaMappingPanel({
                     const tagText = tags.length > 0 ? ` [${tags.join(' · ')}]` : '';
                     return (
                       <option key={ea.id} value={ea.id}>
-                        {ea.name}{ea.email ? ` — ${ea.email}` : ''} ({ea.office}){tagText}
+                        {ea.name}{ea.email ? ` - ${ea.email}` : ''} ({ea.office}){tagText}
                       </option>
                     );
                   })}
@@ -1142,7 +1142,7 @@ export function PartnerEaMappingPanel({
             <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Link User Email — {linkPartner.name}
+                  Link User Email - {linkPartner.name}
                 </h3>
                 <p className="text-[11px] text-slate-500">
                   Grants <span className="font-mono">responsible_partner</span> RBAC (unless overridden) and promotes any pre-mapped EAs.
@@ -1180,7 +1180,7 @@ export function PartnerEaMappingPanel({
                   <option value="">Select internal user…</option>
                   {selectableLinkUsers.map((u) => (
                     <option key={u.id} value={u.id}>
-                      {u.name} — {u.email} ({u.role})
+                      {u.name} - {u.email} ({u.role})
                     </option>
                   ))}
                 </select>

@@ -733,7 +733,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
       dataNotes: [
         'All currency totals are computed strictly per ISO currency code (BigInt integer cents; no mixed FX summing).',
         'After a collection completes its initial sync locally, subsequent syncs automatically fetch delta changes only (24h overlap watermark).',
-        'Meeting linked contacts represent calendar associations only — never confirmed attendance.',
+        'Meeting linked contacts represent calendar associations only - never confirmed attendance.',
         'Null project primaryOwner values are preserved as unspecified (not inferred as unowned).',
       ],
     });
@@ -838,7 +838,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
           masked: true,
           trackingNumber: null,
           title: '[Restricted Walled Record]',
-          companyName: 'Active Ethical Wall — Contact Conflicts Counsel',
+          companyName: 'Active Ethical Wall - Contact Conflicts Counsel',
           companyDomain: null,
           assignedToName: 'Conflicts Counsel',
           currencyCode: null,
@@ -864,7 +864,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
         proposedFeeDisplay: canViewFees
           ? dec && o.currencyCode
             ? `${o.currencyCode} ${dec}`
-            : o.proposedFeeFormatted || '—'
+            : o.proposedFeeFormatted || '-'
           : 'Restricted',
         statusName: o.statusName,
         statusOutcome: o.statusOutcome,
@@ -1020,7 +1020,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
           jobTitle: null,
           department: null,
           office: null,
-          companyNames: ['Restricted — Contact Conflicts Counsel'],
+          companyNames: ['Restricted - Contact Conflicts Counsel'],
           contactTypes: [],
           isKeyContact: false,
           isArchived: c.isArchived,
@@ -1095,7 +1095,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
           description: null,
           interactionOn: a.interactionOn,
           contactsInvolvedCount: 0,
-          involvedCompanyNames: ['Restricted — Contact Conflicts Counsel'],
+          involvedCompanyNames: ['Restricted - Contact Conflicts Counsel'],
           staffInvolvedNames: [],
           dataQualityFlags: [],
         };
@@ -1162,7 +1162,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
           isCancelled: m.isCancelled,
           organizerName: 'Conflicts Counsel',
           associatedContactsCount: 0,
-          associatedCompanyNames: ['Restricted — Contact Conflicts Counsel'],
+          associatedCompanyNames: ['Restricted - Contact Conflicts Counsel'],
         };
       }
       // sourceEventReference is NEVER exposed in standard meeting responses
@@ -1173,7 +1173,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
         startTime: m.startTime,
         endTime: m.endTime,
         isCancelled: m.isCancelled,
-        organizerName: m.organizerName || m.organizerEmail || '—',
+        organizerName: m.organizerName || m.organizerEmail || '-',
         organizerTitle: m.organizerTitle,
         associatedContactsCount: m.associatedContactsCount,
         associatedCompanyNames: m.associatedCompanyNames,
@@ -1327,7 +1327,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
         proposedFeeDisplay: canViewFees
           ? dec && o.currencyCode
             ? `${o.currencyCode} ${dec}`
-            : o.proposedFeeFormatted || '—'
+            : o.proposedFeeFormatted || '-'
           : 'Restricted',
         assignedToName: o.assignedToName,
         updatedAt: o.updatedAt || o.date,
@@ -1361,7 +1361,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
       startTime: m.startTime,
       endTime: m.endTime,
       isCancelled: m.isCancelled,
-      organizerName: m.organizerName || (canViewEmails ? m.organizerEmail : null) || '—',
+      organizerName: m.organizerName || (canViewEmails ? m.organizerEmail : null) || '-',
       associatedContactsCount: m.associatedContactsCount,
     });
 
@@ -1369,7 +1369,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
       if (!emp && !fallbackName && !fallbackEmail) return null;
       return {
         id: emp?.id ?? null,
-        displayName: emp?.displayName || [emp?.firstName, emp?.lastName].filter(Boolean).join(' ') || fallbackName || '—',
+        displayName: emp?.displayName || [emp?.firstName, emp?.lastName].filter(Boolean).join(' ') || fallbackName || '-',
         email: canViewEmails ? emp?.email || fallbackEmail || null : null,
         jobTitle: emp?.jobTitle || fallbackTitle || null,
         departmentName: emp?.departmentName || null,
@@ -1381,7 +1381,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
       status: 403,
       body: {
         masked: true,
-        error: 'Active Ethical Wall — Contact Conflicts Counsel to review this restricted record.',
+        error: 'Active Ethical Wall - Contact Conflicts Counsel to review this restricted record.',
       },
     });
 
@@ -1710,7 +1710,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
             proposedFeeDisplay: canViewFees
               ? dec && o.currencyCode
                 ? `${o.currencyCode} ${dec}`
-                : o.proposedFeeFormatted || '—'
+                : o.proposedFeeFormatted || '-'
               : 'Restricted',
             statusName: o.statusName || 'Unspecified',
             statusOutcome: o.statusOutcome || 'unspecified',
@@ -1935,7 +1935,7 @@ export function registerNexlRoutes(app: Express, deps: NexlRouteDeps): void {
           startTime: m.startTime,
           endTime: m.endTime,
           isCancelled: m.isCancelled,
-          organizerName: m.organizerName || (canViewEmails ? m.organizerEmail : null) || '—',
+          organizerName: m.organizerName || (canViewEmails ? m.organizerEmail : null) || '-',
           organizerEmail: canViewEmails ? m.organizerEmail : null,
           organizerTitle: m.organizerTitle,
           associatedContactsCount: m.associatedContactsCount,

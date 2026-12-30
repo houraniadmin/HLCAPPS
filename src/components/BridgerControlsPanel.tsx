@@ -543,7 +543,7 @@ export function BridgerControlsPanel({ data, onRefresh, canManage }: BridgerCont
       <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
         <div className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
           <FileSearch className="w-3.5 h-3.5" />
-          <span>Stored Results Lookup (Tests 07A / 07B — IResults/SearchResultRecords)</span>
+          <span>Stored Results Lookup (Tests 07A / 07B - IResults/SearchResultRecords)</span>
         </div>
         <div className="flex flex-wrap gap-2 items-end">
           <div className="flex-1 min-w-[200px]">
@@ -618,7 +618,7 @@ export function BridgerControlsPanel({ data, onRefresh, canManage }: BridgerCont
       {/* Tests 07C / 08 / 09C: Alert Details Read-Only Inspector */}
       <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
         <div className="font-semibold text-slate-800 dark:text-slate-200">
-          Read-Only Alert Details (Tests 07C / 08 / 09C — IResults/GetResultRecords)
+          Read-Only Alert Details (Tests 07C / 08 / 09C - IResults/GetResultRecords)
         </div>
         <div className="flex flex-wrap gap-2">
           <input

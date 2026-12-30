@@ -26,6 +26,7 @@ import {
   WorkflowConfigVersion,
 } from '../types/domain';
 import type { ThreeESyncResponse } from '../../supabase/functions/integration-3e-sync/index.ts';
+import type { AccessMatrixConfig, EffectiveAccess } from './accessControl';
 
 export interface BootstrapPayload {
   activeUser: UserPersona;
@@ -76,6 +77,8 @@ export interface BootstrapPayload {
   lateralHires: LateralHireDisclosure[];
   delegations: DelegationRule[];
   complianceSettings: ComplianceSettings;
+  accessMatrix?: AccessMatrixConfig;
+  effectiveAccess?: EffectiveAccess;
   breakGlassRequests: BreakGlassRequest[];
   accessRecertifications: AccessRecertificationRecord[];
   partnerEaMappings?: PartnerEaMapping[];
@@ -291,7 +294,7 @@ export async function apiRequest<T>(
         looksLikeGatewayError
           ? `Gateway timeout or server error from ${path} (${detail}). Try again or check server logs.`
           : looksLikeHtml
-            ? `Received an unexpected HTML response from ${path} (${detail} — session redirect, timeout, or missing route).`
+            ? `Received an unexpected HTML response from ${path} (${detail} - session redirect, timeout, or missing route).`
             : `Unexpected non-JSON response from ${path} (${detail}).`
       ) as Error & { status?: number; code?: string };
       err.status = res.status;
@@ -323,7 +326,7 @@ export async function fetchApiBlob(
 }
 
 export function formatGstDateTime(isoUtc?: string): string {
-  if (!isoUtc) return '—';
+  if (!isoUtc) return '-';
   try {
     return (
       new Intl.DateTimeFormat('en-GB', {

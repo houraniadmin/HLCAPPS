@@ -367,8 +367,8 @@ export function registerUserGroupRoutes(
           id,
           name: snap.displayName || snap.email,
           email: snap.email,
-          office: snap.officeLocation || '—',
-          practice: snap.department || '—',
+          office: snap.officeLocation || '-',
+          practice: snap.department || '-',
           jobTitle: snap.jobTitle || 'Entra ID User',
           role: 'none',
           roleLabel: 'Synced (Entra ID)',
@@ -401,8 +401,8 @@ export function registerUserGroupRoutes(
         id,
         name: p.displayName || p.email || p.id,
         email: emailKey && !isSynthetic3EEmail(emailKey) ? (p.email ?? '') : '',
-        office: p.officeCode || '—',
-        practice: p.practiceCode || '—',
+        office: p.officeCode || '-',
+        practice: p.practiceCode || '-',
         jobTitle: p.title || 'Elite 3E User',
         role: 'none',
         roleLabel: 'Synced (Elite 3E)',
@@ -1632,7 +1632,7 @@ export function registerUserGroupRoutes(
       for (const raw of rawValues) {
         if (!raw) continue;
         const low = raw.trim().toLowerCase();
-        if (!low || low === '—') continue;
+        if (!low || low === '-') continue;
         // Extract trailing code in parens e.g. "Dubai (HLC) (20)" -> "20"
         const parenCodeMatch = low.match(/\(([^()]{1,20})\)\s*$/);
         const parenCode = parenCodeMatch ? parenCodeMatch[1].trim() : '';
@@ -1820,7 +1820,7 @@ export function registerUserGroupRoutes(
           role: initialRole,
           roles: initialRole === 'none' ? [] : [initialRole],
           roleLabel: getDefaultRoleLabel(initialRole),
-          office: snap.officeLocation || partner?.officeCode || '—',
+          office: snap.officeLocation || partner?.officeCode || '-',
           practice: snap.department || 'General',
           department: snap.department || 'General',
           entraObjectId: snap.entraObjectId,
@@ -1881,7 +1881,7 @@ export function registerUserGroupRoutes(
       }
     }
 
-    // 3. Also evaluate Elite 3E synced people (Offices from 3E) — never duplicate existing users
+    // 3. Also evaluate Elite 3E synced people (Offices from 3E) - never duplicate existing users
     //    and always prefer matching real RBAC / Entra ID users over synthetic @3e-synced.local rows.
     const personaNameCounts = new Map<string, number>();
     for (const u of state.personas) {
@@ -3025,9 +3025,9 @@ export function registerUserGroupRoutes(
         email: p.email ?? linkedUser?.email ?? '',
         linkedUserEmail: linkedUser?.email ?? null,
         linkedUserName: linkedUser?.name ?? null,
-        office: p.officeCode ?? linkedUser?.office ?? '—',
-        practice: p.practiceCode ?? linkedUser?.practice ?? '—',
-        title: p.title ?? linkedUser?.jobTitle ?? '—',
+        office: p.officeCode ?? linkedUser?.office ?? '-',
+        practice: p.practiceCode ?? linkedUser?.practice ?? '-',
+        title: p.title ?? linkedUser?.jobTitle ?? '-',
         source: p.source,
         linkStatus: linkedUser
           ? p.linkMethod === 'manual_admin'

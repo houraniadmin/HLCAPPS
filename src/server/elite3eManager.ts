@@ -62,7 +62,7 @@ export interface Elite3EAppRegistrationOption {
   id: 'app_reg_1' | 'app_reg_2';
   label: string;
   clientId: string;
-  objectId: string; // Informational only — never used for authentication
+  objectId: string; // Informational only - never used for authentication
 }
 
 export const ELITE3E_TENANT_ID = '12fec9fe-650c-437f-8708-95038492c8fd';
@@ -160,7 +160,7 @@ interface StoredConnectionConfig {
   baseUrl: string;
   integrationApiUrl?: string;
   instanceId: string;
-  restTestPath?: string; // Confirmed documented GET endpoint ONLY — never invented
+  restTestPath?: string; // Confirmed documented GET endpoint ONLY - never invented
   timeoutMs: number;
   authStatus: Elite3EConnectionStatus;
   apiStatus: Elite3EConnectionStatus;
@@ -462,7 +462,7 @@ function saveSnapshot(): void {
     fs.mkdirSync(path.dirname(SNAPSHOT_PATH), { recursive: true });
     const configs: Partial<Record<Elite3EConnectionId, Partial<StoredConnectionConfig>>> = {};
     for (const [id, c] of configsMap.entries()) {
-      // Strictly non-secret metadata only — never persist secrets or access tokens
+      // Strictly non-secret metadata only - never persist secrets or access tokens
       configs[id] = {
         tenantId: c.tenantId,
         tokenUrl: c.tokenUrl,
@@ -757,7 +757,7 @@ export async function updateElite3EConnectionConfig(
       nextAssigned = 'custom';
       const customId = String(patch.clientId ?? '').trim();
       if (customId && !UUID_RE.test(customId)) {
-        return { ok: false, status: 400, error: 'Client ID must be a valid Application (Client) ID GUID — never an Object ID.' };
+        return { ok: false, status: 400, error: 'Client ID must be a valid Application (Client) ID GUID - never an Object ID.' };
       }
       const objMatch = ELITE3E_APP_REGISTRATIONS.find(
         (a) => customId && a.objectId.toLowerCase() === customId.toLowerCase()
@@ -1005,7 +1005,7 @@ async function acquireIndependentToken(
       } catch {
         // Keep safeText
       }
-      const summary = `${resp.status} — ${getHttpDiagnostic(resp.status)}`;
+      const summary = `${resp.status} - ${getHttpDiagnostic(resp.status)}`;
       let shapeHint = '';
       if (errDesc.includes('AADSTS7000215')) {
         const rawEnv = process.env[cfg.secretEnvVar] ?? '';
@@ -1036,7 +1036,7 @@ async function acquireIndependentToken(
           notes.push('had leading/trailing whitespace');
         }
         if (encodingChecks.length > 1) {
-          notes.push('all encodings rejected by Entra — stored secret value differs from working Postman secret');
+          notes.push('all encodings rejected by Entra - stored secret value differs from working Postman secret');
         }
         shapeHint = ` [Diagnostic ${cfg.secretEnvVar}: ${notes.join('; ')}]`;
       }
@@ -1171,7 +1171,7 @@ export async function testElite3EConnection(
   );
   if (objectIdMatch) {
     coreMissing.push(
-      `Client ID matches Object ID of ${objectIdMatch.label} — use Application (Client) ID "${objectIdMatch.clientId}" instead.`
+      `Client ID matches Object ID of ${objectIdMatch.label} - use Application (Client) ID "${objectIdMatch.clientId}" instead.`
     );
   }
 
@@ -1257,7 +1257,7 @@ export async function testElite3EConnection(
 
   // Determine authenticated read-only test endpoint
   // OData: $metadata (standard OData protocol endpoint)
-  // REST: ONLY use user-confirmed restTestPath — NEVER invent REST API paths!
+  // REST: ONLY use user-confirmed restTestPath - NEVER invent REST API paths!
   if (cfg.protocol === 'rest' && !cfg.restTestPath?.trim()) {
     const waitStage: Elite3EStageResult = {
       stage: 'api_connectivity',
@@ -1363,10 +1363,10 @@ export async function testElite3EConnection(
         stage: 'api_authorization',
         ok: false,
         httpStatus: resp.status,
-        summary: `${resp.status} — ${diagnostic}`,
+        summary: `${resp.status} - ${diagnostic}`,
         detail: detail || diagnostic,
       });
-      const combinedErr = detail && detail !== diagnostic ? `${resp.status} — ${diagnostic}: ${detail}` : `${resp.status} — ${diagnostic}`;
+      const combinedErr = detail && detail !== diagnostic ? `${resp.status} - ${diagnostic}: ${detail}` : `${resp.status} - ${diagnostic}`;
       cfg.apiStatus = 'Connection Failed';
       cfg.lastError = combinedErr;
       cfg.lastStages = stages;
@@ -1387,12 +1387,12 @@ export async function testElite3EConnection(
     if (!resp.ok) {
       const detail = redactSecrets(bodyText.slice(0, 260), [tokenRes.accessToken, clientSecret]);
       const traceInfo = probeTrace.length > 1 ? ` [Tried: ${probeTrace.join('; ')}]` : '';
-      const combinedErr = `${resp.status} — ${diagnostic}${detail && detail !== diagnostic ? `: ${detail}` : ''}${traceInfo}`;
+      const combinedErr = `${resp.status} - ${diagnostic}${detail && detail !== diagnostic ? `: ${detail}` : ''}${traceInfo}`;
       stages.push({
         stage: 'api_connectivity',
         ok: false,
         httpStatus: resp.status,
-        summary: `${resp.status} — ${diagnostic}`,
+        summary: `${resp.status} - ${diagnostic}`,
         detail: `${detail || diagnostic}${traceInfo}`,
       });
       cfg.apiStatus = 'Connection Failed';
@@ -1412,7 +1412,7 @@ export async function testElite3EConnection(
       return { ok: false, connection: toView(cfg), stages };
     }
 
-    // Do NOT return sensitive Elite 3E payload contents from connection test — metadata summary only!
+    // Do NOT return sensitive Elite 3E payload contents from connection test - metadata summary only!
     stages.push({
       stage: 'api_authorization',
       ok: true,
@@ -1423,7 +1423,7 @@ export async function testElite3EConnection(
       stage: 'api_connectivity',
       ok: true,
       httpStatus: resp.status,
-      summary: `${resp.status} — ${diagnostic} (${durationMs} ms via ${testUrl.split('?')[0]})`,
+      summary: `${resp.status} - ${diagnostic} (${durationMs} ms via ${testUrl.split('?')[0]})`,
     });
     stages.push({
       stage: 'data_retrieval',
@@ -1766,7 +1766,7 @@ export async function lookupElite3EFullPersonProfile(params: {
     if (desc) deptName = `${desc} (${rawDept})`;
   }
 
-  // Step 4: Email resolution — try Timekeeper.WF_User -> NxBaseUser / NxUser first
+  // Step 4: Email resolution - try Timekeeper.WF_User -> NxBaseUser / NxUser first
   // (Verified: E3E.OData.AllTypes.Site does NOT have an 'Entity' attribute.)
   let wfUserEmail: string | null = null;
   const wfUserId = pickFieldStr(timekeeper, ['WF_User', 'NxUser', 'NxBaseUser']);
@@ -1892,7 +1892,7 @@ export async function lookupElite3EFullPersonProfile(params: {
 }
 
 /**
- * Read-only REST API Preview GET helper — requires an explicit documented relative path.
+ * Read-only REST API Preview GET helper - requires an explicit documented relative path.
  * Never invents REST endpoints and never performs writes.
  */
 export async function executeRestPreviewGet(params: {
@@ -1954,7 +1954,7 @@ export async function executeRestPreviewGet(params: {
 
 // ---------------------------------------------------------------------------
 // Live Read-Only Wiring Helpers (Directory Sync, New Request Pre-fill, Metadata Discovery)
-// Strictly uses odata_preview isolated token cache — NEVER touches Production or REST tokens.
+// Strictly uses odata_preview isolated token cache - NEVER touches Production or REST tokens.
 // ---------------------------------------------------------------------------
 
 let cachedDiscoveredEntitySets: { sets: string[]; fetchedAtMs: number; baseUrl: string } | null = null;
@@ -2158,7 +2158,7 @@ export async function discoverODataPreviewEntitySets(actorName: string): Promise
       lastStatus = resp.status;
       const body = await resp.text();
       if (!resp.ok) {
-        lastErr = `${resp.status} — ${getHttpDiagnostic(resp.status)}: ${redactSecrets(body.slice(0, 240), [tokenRes.accessToken])}`;
+        lastErr = `${resp.status} - ${getHttpDiagnostic(resp.status)}: ${redactSecrets(body.slice(0, 240), [tokenRes.accessToken])}`;
         if (resp.status === 404) continue;
         break;
       }
@@ -2230,10 +2230,12 @@ function buildODataQueryString(opts: {
   skip?: number;
   filter?: string;
   select?: string;
+  expand?: string;
 }): string {
   const parts: string[] = [];
   if (opts.filter?.trim()) parts.push(`$filter=${encodeURIComponent(opts.filter.trim())}`);
   if (opts.select?.trim()) parts.push(`$select=${opts.select.trim()}`);
+  if (opts.expand?.trim()) parts.push(`$expand=${opts.expand.trim()}`);
   if (typeof opts.top === 'number' && Number.isFinite(opts.top) && opts.top > 0) {
     parts.push(`$top=${Math.max(1, Math.min(500, Math.round(opts.top)))}`);
   }
@@ -2252,6 +2254,7 @@ async function fetchODataPreviewPages(params: {
   maxRecords?: number;
   filter?: string;
   select?: string;
+  expand?: string;
 }): Promise<
   | { ok: true; rows: Array<Record<string, unknown>>; truncated: boolean; totalCount?: number }
   | { ok: false; status: number; error: string }
@@ -2267,6 +2270,7 @@ async function fetchODataPreviewPages(params: {
     top: hasExplicitTop ? params.top : undefined,
     filter: params.filter,
     select: params.select,
+    expand: params.expand,
   };
   const queryStr = buildODataQueryString(baseQueryOpts);
   let nextUrl: string | null = `${cleanBase}/${encodeURIComponent(normalizedSet)}${queryStr ? `?${queryStr}` : ''}`;
@@ -2306,7 +2310,7 @@ async function fetchODataPreviewPages(params: {
       return {
         ok: false,
         status: resp.status,
-        error: `${resp.status} — ${getHttpDiagnostic(resp.status)}: ${redactSecrets(text.slice(0, 240), [params.accessToken])}`,
+        error: `${resp.status} - ${getHttpDiagnostic(resp.status)}: ${redactSecrets(text.slice(0, 240), [params.accessToken])}`,
       };
     }
     let parsed: {
@@ -2335,7 +2339,7 @@ async function fetchODataPreviewPages(params: {
 
     const firstRowFp = JSON.stringify(pageRows[0]).slice(0, 240);
     if (page > 0 && seenFirstRowFingerprints.has(firstRowFp)) {
-      // Server ignored $skip or looped back to page 1 — stop immediately
+      // Server ignored $skip or looped back to page 1 - stop immediately
       break;
     }
     seenFirstRowFingerprints.add(firstRowFp);
@@ -2368,7 +2372,7 @@ async function fetchODataPreviewPages(params: {
       if (page === maxPages - 1) truncated = true;
       nextUrl = resolved.toString();
     } else if (!hasExplicitTop && pageRows.length === firstPageSize && [50, 100, 200, 250, 500, 1000].includes(pageRows.length)) {
-      // Some OData servers enforce a default page size without emitting @odata.nextLink — safely probe $skip
+      // Some OData servers enforce a default page size without emitting @odata.nextLink - safely probe $skip
       if (page === maxPages - 1) {
         truncated = true;
         break;
@@ -2629,7 +2633,7 @@ export async function syncFromElite3EODataPreview(params: {
             warnings.push(`${label} (${normalized}): query succeeded with 0 rows.`);
           } else if (res.truncated) {
             warnings.push(
-              `${label} (${normalized}): fetched ${res.rows.length.toLocaleString()} row(s) — safety limit reached; additional records exist in Elite 3E.`
+              `${label} (${normalized}): fetched ${res.rows.length.toLocaleString()} row(s) - safety limit reached; additional records exist in Elite 3E.`
             );
           }
           return { setName: normalized, rows: res.rows, deltaUsed: attempt.mode !== 'full' };
@@ -2672,7 +2676,7 @@ export async function syncFromElite3EODataPreview(params: {
   const noteUnmapped = (label: string, setName: string | null, rawRows: Array<Record<string, unknown>>, mappedCount: number) => {
     if (rawRows.length > 0 && mappedCount === 0) {
       const sampleKeys = Object.keys(rawRows[0]).slice(0, 18).join(', ');
-      warnings.push(`${label} (${setName ?? 'unknown'}): returned ${rawRows.length} row(s), 0 mapped — field names: [${sampleKeys}]`);
+      warnings.push(`${label} (${setName ?? 'unknown'}): returned ${rawRows.length} row(s), 0 mapped - field names: [${sampleKeys}]`);
     }
   };
 
@@ -2943,7 +2947,7 @@ export async function syncFromElite3EODataPreview(params: {
   if (clients.length > 0 && clientsMissingTk > clients.length * 0.5 && clientRows[0]) {
     const sampleKeys = Object.keys(clientRows[0]).slice(0, 24).join(', ');
     warnings.push(
-      `Clients (${clientRes.setName ?? 'Client'}): ${clientsMissingTk}/${clients.length} rows missing Resp. TK — field names: [${sampleKeys}]`
+      `Clients (${clientRes.setName ?? 'Client'}): ${clientsMissingTk}/${clients.length} rows missing Resp. TK - field names: [${sampleKeys}]`
     );
   }
 
@@ -3232,7 +3236,7 @@ export async function syncFromElite3EODataPreview(params: {
             if (rangeHits > 0) return;
           }
           const tried = fieldSpecs.map((f) => (f.isNumeric ? f.field : `'${f.field}'`)).join(', ');
-          lookupDiagWarning = `Lookup on ${entitySet} rejected filter fields [${tried}] (sample ID: "${chunk[0]}")${last400Error ? ` — ${last400Error}` : ''}.`;
+          lookupDiagWarning = `Lookup on ${entitySet} rejected filter fields [${tried}] (sample ID: "${chunk[0]}")${last400Error ? ` - ${last400Error}` : ''}.`;
           return;
         }
       }
@@ -3407,7 +3411,7 @@ export async function syncFromElite3EODataPreview(params: {
   if (arBilling.length > 0 && (arMissingClient > arBilling.length * 0.5 || arMissingMatter > arBilling.length * 0.5) && arRows[0]) {
     const sampleKeys = Object.keys(arRows[0]).slice(0, 24).join(', ');
     warnings.push(
-      `AR/Billing (${arRes.setName ?? 'ARMaster'}): ${arMissingClient}/${arBilling.length} missing Client #, ${arMissingMatter}/${arBilling.length} missing Matter # (ARMaster exposes Matter -> MattIndex, not Client directly) — field names: [${sampleKeys}]`
+      `AR/Billing (${arRes.setName ?? 'ARMaster'}): ${arMissingClient}/${arBilling.length} missing Client #, ${arMissingMatter}/${arBilling.length} missing Matter # (ARMaster exposes Matter -> MattIndex, not Client directly) - field names: [${sampleKeys}]`
     );
   }
 
@@ -3477,14 +3481,49 @@ export async function syncFromElite3EODataPreview(params: {
   };
 }
 
-export async function searchElite3EODataPreviewParties(params: {
+export interface Elite3ELiveClientCandidate {
+  clientIndex: string | null;
+  clientNumber: string;
+  entityNo: string | null;
+  clientName: string;
+  status: string;
+  clientType: string;
+  isActive: boolean;
+  currency: string | null;
+  openTkprNumber: string | null;
+  openTkprName: string | null;
+  taxId: string | null;
+  country: string | null;
+  jurisdiction: string | null;
+}
+
+function buildCaseInsensitiveClientFilters(cleanQuery: string): string[] {
+  const esc = (s: string) => s.replace(/'/g, "''");
+  const lower = cleanQuery.toLowerCase();
+  const title = cleanQuery
+    .split(/\s+/)
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : ''))
+    .join(' ');
+  const upper = cleanQuery.toUpperCase();
+  const variants = Array.from(new Set([cleanQuery, title, upper].filter(Boolean)));
+  const fallbackOrs = variants.map((v) => `contains(DisplayName,'${esc(v)}')`);
+  fallbackOrs.push(`contains(Number,'${esc(cleanQuery)}')`);
+  return [
+    `contains(tolower(DisplayName),'${esc(lower)}') or contains(tolower(Number),'${esc(lower)}')`,
+    fallbackOrs.join(' or '),
+    `contains(DisplayName,'${esc(cleanQuery)}')`,
+  ];
+}
+
+export async function searchElite3EODataPreviewClients(params: {
   query: string;
   actorName: string;
   top?: number;
 }): Promise<{
   ok: boolean;
-  candidates: ThreeEPartyRecord[];
+  candidates: Elite3ELiveClientCandidate[];
   entitySetUsed?: string;
+  filterUsed?: string;
   error?: string;
 }> {
   const cleanQuery = params.query.replace(/[\r\n\t]+/g, ' ').trim();
@@ -3504,48 +3543,121 @@ export async function searchElite3EODataPreviewParties(params: {
   const discovered = meta.ok ? meta.entitySets : [];
   const entitySet =
     discovered.length > 0
-      ? matchEntitySet(discovered, ['Clients', 'Client', 'Entities', 'Entity', 'NxClient'])
-      : 'Clients';
+      ? matchEntitySet(discovered, ['Client', 'Clients', 'NxClient'])
+      : 'Client';
   if (!entitySet) {
-    return { ok: false, candidates: [], error: 'No matching Client/Entity OData EntitySet discovered in $metadata.' };
+    return { ok: false, candidates: [], error: 'No matching Client OData EntitySet discovered in $metadata.' };
   }
 
-  // Safely escape single quotes to prevent OData filter injection
-  const escaped = cleanQuery.replace(/'/g, "''");
-  const filter = `contains(DisplayName,'${escaped}')`;
-  const res = await fetchODataPreviewPages({
-    cfg,
-    accessToken: tokenRes.accessToken,
-    entitySet,
-    top: Math.max(1, Math.min(20, params.top ?? 10)),
-    maxPages: 1,
-    filter,
-  });
+  const filters = buildCaseInsensitiveClientFilters(cleanQuery);
+  const top = Math.max(1, Math.min(25, params.top ?? 15));
+  let finalRes:
+    | { ok: true; rows: Array<Record<string, unknown>>; truncated: boolean; totalCount?: number }
+    | { ok: false; status: number; error: string }
+    | null = null;
+  let filterUsed = '';
 
-  if (!res.ok) {
-    return { ok: false, candidates: [], entitySetUsed: entitySet, error: res.error };
+  for (const filter of filters) {
+    filterUsed = filter;
+    // Prefer expanding OpenTkprRel so partner name/number come directly from live 3E
+    let attempt = await fetchODataPreviewPages({
+      cfg,
+      accessToken: tokenRes.accessToken,
+      entitySet,
+      top,
+      maxPages: 1,
+      filter,
+      expand: 'OpenTkprRel',
+    });
+    if (!attempt.ok && (attempt.status === 400 || attempt.status === 501)) {
+      attempt = await fetchODataPreviewPages({
+        cfg,
+        accessToken: tokenRes.accessToken,
+        entitySet,
+        top,
+        maxPages: 1,
+        filter,
+      });
+    }
+    finalRes = attempt;
+    if (attempt.ok) break;
+    // Only try the next filter syntax if the server rejected the filter syntax (400/501)
+    if (attempt.status !== 400 && attempt.status !== 501) break;
   }
 
-  const candidates: ThreeEPartyRecord[] = res.rows
+  if (!finalRes || !finalRes.ok) {
+    return {
+      ok: false,
+      candidates: [],
+      entitySetUsed: entitySet,
+      filterUsed,
+      error: finalRes && !finalRes.ok ? finalRes.error : 'Live Elite 3E client search failed.',
+    };
+  }
+
+  const candidates: Elite3ELiveClientCandidate[] = finalRes.rows
     .map((r) => {
-      const threeEPartyId = pickStr(r, ['Number', 'ClientNumber', 'EntIndex', 'EntityId', 'Id']);
-      const nameEn = pickStr(r, ['DisplayName', 'Name', 'ClientName', 'FormattedName'], threeEPartyId);
-      if (!threeEPartyId || !nameEn) return null;
-      const country = pickStr(r, ['Country', 'Jurisdiction', 'Nationality'], 'UAE (Onshore)');
+      const clientNumber = pickStr(r, ['Number', 'ClientNumber', 'AltNumber']);
+      const clientName = pickStr(r, ['DisplayName', 'Name', 'ClientName', 'FormattedName'], clientNumber);
+      if (!clientNumber && !clientName) return null;
+      const clientIndexRaw = findPropCaseInsensitive(r, 'ClientIndex');
+      const entityNoRaw = findPropCaseInsensitive(r, 'Entity');
+      const openTkprRel = findPropCaseInsensitive(r, 'OpenTkprRel');
+      const tkprObj = openTkprRel && typeof openTkprRel === 'object' ? (openTkprRel as Record<string, unknown>) : null;
+      const statusRaw = pickStr(r, ['CliStatusType', 'Status'], 'Open');
+      const cliTypeRaw = pickStr(r, ['CliType', 'Type'], 'Org');
+      const currencyRaw = pickStr(r, ['Currency']).toUpperCase() || null;
+      const vatRaw = pickStr(r, ['VATRegistration', 'TaxNum', 'TradeLicense', 'RegistrationNumber']) || null;
+      const countryRaw = pickStr(r, ['Country', 'Nationality']) || null;
+      const jurisdictionRaw = pickStr(r, ['Jurisdiction', 'State']) || null;
+      const lowerStatus = statusRaw.toLowerCase();
       return {
-        threeEPartyId,
-        nameEn,
-        nameAr: pickStr(r, ['ArabicName', 'NameAr', 'AltName']) || undefined,
-        partyType: 'company',
-        tradeLicenseOrPassport:
-          pickStr(r, ['TaxNum', 'TradeLicense', 'RegistrationNumber', 'LicenseNo']) || undefined,
-        jurisdiction: pickStr(r, ['Jurisdiction', 'State', 'Country'], country),
-        country,
-      } satisfies ThreeEPartyRecord;
+        clientIndex: clientIndexRaw !== undefined && clientIndexRaw !== null ? String(clientIndexRaw) : null,
+        clientNumber: clientNumber || (clientIndexRaw !== undefined && clientIndexRaw !== null ? String(clientIndexRaw) : ''),
+        entityNo: entityNoRaw !== undefined && entityNoRaw !== null ? String(entityNoRaw) : null,
+        clientName,
+        status: statusRaw,
+        clientType: cliTypeRaw,
+        isActive: !lowerStatus.includes('close') && !lowerStatus.includes('inact'),
+        currency: currencyRaw,
+        openTkprNumber: tkprObj ? pickStr(tkprObj, ['Number', 'AltNumber']) || null : null,
+        openTkprName: tkprObj ? pickStr(tkprObj, ['DisplayName', 'SortName', 'BillName']) || null : null,
+        taxId: vatRaw,
+        country: countryRaw,
+        jurisdiction: jurisdictionRaw,
+      } satisfies Elite3ELiveClientCandidate;
     })
-    .filter((x): x is NonNullable<typeof x> => x !== null) as ThreeEPartyRecord[];
+    .filter((x): x is NonNullable<typeof x> => x !== null) as Elite3ELiveClientCandidate[];
 
-  return { ok: true, candidates, entitySetUsed: entitySet };
+  return { ok: true, candidates, entitySetUsed: entitySet, filterUsed };
+}
+
+export async function searchElite3EODataPreviewParties(params: {
+  query: string;
+  actorName: string;
+  top?: number;
+}): Promise<{
+  ok: boolean;
+  candidates: ThreeEPartyRecord[];
+  entitySetUsed?: string;
+  error?: string;
+}> {
+  const res = await searchElite3EODataPreviewClients(params);
+  if (!res.ok) {
+    return { ok: false, candidates: [], entitySetUsed: res.entitySetUsed, error: res.error };
+  }
+  const candidates: ThreeEPartyRecord[] = res.candidates.map((c) => {
+    const country = c.country || c.jurisdiction || 'UAE (Onshore)';
+    return {
+      threeEPartyId: c.clientNumber,
+      nameEn: c.clientName,
+      partyType: c.clientType.toLowerCase().includes('pers') || c.clientType.toLowerCase().includes('ind') ? 'individual' : 'company',
+      tradeLicenseOrPassport: c.taxId || undefined,
+      jurisdiction: c.jurisdiction || country,
+      country,
+    } satisfies ThreeEPartyRecord;
+  });
+  return { ok: true, candidates, entitySetUsed: res.entitySetUsed };
 }
 
 // ---------------------------------------------------------------------------
@@ -3903,7 +4015,7 @@ export async function syncElite3EListingFromPreview(params: {
     ]);
 
     if (!clientsRes.ok && !personsRes.ok && !orgsRes.ok) {
-      lastError = `${attempt.protocol.toUpperCase()} endpoints unreachable — Clients: ${clientsRes.error}; Persons: ${personsRes.error}; Orgs: ${orgsRes.error}`;
+      lastError = `${attempt.protocol.toUpperCase()} endpoints unreachable - Clients: ${clientsRes.error}; Persons: ${personsRes.error}; Orgs: ${orgsRes.error}`;
       warnings.push(lastError);
       continue;
     }

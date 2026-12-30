@@ -334,7 +334,7 @@ export function Elite3EIntegrationManagement({
       } else {
         setNotice({
           type: 'error',
-          text: `${conn.name}: ${res.connection.apiStatus} — ${res.connection.lastError ?? 'Review diagnostic logs.'}`,
+          text: `${conn.name}: ${res.connection.apiStatus} - ${res.connection.lastError ?? 'Review diagnostic logs.'}`,
         });
       }
     } catch (err) {
@@ -500,7 +500,7 @@ export function Elite3EIntegrationManagement({
               Elite 3E Integration Management
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Four isolated Microsoft Entra ID OAuth 2.0 (<span className="font-mono">client_credentials</span>) configurations — separate token caches per protocol and environment. Read-only operations only; client secrets stay strictly in server-side environment secrets and are never entered or stored in the browser.
+              Four isolated Microsoft Entra ID OAuth 2.0 (<span className="font-mono">client_credentials</span>) configurations - separate token caches per protocol and environment. Read-only operations only; client secrets stay strictly in server-side environment secrets and are never entered or stored in the browser.
             </p>
           </div>
           <button
@@ -834,16 +834,16 @@ export function Elite3EIntegrationManagement({
                       <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[11px]">
                         <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
                           <div className="text-slate-400">Display Name</div>
-                          <div className="font-semibold text-slate-900 dark:text-slate-100">{profileResult.summary.displayName ?? '—'}</div>
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">{profileResult.summary.displayName ?? '-'}</div>
                         </div>
                         <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
                           <div className="text-slate-400">Email (Address)</div>
-                          <div className="font-mono text-slate-900 dark:text-slate-100 break-all">{profileResult.summary.email ?? '—'}</div>
+                          <div className="font-mono text-slate-900 dark:text-slate-100 break-all">{profileResult.summary.email ?? '-'}</div>
                         </div>
                         <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
                           <div className="text-slate-400">Title (raw / resolved)</div>
                           <div className="font-semibold text-slate-900 dark:text-slate-100">
-                            {profileResult.summary.resolvedTitle ?? '—'}
+                            {profileResult.summary.resolvedTitle ?? '-'}
                             {profileResult.summary.rawTitle &&
                               profileResult.summary.rawTitle !== profileResult.summary.resolvedTitle && (
                                 <span className="ml-1 font-mono font-normal text-slate-500">({profileResult.summary.rawTitle})</span>
@@ -853,30 +853,30 @@ export function Elite3EIntegrationManagement({
                         <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
                           <div className="text-slate-400">Office / Department</div>
                           <div className="font-mono text-slate-900 dark:text-slate-100">
-                            {profileResult.summary.office ?? '—'} · {profileResult.summary.department ?? profileResult.summary.practiceGroup ?? '—'}
+                            {profileResult.summary.office ?? '-'} · {profileResult.summary.department ?? profileResult.summary.practiceGroup ?? '-'}
                           </div>
                         </div>
                         <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
                           <div className="text-slate-400">EntIndex / EntityType</div>
                           <div className="font-mono text-slate-900 dark:text-slate-100">
-                            {profileResult.summary.entIndex ?? '—'} · {profileResult.summary.entityType ?? '—'}
+                            {profileResult.summary.entIndex ?? '-'} · {profileResult.summary.entityType ?? '-'}
                           </div>
                         </div>
                         <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
                           <div className="text-slate-400">TkprIndex / Number</div>
                           <div className="font-mono text-slate-900 dark:text-slate-100">
-                            {profileResult.summary.tkprIndex ?? '—'} · {profileResult.summary.timekeeperNumber ?? profileResult.summary.loadNumber ?? '—'}
+                            {profileResult.summary.tkprIndex ?? '-'} · {profileResult.summary.timekeeperNumber ?? profileResult.summary.loadNumber ?? '-'}
                           </div>
                         </div>
                         <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
                           <div className="text-slate-400">Section / Practice</div>
                           <div className="font-mono text-slate-900 dark:text-slate-100">
-                            {profileResult.summary.section ?? '—'} · {profileResult.summary.practiceGroup ?? '—'}
+                            {profileResult.summary.section ?? '-'} · {profileResult.summary.practiceGroup ?? '-'}
                           </div>
                         </div>
                         <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
                           <div className="text-slate-400">Timekeeper Status</div>
-                          <div className="font-mono text-slate-900 dark:text-slate-100">{profileResult.summary.status ?? '—'}</div>
+                          <div className="font-mono text-slate-900 dark:text-slate-100">{profileResult.summary.status ?? '-'}</div>
                         </div>
                       </div>
                     )}
@@ -918,7 +918,7 @@ export function Elite3EIntegrationManagement({
                 <div className="space-y-1.5">
                   <div className="text-[11px] text-slate-500">
                     Discovered EntitySets ({discoveredSets.length}
-                    {discoverMeta?.urlUsed ? ` · ${discoverMeta.urlUsed}` : ''}) — click to populate:
+                    {discoverMeta?.urlUsed ? ` · ${discoverMeta.urlUsed}` : ''}) - click to populate:
                   </div>
                   <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
                     {discoveredSets.map((es) => (
@@ -995,7 +995,7 @@ export function Elite3EIntegrationManagement({
               {qResult && (
                 <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded space-y-1.5">
                   <div className="font-mono font-medium">
-                    HTTP {qResult.status} — {qResult.diagnostic}
+                    HTTP {qResult.status} - {qResult.diagnostic}
                   </div>
                   {qResult.error && (
                     <div className="text-red-700 dark:text-red-400 font-mono text-[11px]">{qResult.error}</div>
@@ -1255,7 +1255,7 @@ export function Elite3EIntegrationManagement({
             <div className="flex items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-3">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Diagnostics & Redacted Logs — {logsConn.name}
+                  Diagnostics & Redacted Logs - {logsConn.name}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   All client secrets, bearer tokens, and JWT values are automatically scrubbed before display or storage.
@@ -1274,7 +1274,7 @@ export function Elite3EIntegrationManagement({
               {logsConn.lastStages.length === 0 ? (
                 <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded text-xs text-slate-500">
                   {logsConn.isPlaceholder
-                    ? 'Production placeholder is disabled — no authentication or API calls have been attempted.'
+                    ? 'Production placeholder is disabled - no authentication or API calls have been attempted.'
                     : 'No connection test has been run yet.'}
                 </div>
               ) : (

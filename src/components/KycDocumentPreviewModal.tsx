@@ -49,7 +49,7 @@ interface Props {
 }
 
 function formatFileSize(bytes: number): string {
-  if (!bytes || bytes <= 0) return '—';
+  if (!bytes || bytes <= 0) return '-';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
@@ -513,9 +513,9 @@ export function KycDocumentPreviewModal({
                       {currentDoc.extractionStatus === 'extracted'
                         ? 'Auto-Extracted Fields Ready for Verification'
                         : currentDoc.extractionStatus === 'partial'
-                          ? 'Partial Extraction — Verify & Fill Missing Fields'
+                          ? 'Partial Extraction - Verify & Fill Missing Fields'
                           : currentDoc.extractionStatus === 'failed'
-                            ? 'Auto-Extraction Failed — Enter Manually'
+                            ? 'Auto-Extraction Failed - Enter Manually'
                             : currentDoc.extractionStatus === 'manual'
                               ? 'Manually Entered / Verified Metadata'
                               : 'Awaiting Extraction or Manual Entry'}
@@ -680,31 +680,31 @@ export function KycDocumentPreviewModal({
                     <div className="col-span-2">
                       <div className="text-[10px] uppercase tracking-wider text-slate-400">Holder / Entity Name</div>
                       <div className="font-medium text-slate-900 dark:text-slate-100 mt-0.5">
-                        {currentDoc.holderName || '—'}
+                        {currentDoc.holderName || '-'}
                       </div>
                     </div>
                     <div className="col-span-2">
                       <div className="text-[10px] uppercase tracking-wider text-slate-400">Document No.</div>
                       <div className="font-mono text-slate-900 dark:text-slate-100 mt-0.5">
-                        {currentDoc.documentNumber || '—'}
+                        {currentDoc.documentNumber || '-'}
                       </div>
                     </div>
                     <div>
                       <div className="text-[10px] uppercase tracking-wider text-slate-400">Issue Date</div>
                       <div className="font-mono text-slate-900 dark:text-slate-100 mt-0.5">
-                        {currentDoc.issueDate || '—'}
+                        {currentDoc.issueDate || '-'}
                       </div>
                     </div>
                     <div>
                       <div className="text-[10px] uppercase tracking-wider text-slate-400">Expiry Date</div>
                       <div className="font-mono text-slate-900 dark:text-slate-100 mt-0.5">
-                        {currentDoc.expiryDate || '—'}
+                        {currentDoc.expiryDate || '-'}
                       </div>
                     </div>
                     <div className="col-span-2">
                       <div className="text-[10px] uppercase tracking-wider text-slate-400">Issuing Country</div>
                       <div className="text-slate-900 dark:text-slate-100 mt-0.5">
-                        {currentDoc.issuingCountry || '—'}
+                        {currentDoc.issuingCountry || '-'}
                       </div>
                     </div>
                   </div>

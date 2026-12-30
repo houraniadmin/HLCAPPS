@@ -154,7 +154,7 @@ export async function extractKycDocumentFields(params: {
   const requestBody = {
     store: false as const,
     system_instruction:
-      'You are a careful KYC/KYB compliance document reader. Extract ONLY fields that are clearly visible in the uploaded document (Emirates ID, Passport, Commercial Registration / Trade License, Visa, Bank Statement / SoF, MoA/AoA, or UBO Chart). Never guess, invent, or fabricate missing values—return empty string "" for any field not clearly readable. Format all dates strictly as YYYY-MM-DD.',
+      'You are a careful KYC/KYB compliance document reader. Extract ONLY fields that are clearly visible in the uploaded document (Emirates ID, Passport, Commercial Registration / Trade License, Visa, Bank Statement / SoF, MoA/AoA, or UBO Chart). Never guess, invent, or fabricate missing values-return empty string "" for any field not clearly readable. Format all dates strictly as YYYY-MM-DD.',
     input: [
       inputBlock,
       {
@@ -273,7 +273,7 @@ export async function extractKycDocumentFields(params: {
       note = `${summary || 'Partial fields extracted.'} Please verify and complete missing fields manually.`;
     } else {
       status = foundFields >= 3 ? 'extracted' : 'partial';
-      note = `Auto-extracted (${confidence || 'review'} confidence) — analyst must verify before committing. ${summary}`.trim();
+      note = `Auto-extracted (${confidence || 'review'} confidence) - analyst must verify before committing. ${summary}`.trim();
     }
 
     return {

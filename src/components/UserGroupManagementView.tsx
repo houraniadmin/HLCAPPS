@@ -21,6 +21,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiRequest, type BootstrapPayload, fetchApiBlob, formatGstDateTime } from '../lib/api';
 import { areRoleListsEqual, getUserRoles, isExecutiveAssistantJobTitle, normalizeUserRoles, userHasAnyRole } from '../lib/roles';
+import { AccessMatrixPanel } from './AccessMatrixPanel';
 import { PartnerEaMappingPanel } from './PartnerEaMappingPanel';
 import type {
   GroupMemberRole,
@@ -158,7 +159,7 @@ export function UserGroupManagementView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [subTab, setSubTab] = useState<'users' | 'groups' | 'partner_ea'>('users');
+  const [subTab, setSubTab] = useState<'users' | 'groups' | 'partner_ea' | 'access_matrix'>('users');
 
   // User filters
   const [userSearch, setUserSearch] = useState('');
@@ -969,7 +970,7 @@ export function UserGroupManagementView({
           ? ` Remaining: ${res.remainingPreview.map((r) => `${r.id} (${r.referenceNumber} · owner=${r.requesterId} · partner=${r.responsiblePartnerId})`).join(', ')}.`
           : '';
       setNotice(
-        `Deleted ${res.removedRequests} seeded/synthetic intake(s) (walls: ${res.removedWalls}, MLRO: ${res.removedMlroCases}, renewals: ${res.removedRenewals}). ${res.remainingRequests} intake(s) remain${res.dbSaved ? ' — PostgreSQL cleaned.' : ' locally.'}${preview}`
+        `Deleted ${res.removedRequests} seeded/synthetic intake(s) (walls: ${res.removedWalls}, MLRO: ${res.removedMlroCases}, renewals: ${res.removedRenewals}). ${res.remainingRequests} intake(s) remain${res.dbSaved ? ' - PostgreSQL cleaned.' : ' locally.'}${preview}`
       );
     } catch (err) {
       setError((err as Error).message);
@@ -998,7 +999,7 @@ export function UserGroupManagementView({
       await loadDirectory();
       onRefresh();
       setNotice(
-        `Deleted ${res.removedRequests} intake(s) (walls: ${res.removedWalls}, MLRO: ${res.removedMlroCases}, renewals: ${res.removedRenewals}). ${res.remainingRequests} intake(s) remain${res.dbSaved ? ' — PostgreSQL cleared.' : ' locally.'}`
+        `Deleted ${res.removedRequests} intake(s) (walls: ${res.removedWalls}, MLRO: ${res.removedMlroCases}, renewals: ${res.removedRenewals}). ${res.remainingRequests} intake(s) remain${res.dbSaved ? ' - PostgreSQL cleared.' : ' locally.'}`
       );
     } catch (err) {
       setError((err as Error).message);
@@ -1026,7 +1027,7 @@ export function UserGroupManagementView({
       await loadDirectory();
       onRefresh();
       setNotice(
-        `Removed ${res.removedUsers} @hourani-synthetic.ae user(s) (memberships: ${res.removedMemberships}, Partner–EA links: ${res.removedMappings}). ${res.remainingUsers} user(s) remain${res.dbSaved ? ' — PostgreSQL cleaned.' : ' locally.'}`
+        `Removed ${res.removedUsers} @hourani-synthetic.ae user(s) (memberships: ${res.removedMemberships}, Partner–EA links: ${res.removedMappings}). ${res.remainingUsers} user(s) remain${res.dbSaved ? ' - PostgreSQL cleaned.' : ' locally.'}`
       );
     } catch (err) {
       setError((err as Error).message);
@@ -1573,7 +1574,27 @@ export function UserGroupManagementView({
         >
           Partner–EA Mappings ({(data.partnerEaMappings ?? []).filter((m) => m.status === 'active').length})
         </button>
+        <button
+          type="button"
+          onClick={() => setSubTab('access_matrix')}
+          className={`pb-2.5 text-xs font-medium border-b-2 transition-colors ${
+            subTab === 'access_matrix'
+              ? 'border-[#1E3A5F] text-[#1E3A5F] dark:text-sky-300 dark:border-sky-400'
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+          }`}
+        >
+          Access Matrix
+        </button>
       </div>
+
+      {/* ACCESS MATRIX */}
+      {subTab === 'access_matrix' && (
+        <AccessMatrixPanel
+          activeUserId={activeUserId}
+          personas={data.personas}
+          onChanged={onRefresh}
+        />
+      )}
 
       {/* PARTNER-EA MAPPINGS */}
       {subTab === 'partner_ea' && (
@@ -2169,7 +2190,7 @@ export function UserGroupManagementView({
                                 )}
                               </div>
                               <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                                {u?.email ?? '—'} · Added {formatGstDateTime(m.createdAt)} by {m.addedBy}
+                                {u?.email ?? '-'} · Added {formatGstDateTime(m.createdAt)} by {m.addedBy}
                               </div>
                             </div>
                             {canManage && (
@@ -2245,7 +2266,7 @@ export function UserGroupManagementView({
                           {p.practiceName}
                         </td>
                         <td className="px-4 py-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                          {p.sourceSet || '—'}
+                          {p.sourceSet || '-'}
                         </td>
                         <td className="px-4 py-2 whitespace-nowrap">
                           <span
@@ -2259,7 +2280,7 @@ export function UserGroupManagementView({
                           </span>
                         </td>
                         <td className="px-4 py-2 font-mono text-[10px] text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
-                          {p.syncedAt ? formatGstDateTime(p.syncedAt) : '—'}
+                          {p.syncedAt ? formatGstDateTime(p.syncedAt) : '-'}
                         </td>
                       </tr>
                     ))}
@@ -2321,7 +2342,7 @@ export function UserGroupManagementView({
                           {o.officeName}
                         </td>
                         <td className="px-4 py-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                          {o.sourceSet || '—'}
+                          {o.sourceSet || '-'}
                         </td>
                         <td className="px-4 py-2 whitespace-nowrap">
                           <span
@@ -2335,7 +2356,7 @@ export function UserGroupManagementView({
                           </span>
                         </td>
                         <td className="px-4 py-2 font-mono text-[10px] text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
-                          {o.syncedAt ? formatGstDateTime(o.syncedAt) : '—'}
+                          {o.syncedAt ? formatGstDateTime(o.syncedAt) : '-'}
                         </td>
                       </tr>
                     ))}
@@ -2435,7 +2456,7 @@ export function UserGroupManagementView({
                   <option value="">None</option>
                   {(payload?.users ?? []).filter((u) => u.active).map((u) => (
                     <option key={u.id} value={u.id}>
-                      {u.name} — {u.roleLabel}
+                      {u.name} - {u.roleLabel}
                     </option>
                   ))}
                 </select>

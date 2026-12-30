@@ -187,7 +187,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
   const [urgentOpeningReason, setUrgentOpeningReason] = useState('');
   const [useFastTrack, setUseFastTrack] = useState(true);
 
-  // Email / Document Upload Parser (AI/Parsed Suggestion — Requester Must Confirm)
+  // Email / Document Upload Parser (AI/Parsed Suggestion - Requester Must Confirm)
   const [showExtractor, setShowExtractor] = useState(false);
   const [rawEmailText, setRawEmailText] = useState(
     showArabicFields
@@ -472,7 +472,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
       if (mappedJ) setJurisdiction(mappedJ);
     }
 
-    if (!title) setTitle(`${p.nameEn} — ${practice} Mandate`);
+    if (!title) setTitle(`${p.nameEn} - ${practice} Mandate`);
   }
 
   function runDuplicateCheck() {
@@ -596,7 +596,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
           jurisdiction,
           office,
           practice,
-          title: title || `${clientNameEn} — ${practice}`,
+          title: title || `${clientNameEn} - ${practice}`,
           scopeSummary,
           estimatedFeeAed: Number(estimatedFeeAed) || 250000,
           responsiblePartnerId,
@@ -759,7 +759,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs font-semibold text-amber-900 dark:text-amber-300 flex items-center gap-1.5">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                  <span>AI/Parsed Suggestion — Requester Must Confirm</span>
+                  <span>AI/Parsed Suggestion - Requester Must Confirm</span>
                 </div>
                 <span className="text-[11px] font-mono text-amber-800 dark:text-amber-400">
                   Source: {parsedDoc?.fileName}
@@ -864,7 +864,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
 
               {!data.elite3eLocalSyncMeta?.hasLocalSnapshot && (
                 <div className="px-3 py-2 bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/60 rounded-md text-[11px] text-amber-900 dark:text-amber-300">
-                  No local Elite 3E snapshot is loaded yet — dropdowns show preview defaults. Run Sync under <span className="font-medium">Parties &amp; Ethical Walls → 3E Sync</span> to populate live Clients, Matters, Offices, Practices, and Timekeepers.
+                  No local Elite 3E snapshot is loaded yet - dropdowns show preview defaults. Run Sync under <span className="font-medium">Parties &amp; Ethical Walls → 3E Sync</span> to populate live Clients, Matters, Offices, Practices, and Timekeepers.
                 </div>
               )}
 
@@ -899,7 +899,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                             applySyncedClientMeta(c.clientNumber);
                             setClientNameEn(c.nameEn);
                             if (c.nameAr) setClientNameAr(c.nameAr);
-                            if (!title) setTitle(`${c.nameEn} — ${practice} Mandate`);
+                            if (!title) setTitle(`${c.nameEn} - ${practice} Mandate`);
                             setMatterLookupQuery('');
                           }}
                           className="px-2.5 py-1 text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded hover:border-[#1E3A5F]"
@@ -938,7 +938,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                     type="text"
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
-                    placeholder="e.g. Al Noor Capital — DIFC HoldCo Acquisition"
+                    placeholder="e.g. Al Noor Capital - DIFC HoldCo Acquisition"
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
                   />
                 </div>

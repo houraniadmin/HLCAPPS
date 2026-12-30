@@ -405,7 +405,7 @@ export async function executeIManageProvisionAdapter(params: {
   try {
     const { accessToken } = await acquireIManageToken();
 
-    // Step 1: Idempotent lookup — reuse existing workspace ID if already provisioned
+    // Step 1: Idempotent lookup - reuse existing workspace ID if already provisioned
     let workspaceId = params.existingWorkspaceId?.trim() || '';
     let deduplicated = false;
 

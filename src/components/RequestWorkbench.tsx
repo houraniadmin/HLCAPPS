@@ -349,7 +349,7 @@ export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPorta
           <div className="flex items-center justify-between">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Compliance Evidence Pack — {request.referenceNumber}
+                Compliance Evidence Pack - {request.referenceNumber}
               </h3>
               <p className="text-xs text-slate-500">
                 Includes forms, search snapshot, hits, screening, explainable score, approvals, and rule versions in force.
@@ -740,7 +740,7 @@ export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPorta
                       {party!.ownersAndDirectors.map((o) => (
                         <div key={o.id} className="text-xs flex flex-wrap items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
                           <span>
-                            {o.nameEn} {showArabicFields && o.nameAr && <span className="text-slate-500">({o.nameAr})</span>} — {o.role.replace(/_/g, ' ')}
+                            {o.nameEn} {showArabicFields && o.nameAr && <span className="text-slate-500">({o.nameAr})</span>} - {o.role.replace(/_/g, ' ')}
                             {o.ownershipPct !== undefined ? ` · ${o.ownershipPct}%` : ''}
                           </span>
                           <span className="font-mono text-[11px] text-slate-500">
@@ -833,7 +833,7 @@ export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPorta
                 <div className="font-semibold text-slate-800 dark:text-slate-200">Material Change History</div>
                 {request.materialChangeHistory!.map((mh) => (
                   <div key={mh.id} className="text-[11px] text-slate-500">
-                    • [{mh.changeType.toUpperCase()}] {mh.summary} — reopened {mh.reopenedGates.join(', ')} ({mh.changedBy})
+                    • [{mh.changeType.toUpperCase()}] {mh.summary} - reopened {mh.reopenedGates.join(', ')} ({mh.changedBy})
                   </div>
                 ))}
               </div>
@@ -935,7 +935,7 @@ export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPorta
               <div className="text-xs text-slate-600 dark:text-slate-300">
                 {request.riskAssessment.manualOverride ? (
                   <span>
-                    Manual Override: <strong>{request.riskAssessment.manualOverride.requestedBand}</strong> ({request.riskAssessment.manualOverride.status.replace(/_/g, ' ')}) — Requested by {request.riskAssessment.manualOverride.requestedBy}
+                    Manual Override: <strong>{request.riskAssessment.manualOverride.requestedBand}</strong> ({request.riskAssessment.manualOverride.status.replace(/_/g, ' ')}) - Requested by {request.riskAssessment.manualOverride.requestedBy}
                   </span>
                 ) : (
                   <span>Manual rating override requires a reason and second Compliance/GC approval (cannot remove sanctions block).</span>
@@ -1007,7 +1007,7 @@ export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPorta
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 mb-3">
-              Process Trigger Rules Evaluation (Versioned Table — Skipped Items Logged as N/A)
+              Process Trigger Rules Evaluation (Versioned Table - Skipped Items Logged as N/A)
             </h3>
             <div className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
               {request.riskAssessment.triggeredProcesses.map((tp) => (

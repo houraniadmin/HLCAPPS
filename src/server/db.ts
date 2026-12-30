@@ -72,7 +72,7 @@ function formatConnectionTargetHint(): string {
   const target = `${dbDiagnostics.host}:${dbDiagnostics.port ?? 5432}`;
   const isSupabaseDirect = /^db\.[^.]+\.supabase\.co$/i.test(dbDiagnostics.host);
   return isSupabaseDirect
-    ? ` [target ${target} — Supabase direct host may require IPv6; use the IPv4 Session Pooler URL from Supabase Connect]`
+    ? ` [target ${target} - Supabase direct host may require IPv6; use the IPv4 Session Pooler URL from Supabase Connect]`
     : ` [target ${target}]`;
 }
 
@@ -91,6 +91,16 @@ export function getDbPool(): Pool | null {
   const rawTimeout = Number(process.env.PG_CONNECT_TIMEOUT_MS);
   const connectionTimeoutMillis =
     Number.isFinite(rawTimeout) && rawTimeout >= 3000 ? rawTimeout : 20000;
+
+  const isSupabasePooler = /pooler\.supabase\.com/i.test(connStr);
+  const rawMax = Number(process.env.PG_POOL_MAX);
+  const poolMax =
+    Number.isFinite(rawMax) && rawMax >= 1 && rawMax <= 20
+      ? Math.floor(rawMax)
+      : isSupabasePooler
+        ? 4
+        : 5;
+  const idleTimeoutMillis = 10000;
 
   // Defensively parse postgresql://user:password@host:port/db even when password contains unencoded #, @, ?, /
   const schemeMatch = connStr.match(
@@ -116,8 +126,9 @@ export function getDbPool(): Pool | null {
       database,
       ssl: { rejectUnauthorized: false },
       keepAlive: true,
-      max: 10,
-      idleTimeoutMillis: 30000,
+      max: poolMax,
+      idleTimeoutMillis,
+      allowExitOnIdle: true,
       connectionTimeoutMillis,
     });
   } else {
@@ -131,8 +142,9 @@ export function getDbPool(): Pool | null {
       connectionString: connStr,
       ssl: { rejectUnauthorized: false },
       keepAlive: true,
-      max: 10,
-      idleTimeoutMillis: 30000,
+      max: poolMax,
+      idleTimeoutMillis,
+      allowExitOnIdle: true,
       connectionTimeoutMillis,
     });
   }
@@ -598,7 +610,7 @@ export async function initSupabaseDatabase(seed: {
     dbLastError = `${rawMsg}${isTimeout ? formatConnectionTargetHint() : ''}`;
     console.error(
       isPostgresOnlyMode()
-        ? 'PostgreSQL DB init error (PostgreSQL-only mode — local fallback disabled):'
+        ? 'PostgreSQL DB init error (PostgreSQL-only mode - local fallback disabled):'
         : 'Supabase DB init warning (falling back safely to in-memory store):',
       dbLastError
     );

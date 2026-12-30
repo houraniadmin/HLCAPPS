@@ -299,7 +299,7 @@ export function mergeAndSaveElite3ECatalog(params: {
         : `${x.clientNumber}::${x.matterNumber}`
   );
 
-  // On delta sync, keep prior records if an EntitySet had 0 modified records — never wipe local data
+  // On delta sync, keep prior records if an EntitySet had 0 modified records - never wipe local data
   const deltaFields: Elite3EDomainMap<string> = { ...(prev?.deltaFields ?? {}), ...(params.detectedDeltaFields ?? {}) };
   const watermarks: Elite3EDomainMap<string> = { ...(prev?.watermarks ?? {}) };
   if (params.newWatermarks) {

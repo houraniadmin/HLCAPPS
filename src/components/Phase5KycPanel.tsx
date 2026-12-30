@@ -499,10 +499,10 @@ export function Phase5KycPanel({ data, request, primaryKyc, busy, runAction, onO
                 )}
                 <span>
                   {isScreeningLocked
-                    ? `Compliance Team Action Saved — ${primaryKyc.screeningDecisionLabel || 'Screening Completed & Locked'}`
+                    ? `Compliance Team Action Saved - ${primaryKyc.screeningDecisionLabel || 'Screening Completed & Locked'}`
                     : unresolvedScreeningHitsCount > 0
-                      ? `Screening Recorded — Awaiting Compliance Decision on ${unresolvedScreeningHitsCount} Unresolved Hit${unresolvedScreeningHitsCount === 1 ? '' : 's'}`
-                      : 'Screening Recorded — Review Complete (No Unresolved Hits)'}
+                      ? `Screening Recorded - Awaiting Compliance Decision on ${unresolvedScreeningHitsCount} Unresolved Hit${unresolvedScreeningHitsCount === 1 ? '' : 's'}`
+                      : 'Screening Recorded - Review Complete (No Unresolved Hits)'}
                 </span>
               </div>
               {primaryKyc.lastScreeningMode && (
@@ -621,7 +621,7 @@ export function Phase5KycPanel({ data, request, primaryKyc, busy, runAction, onO
                 </button>
                 {portalResult.clientEmail && (
                   <a
-                    href={`mailto:${encodeURIComponent(portalResult.clientEmail)}?subject=${encodeURIComponent(`Secure Document Upload — ${request.referenceNumber}`)}&body=${encodeURIComponent(`Please use this secure expiring link to upload your KYC/KYB documents:\n\n${window.location.origin}/?portal=${encodeURIComponent(portalResult.token)}`)}`}
+                    href={`mailto:${encodeURIComponent(portalResult.clientEmail)}?subject=${encodeURIComponent(`Secure Document Upload - ${request.referenceNumber}`)}&body=${encodeURIComponent(`Please use this secure expiring link to upload your KYC/KYB documents:\n\n${window.location.origin}/?portal=${encodeURIComponent(portalResult.token)}`)}`}
                     className="inline-flex items-center gap-1 px-2.5 py-1 border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-sky-900 dark:text-sky-200 rounded text-[11px] font-medium hover:bg-sky-100 dark:hover:bg-sky-900/40"
                   >
                     <Mail className="w-3.5 h-3.5" />
@@ -927,12 +927,12 @@ export function Phase5KycPanel({ data, request, primaryKyc, busy, runAction, onO
                             {KYC_DOC_TYPE_LABELS[doc.docType] || doc.docType}
                           </div>
                           <div className="text-[11px] text-slate-500 truncate max-w-[190px]" title={doc.holderName || ''}>
-                            {doc.holderName || '—'}
+                            {doc.holderName || '-'}
                           </div>
                         </td>
                         <td className="py-2.5 px-3 font-mono text-[11px]">
                           <div className="text-slate-800 dark:text-slate-200">
-                            {doc.documentNumber || '—'}
+                            {doc.documentNumber || '-'}
                           </div>
                           <div className={isExpired ? 'text-red-600 dark:text-red-400 font-semibold' : 'text-slate-500'}>
                             {doc.expiryDate ? `Exp ${doc.expiryDate}${isExpired ? ' (Expired)' : ''}` : 'No expiry'}
@@ -1035,7 +1035,7 @@ export function Phase5KycPanel({ data, request, primaryKyc, busy, runAction, onO
       <div className="bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/50 rounded-lg p-4 space-y-2 text-xs">
         <div className="font-semibold text-red-800 dark:text-red-300 flex items-center gap-1.5">
           <AlertTriangle className="w-4 h-4" />
-          <span>Escalate to MLRO (Suspicion / Incomplete CDD — Tipping-Off Safeguard)</span>
+          <span>Escalate to MLRO (Suspicion / Incomplete CDD - Tipping-Off Safeguard)</span>
         </div>
         <p className="text-slate-500">
           Creates an isolated record in <code className="font-mono">mlro_restricted_cases</code>, blocks matter opening, and shows only a neutral status (<em>Under Compliance Review</em>) to non-MLRO users.
@@ -1094,7 +1094,7 @@ export function Phase5KycPanel({ data, request, primaryKyc, busy, runAction, onO
               )}
               {storedSubjects.map((s) => (
                 <option key={s.id} value={s.id}>
-                  {s.name} — {s.roleLabel} ({s.entityType})
+                  {s.name} - {s.roleLabel} ({s.entityType})
                 </option>
               ))}
               <option value="__custom__">Custom name lookup...</option>
@@ -1287,7 +1287,7 @@ export function Phase5KycPanel({ data, request, primaryKyc, busy, runAction, onO
                 defaultReason={dispReason}
                 onDisposition={handleHitDisposition}
                 meta={{
-                  title: `Compliance Screening Hit Review — ${request.referenceNumber}`,
+                  title: `Compliance Screening Hit Review - ${request.referenceNumber}`,
                   subtitle: `Client: ${primaryKyc.clientName} · Last screened: ${formatGstDateTime(primaryKyc.lastScreenedAt)}${primaryKyc.lastScreenedBy ? ` by ${primaryKyc.lastScreenedBy}` : ''}`,
                 }}
               />

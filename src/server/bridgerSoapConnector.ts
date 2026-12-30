@@ -734,7 +734,7 @@ async function postBridgerSoap(params: {
       status: 429,
       code: 'RateLimited',
       rateLimit,
-      message: `Bridger Insight XG rate limit exceeded (HTTP 429)${rateLimit.retryAfter ? ` — retry after ${rateLimit.retryAfter}s` : ''}. Request held (fail-closed).`,
+      message: `Bridger Insight XG rate limit exceeded (HTTP 429)${rateLimit.retryAfter ? ` - retry after ${rateLimit.retryAfter}s` : ''}. Request held (fail-closed).`,
     };
   }
 
@@ -1588,7 +1588,7 @@ export async function screenEntitiesViaBridgerSoap(params: {
         const subCats = uniqLimit(asArray<unknown>(p.SubCategories?.string).map(extractText));
         const roleDetail = [extractText(p.GoverningRole), extractText(p.GoverningInstitution), extractText(p.Status)]
           .filter(Boolean)
-          .join(' — ');
+          .join(' - ');
         segments.push({
           segment: 'PEP',
           country: extractText(p.Country) || undefined,
@@ -1717,7 +1717,7 @@ export async function screenEntitiesViaBridgerSoap(params: {
       // Flat backward-compatible summaries
       const sanctionsPrograms = uniqLimit(
         sanctionsRaw
-          .map((s) => [extractText(s.Country), extractText(s.Source)].filter(Boolean).join(' — '))
+          .map((s) => [extractText(s.Country), extractText(s.Source)].filter(Boolean).join(' - '))
           .filter(Boolean)
       );
       const pepPositions = uniqLimit(
@@ -1725,19 +1725,19 @@ export async function screenEntitiesViaBridgerSoap(params: {
           .map((p) =>
             [extractText(p.GoverningRole) || extractText(p.GoverningInstitution), extractText(p.Country)]
               .filter(Boolean)
-              .join(' — ')
+              .join(' - ')
           )
           .filter(Boolean)
       );
       const adverseMediaItems = uniqLimit(
         adverseRaw
-          .map((a) => [extractText(a.Source), extractText(a.Description)].filter(Boolean).join(' — '))
+          .map((a) => [extractText(a.Source), extractText(a.Description)].filter(Boolean).join(' - '))
           .filter(Boolean),
         12
       );
       const enforcementItems = uniqLimit(
         enforcementRaw
-          .map((e) => [extractText(e.Country), extractText(e.Source)].filter(Boolean).join(' — '))
+          .map((e) => [extractText(e.Country), extractText(e.Source)].filter(Boolean).join(' - '))
           .filter(Boolean),
         12
       );
@@ -2207,7 +2207,7 @@ export interface BridgerGetResultRecordsResult {
 
 /**
  * Tests 07C (retrieve stored records), 08 (read-only alert details), and 09C (unknown ResultID).
- * Returns safe alert workflow metadata ONLY — never exposes raw third-party watchlist profiles
+ * Returns safe alert workflow metadata ONLY - never exposes raw third-party watchlist profiles
  * and never performs any review/clearance mutation in Bridger.
  */
 export async function getBridgerResultRecords(params: {
@@ -2447,7 +2447,7 @@ export async function runBridgerValidationSuite(params: {
     label: 'Account authentication (GetDaysUntilPasswordExpires)',
     status: auth.connected ? 'pass' : auth.authentication === 'Not Configured' ? 'blocked' : 'fail',
     detail: auth.connected
-      ? `Verified — password expires in ${auth.passwordExpiresInDays ?? '?'} day(s)`
+      ? `Verified - password expires in ${auth.passwordExpiresInDays ?? '?'} day(s)`
       : auth.error || auth.errorCode || 'Authentication failed',
   });
 

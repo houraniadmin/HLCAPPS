@@ -971,11 +971,11 @@ export function MonitoringAndAuditView({ data, onRefresh }: MonitoringAndAuditVi
                   >
                     {data.requests.map((r) => (
                       <option key={r.id} value={r.id}>
-                        {r.referenceNumber} — {r.title.slice(0, 32)}
+                        {r.referenceNumber} - {r.title.slice(0, 32)}
                       </option>
                     ))}
                     {!data.requests.some((r) => r.id === 'req-005') && (
-                      <option value="req-005">NBI-2026-0108 — Walled Restricted Matter (Test Wall Guard)</option>
+                      <option value="req-005">NBI-2026-0108 - Walled Restricted Matter (Test Wall Guard)</option>
                     )}
                   </select>
                   <input
@@ -1269,7 +1269,7 @@ export function MonitoringAndAuditView({ data, onRefresh }: MonitoringAndAuditVi
                     ? 'Connected via verified WCF SOAP 1.1 ClientContext auth (IAccount/GetDaysUntilPasswordExpires & ISearch).'
                     : data.bridgerConfig.hasCredentials
                       ? 'Connected to Staging / Test via WCF SOAP 1.1 ClientContext auth (isolated from Production).'
-                      : 'Staging / Test mode — configure BRIDGER_TEST_PASSWORD_B64 to connect live; falls back to local synthetic data for unconfigured tests.'}
+                      : 'Staging / Test mode - configure BRIDGER_TEST_PASSWORD_B64 to connect live; falls back to local synthetic data for unconfigured tests.'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1669,7 +1669,7 @@ export function MonitoringAndAuditView({ data, onRefresh }: MonitoringAndAuditVi
                     )}
                     <ScreeningHitsList
                       hits={testHits}
-                      emptyMessage="Clear — No matches above threshold across checked lists."
+                      emptyMessage="Clear - No matches above threshold across checked lists."
                       onOpenOverlay={(focusHitId) =>
                         setHitsOverlay({ hits: testHits, meta: testMeta, initialExpandedHitId: focusHitId })
                       }
@@ -1711,7 +1711,7 @@ export function MonitoringAndAuditView({ data, onRefresh }: MonitoringAndAuditVi
                     </h3>
                   </div>
                   <p className="text-xs text-slate-500">
-                    Connects via OAuth 2.0 (<span className="font-mono">password</span> service account or <span className="font-mono">client_credentials</span>) for wall-first workspace creation and read-back security verification at G7. All secrets stay server-side in AI Studio Secrets — never in the browser.
+                    Connects via OAuth 2.0 (<span className="font-mono">password</span> service account or <span className="font-mono">client_credentials</span>) for wall-first workspace creation and read-back security verification at G7. All secrets stay server-side in AI Studio Secrets - never in the browser.
                   </p>
                 </div>
                 <button
@@ -1971,7 +1971,7 @@ export function MonitoringAndAuditView({ data, onRefresh }: MonitoringAndAuditVi
                         <div>{job.operation}</div>
                         {job.lastError && <div className="text-red-600">{job.lastError}</div>}
                       </td>
-                      <td className="py-2.5 pr-4 font-mono">{job.requestRef ?? '—'}</td>
+                      <td className="py-2.5 pr-4 font-mono">{job.requestRef ?? '-'}</td>
                       <td className="py-2.5 pr-4 font-mono text-[11px] text-slate-500">
                         {job.correlationId} · {job.idempotencyKey}
                       </td>

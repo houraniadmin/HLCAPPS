@@ -90,7 +90,7 @@ export function computeSlaEscalationAlerts(requests: IntakeRequest[]): SlaEscala
           dueAt: g.slaDueAt,
           hoursOverdue: Math.round(diffHours),
           severity: 'breached',
-          message: `${r.referenceNumber} ${g.gate} (${g.name}) breached SLA by ${Math.round(diffHours)}h — Escalate to ${g.ownerRole} manager.`,
+          message: `${r.referenceNumber} ${g.gate} (${g.name}) breached SLA by ${Math.round(diffHours)}h - Escalate to ${g.ownerRole} manager.`,
         });
       } else if (diffHours > -Math.max(1, g.targetSlaHours * 0.25)) {
         alerts.push({
@@ -132,7 +132,7 @@ export function shouldRevokeFastTrack(
         (k.reusedValidUntil && new Date(k.reusedValidUntil).getTime() < Date.now())
     );
     if (expiredOrMissingCdd) {
-      return 'Existing client CDD is expired or missing — full KYC required.';
+      return 'Existing client CDD is expired or missing - full KYC required.';
     }
   }
   return null;

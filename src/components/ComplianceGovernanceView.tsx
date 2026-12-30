@@ -572,7 +572,7 @@ export function ComplianceGovernanceView({ data, onRefresh }: ComplianceGovernan
             <div className="py-10 text-center space-y-2 max-w-md mx-auto">
               <EyeOff className="w-8 h-8 text-slate-400 mx-auto" />
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Restricted Compliance Store — Access Denied
+                Restricted Compliance Store - Access Denied
               </h3>
               <p className="text-xs text-slate-500">
                 Suspicious transaction assessments, sanctions freeze files, and goAML reports sit in a separate restricted store visible only to the Compliance Officer / MLRO and statutory audit scope. Switch role to MLRO to inspect.

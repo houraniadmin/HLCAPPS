@@ -256,8 +256,8 @@ export function NexlIntegrationTestCard({ activeUserId }: { activeUserId: string
               }`}
             >
               <div className="font-mono">
-                GraphQL: {connResult.ok ? 'OK' : 'Failed'} · HTTP: {connResult.httpStatus || '—'} · Request ID:{' '}
-                {connResult.requestId || '—'} · Checked: {formatGstDateTime(connResult.timestampUtc)}
+                GraphQL: {connResult.ok ? 'OK' : 'Failed'} · HTTP: {connResult.httpStatus || '-'} · Request ID:{' '}
+                {connResult.requestId || '-'} · Checked: {formatGstDateTime(connResult.timestampUtc)}
               </div>
               {connResult.errorMessage && (
                 <div className="font-mono text-[11px] break-words">{connResult.errorMessage}</div>
@@ -321,9 +321,9 @@ export function NexlIntegrationTestCard({ activeUserId }: { activeUserId: string
                         >
                           {d.ok ? 'pass' : 'fail'}
                         </td>
-                        <td className="py-1.5 px-2 font-mono">{d.httpStatus || '—'}</td>
+                        <td className="py-1.5 px-2 font-mono">{d.httpStatus || '-'}</td>
                         <td className="py-1.5 px-2 text-right font-mono">
-                          {d.totalEntries !== null ? d.totalEntries.toLocaleString() : '—'}
+                          {d.totalEntries !== null ? d.totalEntries.toLocaleString() : '-'}
                         </td>
                         <td className="py-1.5 px-2 text-slate-500 max-w-[240px] truncate">
                           {d.errorMessage || (d.sampleCount !== null ? `${d.sampleCount} sample row(s)` : 'OK')}

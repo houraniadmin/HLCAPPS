@@ -1138,7 +1138,7 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       action: 'KYC_DOCUMENT_EXTRACTION_RUN',
       objectType: 'KycDocumentReview',
       objectId: `${target.referenceNumber}:${existing.fileName}`,
-      afterValue: `status=${extracted.status} docType=${updated.docType} docNo=${updated.documentNumber || '—'}`,
+      afterValue: `status=${extracted.status} docType=${updated.docType} docNo=${updated.documentNumber || '-'}`,
     });
 
     res.json({
@@ -1280,7 +1280,7 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       objectType: 'KycDocumentReview',
       objectId: `${target.referenceNumber}:${updated.fileName}`,
       delegateForUserId: routedRenewal?.assignedEaId,
-      afterValue: `status=${updated.reviewStatus} type=${updated.docType} docNo=${updated.documentNumber || '—'} expiry=${updated.expiryDate || '—'}${routedRenewal ? ` reuploadRoutedToEa=${routedRenewal.assignedEaId}` : ''}`,
+      afterValue: `status=${updated.reviewStatus} type=${updated.docType} docNo=${updated.documentNumber || '-'} expiry=${updated.expiryDate || '-'}${routedRenewal ? ` reuploadRoutedToEa=${routedRenewal.assignedEaId}` : ''}`,
       reason: updated.complianceNotes?.slice(0, 200) || `Document review committed by ${user.name}`,
     });
 
@@ -1448,7 +1448,7 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       return res.status(400).json({ error: 'Please enter a valid client email address.' });
     }
     const kyc = target.kycRecords[0];
-    const previous = kyc.externalPortalClientEmail || '—';
+    const previous = kyc.externalPortalClientEmail || '-';
     kyc.externalPortalClientEmail = email;
     target.updatedAt = new Date().toISOString();
 
@@ -2203,10 +2203,10 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       let kycFlag = 'Current';
       let recommendedCadenceMonths: 12 | 24 | 36 = 36;
       if (exp.status === 'expired') {
-        kycFlag = isPep ? 'PEP · Expired Doc' : 'Expired Doc — Refresh';
+        kycFlag = isPep ? 'PEP · Expired Doc' : 'Expired Doc - Refresh';
         recommendedCadenceMonths = 12;
       } else if (isPep) {
-        kycFlag = 'PEP — EDD Required';
+        kycFlag = 'PEP - EDD Required';
         recommendedCadenceMonths = 12;
       } else if (exp.status === 'this_month' || exp.status === 'next_month') {
         kycFlag = exp.status === 'this_month' ? 'Expiring This Month' : 'Expiring Next Month';
@@ -2223,7 +2223,7 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
           displayName: c.display_name,
           clientType,
           docType,
-          partnerName: c.partner_name || '—',
+          partnerName: c.partner_name || '-',
           isActive: c.is_active,
           pep: ent?.pep ?? 'Unknown',
           expiryDate: resolvedExpiry,
@@ -2247,7 +2247,7 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
         daysUntilExpiry: exp.daysUntilExpiry,
         pep: ent?.pep ?? 'Unknown',
         isActive: c.is_active,
-        partnerName: c.partner_name || '—',
+        partnerName: c.partner_name || '-',
         kycFlag,
         recommendedCadenceMonths,
         reviewStatus: savedRev?.status ?? 'pending',
@@ -4243,7 +4243,7 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       const anchorReq: IntakeRequest = {
         id: newReqId,
         referenceNumber: reqRef,
-        title: `${clientParty.nameEn} — KYC Renewal (${archiveYear})`,
+        title: `${clientParty.nameEn} - KYC Renewal (${archiveYear})`,
         requestType: 'new_matter_existing_client',
         jurisdiction: 'onshore',
         office: threeEAgg?.client?.primaryOfficeCode ?? user.office,

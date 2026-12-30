@@ -188,9 +188,9 @@ const VERIFICATION_MATRIX = [
   { collection: 'contacts', confidence: 'SR', detail: 'Profile, archived/key flags, company links; detail refresh enriches live fields' },
   { collection: 'keyActivities', confidence: 'R', detail: 'Title, category, interactionOn (2025/26 date anomaly monitored), linked entities' },
   { collection: 'Company / CompanyGrid', confidence: 'R / SR', detail: 'Derived from nested links; domain matching treated as suggested only' },
-  { collection: 'whoKnows', confidence: 'SR', detail: 'Active — auto-fetched with filter.connectionCategory (EMPLOYEES | COLLEAGUES | THIRD_PARTY) & saved in PostgreSQL' },
-  { collection: 'portfolioDetailsColleagues', confidence: 'N/A', detail: 'Excluded — Portfolio feature is not enabled on tenant (per NEXL)' },
-  { collection: 'myContacts', confidence: 'N/A', detail: 'Excluded — returns 0 for integration accounts without personal contacts (per NEXL)' },
+  { collection: 'whoKnows', confidence: 'SR', detail: 'Active - auto-fetched with filter.connectionCategory (EMPLOYEES | COLLEAGUES | THIRD_PARTY) & saved in PostgreSQL' },
+  { collection: 'portfolioDetailsColleagues', confidence: 'N/A', detail: 'Excluded - Portfolio feature is not enabled on tenant (per NEXL)' },
+  { collection: 'myContacts', confidence: 'N/A', detail: 'Excluded - returns 0 for integration accounts without personal contacts (per NEXL)' },
 ];
 
 export function NexlBdIntelligenceView({
@@ -511,7 +511,7 @@ export function NexlBdIntelligenceView({
           : opts?.collections?.length
             ? `Started ${eff.toUpperCase()} sync for ${opts.collections.join(', ')}.`
             : eff === 'delta'
-              ? 'Started automatic DELTA sync — only new or updated records since the last local watermark will be fetched.'
+              ? 'Started automatic DELTA sync - only new or updated records since the last local watermark will be fetched.'
               : 'Started full read-only sync across verified NEXL collections. Future syncs will automatically run delta-only.',
       });
       await loadCore();
@@ -533,7 +533,7 @@ export function NexlBdIntelligenceView({
       setFeedback({
         type: 'info',
         msg: res.cancelled
-          ? 'Pause requested — stopping immediately after the current response and saving checkpoint to PostgreSQL.'
+          ? 'Pause requested - stopping immediately after the current response and saving checkpoint to PostgreSQL.'
           : 'No active sync is currently running.',
       });
       await loadCore();
@@ -686,7 +686,7 @@ export function NexlBdIntelligenceView({
             <div className="p-4 rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/25 text-xs text-amber-900 dark:text-amber-200 space-y-1">
               <div className="font-semibold flex items-center gap-1.5">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span>No NEXL data synced yet (fail-closed — zero mock records shown)</span>
+                <span>No NEXL data synced yet (fail-closed - zero mock records shown)</span>
               </div>
               <p className="text-[11px]">
                 {status.config.configured
@@ -737,7 +737,7 @@ export function NexlBdIntelligenceView({
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   Proposed Fee Pipeline by Currency (Exact Integer Cents)
                 </h2>
-                <span className="text-[11px] text-slate-500">Currencies shown separately — never mixed without FX policy</span>
+                <span className="text-[11px] text-slate-500">Currencies shown separately - never mixed without FX policy</span>
               </div>
               {overview.pipelineByCurrency.length === 0 ? (
                 <div className="text-xs text-slate-500">No synced opportunity fee records yet.</div>
@@ -978,10 +978,10 @@ export function NexlBdIntelligenceView({
                       onClick={() => !o.masked && setDetailTarget({ entity: 'opportunity', id: o.id })}
                       className={o.masked ? 'opacity-75' : 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors'}
                     >
-                      <td className="py-2 pr-3 font-mono">{o.trackingNumber ?? '—'}</td>
+                      <td className="py-2 pr-3 font-mono">{o.trackingNumber ?? '-'}</td>
                       <td className="py-2 pr-3 font-medium text-slate-900 dark:text-slate-100">
                         {o.masked && <Lock className="w-3 h-3 text-red-600 inline mr-1" />}
-                        <span className={!o.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{o.title || '—'}</span>
+                        <span className={!o.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{o.title || '-'}</span>
                       </td>
                       <td className="py-2 pr-3 text-slate-600 dark:text-slate-400">
                         {!o.masked && (o.companyId || o.companyName) ? (
@@ -993,19 +993,19 @@ export function NexlBdIntelligenceView({
                             }}
                             className="hover:underline text-left text-[#1E3A5F] dark:text-sky-300"
                           >
-                            {o.companyName || '—'}
+                            {o.companyName || '-'}
                           </button>
                         ) : (
-                          o.companyName || '—'
+                          o.companyName || '-'
                         )}
                       </td>
                       <td className="py-2 pr-3 text-right font-mono whitespace-nowrap">{o.proposedFeeDisplay}</td>
-                      <td className="py-2 pr-3">{o.statusName || '—'}</td>
-                      <td className="py-2 pr-3 font-mono text-[11px]">{o.statusOutcome || '—'}</td>
-                      <td className="py-2 pr-3">{o.assignedToName || '—'}</td>
+                      <td className="py-2 pr-3">{o.statusName || '-'}</td>
+                      <td className="py-2 pr-3 font-mono text-[11px]">{o.statusOutcome || '-'}</td>
+                      <td className="py-2 pr-3">{o.assignedToName || '-'}</td>
                       <td className="py-2 font-mono text-[11px] whitespace-nowrap">
                         <span className="inline-flex items-center gap-1">
-                          {o.updatedAt ? formatGstDateTime(o.updatedAt) : '—'}
+                          {o.updatedAt ? formatGstDateTime(o.updatedAt) : '-'}
                           {!o.masked && <ChevronRight className="w-3 h-3 text-slate-400" />}
                         </span>
                       </td>
@@ -1117,9 +1117,9 @@ export function NexlBdIntelligenceView({
                             {c.masked && <Lock className="w-3 h-3 text-red-600 inline mr-1" />}
                             <span className={!c.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{c.name}</span>
                           </td>
-                          <td className="py-2 pr-3 font-mono text-[11px] text-slate-500">{c.domain || '—'}</td>
-                          <td className="py-2 pr-3 text-right font-mono">{c.openOpportunityCount ?? '—'}</td>
-                          <td className="py-2 pr-3 text-right font-mono">{c.numberOfEmployees ?? '—'}</td>
+                          <td className="py-2 pr-3 font-mono text-[11px] text-slate-500">{c.domain || '-'}</td>
+                          <td className="py-2 pr-3 text-right font-mono">{c.openOpportunityCount ?? '-'}</td>
+                          <td className="py-2 pr-3 text-right font-mono">{c.numberOfEmployees ?? '-'}</td>
                           <td className="py-2 text-[11px]">
                             <span className="inline-flex items-center justify-between gap-2 w-full">
                               <span>
@@ -1203,14 +1203,14 @@ export function NexlBdIntelligenceView({
                             <span className={!c.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{c.displayName}</span>
                           </td>
                           <td className="py-2 pr-3 text-slate-600 dark:text-slate-400">
-                            {[c.jobTitle, c.department, c.office].filter(Boolean).join(' · ') || '—'}
+                            {[c.jobTitle, c.department, c.office].filter(Boolean).join(' · ') || '-'}
                           </td>
-                          <td className="py-2 pr-3">{c.companyNames.join(', ') || '—'}</td>
+                          <td className="py-2 pr-3">{c.companyNames.join(', ') || '-'}</td>
                           {contactsData?.emailsVisible && (
-                            <td className="py-2 pr-3 font-mono text-[11px]">{c.primaryEmail || '—'}</td>
+                            <td className="py-2 pr-3 font-mono text-[11px]">{c.primaryEmail || '-'}</td>
                           )}
                           <td className="py-2 pr-3 text-[11px] text-slate-600 dark:text-slate-300">
-                            {(c.contactTypes?.length ?? 0) > 0 ? c.contactTypes!.join(', ') : '—'}
+                            {(c.contactTypes?.length ?? 0) > 0 ? c.contactTypes!.join(', ') : '-'}
                           </td>
                           <td className="py-2 text-[11px] text-slate-500">
                             <span className="inline-flex items-center justify-between gap-2 w-full">
@@ -1218,7 +1218,7 @@ export function NexlBdIntelligenceView({
                                 {c.isKeyContact ? 'Key Contact' : ''}
                                 {c.isKeyContact && c.isArchived ? ' · ' : ''}
                                 {c.isArchived ? 'Archived' : ''}
-                                {!c.isKeyContact && !c.isArchived ? '—' : ''}
+                                {!c.isKeyContact && !c.isArchived ? '-' : ''}
                               </span>
                               {!c.masked && <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
                             </span>
@@ -1338,11 +1338,11 @@ export function NexlBdIntelligenceView({
                         >
                           <td className="py-2 pr-3 font-medium">
                             {a.masked && <Lock className="w-3 h-3 text-red-600 inline mr-1" />}
-                            <span className={!a.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{a.activityTitle || '—'}</span>
+                            <span className={!a.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{a.activityTitle || '-'}</span>
                           </td>
-                          <td className="py-2 pr-3 text-[11px] font-mono">{a.category || '—'}</td>
-                          <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">{a.interactionOn ? formatGstDateTime(a.interactionOn) : '—'}</td>
-                          <td className="py-2 pr-3">{a.involvedCompanyNames.join(', ') || '—'}</td>
+                          <td className="py-2 pr-3 text-[11px] font-mono">{a.category || '-'}</td>
+                          <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">{a.interactionOn ? formatGstDateTime(a.interactionOn) : '-'}</td>
+                          <td className="py-2 pr-3">{a.involvedCompanyNames.join(', ') || '-'}</td>
                           <td className="py-2 pr-3 text-right font-mono">{a.contactsInvolvedCount}</td>
                           <td className="py-2 text-[11px] text-amber-700 dark:text-amber-400">
                             <span className="inline-flex items-center justify-between gap-2 w-full">
@@ -1388,9 +1388,9 @@ export function NexlBdIntelligenceView({
                             {m.masked && <Lock className="w-3 h-3 text-red-600 inline mr-1" />}
                             <span className={!m.masked ? 'text-[#1E3A5F] dark:text-sky-300' : ''}>{m.title}</span>
                           </td>
-                          <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">{m.startTime ? formatGstDateTime(m.startTime) : '—'}</td>
+                          <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">{m.startTime ? formatGstDateTime(m.startTime) : '-'}</td>
                           <td className="py-2 pr-3">{m.organizerName}</td>
-                          <td className="py-2 pr-3">{m.associatedCompanyNames.join(', ') || '—'}</td>
+                          <td className="py-2 pr-3">{m.associatedCompanyNames.join(', ') || '-'}</td>
                           <td className="py-2 pr-3 text-right font-mono">{m.associatedContactsCount}</td>
                           <td className="py-2 text-[11px]">
                             <span className="inline-flex items-center justify-between gap-2 w-full">
@@ -1459,10 +1459,10 @@ export function NexlBdIntelligenceView({
                       className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
                     >
                       <td className="py-2 pr-3 font-medium text-[#1E3A5F] dark:text-sky-300">{pr.title}</td>
-                      <td className="py-2 pr-3">{pr.workspaceTypeLabel || '—'}</td>
-                      <td className="py-2 pr-3 text-slate-500">{pr.primaryOwnerName ?? '— (not set in API)'}</td>
-                      <td className="py-2 pr-3">{pr.createdByName || '—'}</td>
-                      <td className="py-2 pr-3 text-right font-mono">{pr.teamMembersCount ?? '—'}</td>
+                      <td className="py-2 pr-3">{pr.workspaceTypeLabel || '-'}</td>
+                      <td className="py-2 pr-3 text-slate-500">{pr.primaryOwnerName ?? '- (not set in API)'}</td>
+                      <td className="py-2 pr-3">{pr.createdByName || '-'}</td>
+                      <td className="py-2 pr-3 text-right font-mono">{pr.teamMembersCount ?? '-'}</td>
                       <td className="py-2 text-[11px] font-mono text-slate-500">
                         <span className="inline-flex items-center justify-between gap-2 w-full">
                           <span>
@@ -1470,7 +1470,7 @@ export function NexlBdIntelligenceView({
                               pr.firmWide ? 'firmWide' : null,
                               pr.apiEnabled === false ? 'apiEnabled:false' : pr.apiEnabled ? 'apiEnabled:true' : null,
                               pr.readOnly ? 'readOnly' : null,
-                            ].filter(Boolean).join(' · ') || '—'}
+                            ].filter(Boolean).join(' · ') || '-'}
                           </span>
                           <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                         </span>
@@ -1583,15 +1583,15 @@ export function NexlBdIntelligenceView({
                     <tr key={cp.entityName}>
                       <td className="py-2 pr-3 font-mono font-medium">{cp.entityName}</td>
                       <td className="py-2 pr-3 uppercase font-mono text-[10px]">{cp.status}</td>
-                      <td className="py-2 pr-3 uppercase font-mono text-[10px] text-slate-500">{cp.lastSyncedMode || '—'}</td>
+                      <td className="py-2 pr-3 uppercase font-mono text-[10px] text-slate-500">{cp.lastSyncedMode || '-'}</td>
                       <td className="py-2 pr-3 text-right font-mono">{cp.lastPageSynced}{cp.totalPages ? `/${cp.totalPages}` : ''}</td>
-                      <td className="py-2 pr-3 text-right font-mono">{cp.totalEntries !== null ? cp.totalEntries.toLocaleString() : '—'}</td>
+                      <td className="py-2 pr-3 text-right font-mono">{cp.totalEntries !== null ? cp.totalEntries.toLocaleString() : '-'}</td>
                       <td className="py-2 pr-3 text-right font-mono">{cp.rowsStored.toLocaleString()}</td>
                       <td className="py-2 pr-3 text-right font-mono text-slate-500">
-                        {typeof cp.lastDeltaNewOrUpdated === 'number' ? `+${cp.lastDeltaNewOrUpdated}` : '—'}
+                        {typeof cp.lastDeltaNewOrUpdated === 'number' ? `+${cp.lastDeltaNewOrUpdated}` : '-'}
                       </td>
-                      <td className="py-2 pr-3 font-mono text-[10px] text-slate-500">{cp.lastRequestId || '—'}</td>
-                      <td className="py-2 font-mono text-[11px]">{cp.lastSyncedAt ? formatGstDateTime(cp.lastSyncedAt) : '—'}</td>
+                      <td className="py-2 pr-3 font-mono text-[10px] text-slate-500">{cp.lastRequestId || '-'}</td>
+                      <td className="py-2 font-mono text-[11px]">{cp.lastSyncedAt ? formatGstDateTime(cp.lastSyncedAt) : '-'}</td>
                     </tr>
                   ))}
                   <tr>
@@ -1600,12 +1600,12 @@ export function NexlBdIntelligenceView({
                       available
                     </td>
                     <td className="py-2 pr-3 font-mono text-[10px] text-slate-500">on-demand</td>
-                    <td className="py-2 pr-3 text-right font-mono">—</td>
-                    <td className="py-2 pr-3 text-right font-mono">—</td>
+                    <td className="py-2 pr-3 text-right font-mono">-</td>
+                    <td className="py-2 pr-3 text-right font-mono">-</td>
                     <td className="py-2 pr-3 text-right font-mono">{(status.counts.whoKnows ?? 0).toLocaleString()}</td>
-                    <td className="py-2 pr-3 text-right font-mono">—</td>
-                    <td className="py-2 pr-3 font-mono text-[10px] text-slate-500">{status.whoKnows.lastRequestId || '—'}</td>
-                    <td className="py-2 font-mono text-[11px]">{status.whoKnows.lastCheckedAt ? formatGstDateTime(status.whoKnows.lastCheckedAt) : '—'}</td>
+                    <td className="py-2 pr-3 text-right font-mono">-</td>
+                    <td className="py-2 pr-3 font-mono text-[10px] text-slate-500">{status.whoKnows.lastRequestId || '-'}</td>
+                    <td className="py-2 font-mono text-[11px]">{status.whoKnows.lastCheckedAt ? formatGstDateTime(status.whoKnows.lastCheckedAt) : '-'}</td>
                   </tr>
                 </tbody>
               </table>

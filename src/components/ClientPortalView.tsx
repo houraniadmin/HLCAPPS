@@ -105,7 +105,7 @@ export function ClientPortalView({ token, onExit }: { token: string; onExit: () 
               <span>Hourani Partners · Secure Unified Client Onboarding Portal</span>
             </div>
             <h1 className="text-xl font-semibold">
-              {portal ? `${portal.clientName} — ${portal.referenceNumber}` : 'Client Onboarding'}
+              {portal ? `${portal.clientName} - ${portal.referenceNumber}` : 'Client Onboarding'}
             </h1>
             {portal && (
               <p className="text-xs text-sky-100">
@@ -241,7 +241,7 @@ export function ClientPortalView({ token, onExit }: { token: string; onExit: () 
                 </label>
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input type="checkbox" checked={confirmRetainer} onChange={(e) => setConfirmRetainer(e.target.checked)} className="accent-[#1E3A5F]" />
-                  <span>Confirm retainer payment initiated (AED {portal.retainerAmountAed.toLocaleString()} — placeholder status: {portal.retainerPaymentStatus})</span>
+                  <span>Confirm retainer payment initiated (AED {portal.retainerAmountAed.toLocaleString()} - placeholder status: {portal.retainerPaymentStatus})</span>
                 </label>
               </div>
             </div>

@@ -323,7 +323,7 @@ export function Elite3EPilotGovernancePanel({ activeUserId }: Elite3EPilotGovern
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-[#1E3A5F] dark:text-sky-400" />
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Elite 3E Preview Readiness Gate — IT Admin Only
+              Elite 3E Preview Readiness Gate - IT Admin Only
             </h2>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-2xl">
@@ -396,7 +396,7 @@ export function Elite3EPilotGovernancePanel({ activeUserId }: Elite3EPilotGovern
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5">
             <div className="text-[11px] uppercase tracking-wider text-slate-500">Rate Limit Remaining</div>
             <div className="mt-1 font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-              {status.rateLimit.remainingCalls !== null ? status.rateLimit.remainingCalls : '—'}
+              {status.rateLimit.remainingCalls !== null ? status.rateLimit.remainingCalls : '-'}
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500">x-subscription-limit-remaining-calls</div>
           </div>
@@ -611,7 +611,7 @@ export function Elite3EPilotGovernancePanel({ activeUserId }: Elite3EPilotGovern
               <span>3 · Token Hygiene, Redaction Audit & Secret Rotation</span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Scans Elite 3E logs and local snapshots for unredacted Bearer tokens, JWTs, OAuth secrets, subscription keys, and affinity cookies (reports counts only — never values).
+              Scans Elite 3E logs and local snapshots for unredacted Bearer tokens, JWTs, OAuth secrets, subscription keys, and affinity cookies (reports counts only - never values).
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -755,7 +755,7 @@ export function Elite3EPilotGovernancePanel({ activeUserId }: Elite3EPilotGovern
               <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-amber-200 dark:border-amber-900 rounded-md">
                 {intelOverview.thirdPartyPayors.slice(0, 5).map((tp) => (
                   <div key={tp.invIndex} className="p-2.5 text-[11px] text-amber-900 dark:text-amber-200">
-                    <strong>InvIndex {tp.invIndex}</strong> ({tp.invNumber ?? '—'}) · {tp.reason}
+                    <strong>InvIndex {tp.invIndex}</strong> ({tp.invNumber ?? '-'}) · {tp.reason}
                   </div>
                 ))}
               </div>

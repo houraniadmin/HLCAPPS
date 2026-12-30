@@ -940,8 +940,10 @@ export async function uploadFileToSharePointFolder(params: {
 }
 
 export async function downloadFileFromSharePointPath(
-  drivePath: string
+  drivePath: string,
+  opts?: { maxBytes?: number }
 ): Promise<{ ok: boolean; buffer?: Buffer; contentType?: string; error?: string }> {
+  const maxBytes = opts?.maxBytes && opts.maxBytes > 0 ? opts.maxBytes : 10 * 1024 * 1024;
   const config = getSharePointConfigStatus();
   if (!config.configured) {
     return { ok: false, error: 'SharePoint Online is not configured.' };
@@ -981,7 +983,7 @@ export async function downloadFileFromSharePointPath(
   const contentUrl = `${GRAPH_ORIGIN}/v1.0/drives/${encodeURIComponent(drive.id)}/root:/${encodedPath}:/content`;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20000);
+  const timeout = setTimeout(() => controller.abort(), 30000);
   try {
     const res = await fetch(contentUrl, {
       method: 'GET',
@@ -993,8 +995,11 @@ export async function downloadFileFromSharePointPath(
       return { ok: false, error: `SharePoint download returned HTTP ${res.status}.` };
     }
     const ab = await res.arrayBuffer();
-    if (ab.byteLength > 10 * 1024 * 1024) {
-      return { ok: false, error: 'File exceeds inline preview size limit (10 MB).' };
+    if (ab.byteLength > maxBytes) {
+      return {
+        ok: false,
+        error: `File exceeds download size limit (${Math.round(maxBytes / (1024 * 1024))} MB).`,
+      };
     }
     return {
       ok: true,
@@ -1008,4 +1013,467 @@ export async function downloadFileFromSharePointPath(
   }
 }
 
+export interface SharePointBrowseItem {
+  id: string;
+  name: string;
+  isFolder: boolean;
+  sizeBytes: number;
+  webUrl?: string;
+  lastModifiedDateTime?: string;
+  mimeType?: string;
+  folderPath: string;
+}
 
+async function fetchWithRetry(url: string, init: RequestInit, maxAttempts = 3): Promise<Response> {
+  let attempt = 0;
+  let lastRes: Response | null = null;
+  while (attempt < maxAttempts) {
+    attempt += 1;
+    const res = await fetch(url, init);
+    if (res.status !== 429 && res.status !== 503 && res.status !== 504) {
+      return res;
+    }
+    lastRes = res;
+    const retryAfter = Number(res.headers.get('retry-after') || '0');
+    const delayMs = retryAfter > 0 ? Math.min(retryAfter * 1000, 4000) : 400 * Math.pow(2, attempt - 1);
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return lastRes!;
+}
+
+export interface SharePointPathOptions {
+  /** When true, resolve paths directly from the document library root instead of prepending SHAREPOINT_BASE_FOLDER (e.g., ComplianceOPS). */
+  fromDriveRoot?: boolean;
+}
+
+/**
+ * Parses either a relative SharePoint folder path (e.g., "Proposal Templates & Toolkit/Precedent Proposals")
+ * or a full SharePoint AllItems.aspx / folder URL into a clean drive-root-relative path.
+ */
+export function parseSharePointFolderInput(raw: string): string {
+  let text = String(raw ?? '').trim();
+  if (!text) return '';
+
+  // Handle full SharePoint URLs (including /:f:/r/.../Forms/AllItems.aspx?id=...)
+  if (/^https?:\/\//i.test(text)) {
+    try {
+      const parsed = new URL(text);
+      const idParam = parsed.searchParams.get('id');
+      if (idParam) {
+        text = idParam;
+      } else {
+        text = parsed.pathname;
+      }
+    } catch {
+      // fall through and sanitize raw text
+    }
+  }
+
+  // Safely decode any URL-encoded sequences (possibly double-encoded)
+  for (let i = 0; i < 2; i++) {
+    try {
+      const decoded = decodeURIComponent(text);
+      if (decoded === text) break;
+      text = decoded;
+    } catch {
+      break;
+    }
+  }
+
+  text = text.replace(/\\/g, '/').trim();
+  // Strip SharePoint sharing prefix /:f:/r or /:u:/r if present
+  text = text.replace(/^\/:[a-z]:\/[a-z](?=\/)/i, '');
+  // Strip /sites/<site>/Shared Documents/ or /sites/<site>/Documents/ or /teams/<site>/Shared Documents/
+  const siteLibMatch = text.match(/^\/?(?:sites|teams)\/[^/]+\/(?:shared documents|documents)(?:\/(.*))?$/i);
+  if (siteLibMatch) {
+    text = siteLibMatch[1] ?? '';
+  } else {
+    text = text.replace(/^\/?(?:shared documents|documents)(?:\/|$)/i, '');
+  }
+
+  // Strip Forms/AllItems.aspx if user pasted a library root link without ?id=
+  text = text.replace(/\/?forms\/allitems\.aspx.*$/i, '');
+
+  const cleanSegs = text
+    .split('/')
+    .map((s) => s.trim())
+    .filter((s) => s && s !== '.' && s !== '..')
+    .map((s) => sanitizeSharePointSegment(s, '', 120))
+    .filter(Boolean);
+
+  return cleanSegs.join('/');
+}
+
+export async function listSharePointFolderChildren(
+  folderPath?: string,
+  opts?: SharePointPathOptions
+): Promise<{
+  ok: boolean;
+  folderPath: string;
+  drivePath?: string;
+  items: SharePointBrowseItem[];
+  error?: string;
+}> {
+  const cleanRel = parseSharePointFolderInput(folderPath ?? '');
+  const config = getSharePointConfigStatus();
+  if (!config.configured) {
+    return { ok: false, folderPath: cleanRel ? `/${cleanRel}` : '/', items: [], error: 'SharePoint Online is not configured.' };
+  }
+  const probe = await probeSharePointConnectivity();
+  if (!probe.ok || !probe.resolvedSiteId) {
+    return { ok: false, folderPath: cleanRel ? `/${cleanRel}` : '/', items: [], error: probe.error || 'SharePoint connector is not ready.' };
+  }
+  const { accessToken, driveId } = await resolveDefaultDriveAndToken(probe.resolvedSiteId, probe.driveName);
+  if (!driveId) {
+    return { ok: false, folderPath: cleanRel ? `/${cleanRel}` : '/', items: [], error: 'SharePoint document library drive not found.' };
+  }
+  const target = normalizeSharePointSiteTarget();
+  const segments = [
+    ...(!opts?.fromDriveRoot && target.baseFolder ? target.baseFolder.split('/').filter(Boolean) : []),
+    ...cleanRel.split('/').filter(Boolean),
+  ];
+  const drivePath = segments.join('/');
+  const encoded = segments.map((s) => encodeURIComponent(s)).join('/');
+  const url = encoded
+    ? `${GRAPH_ORIGIN}/v1.0/drives/${encodeURIComponent(driveId)}/root:/${encoded}:/children?$top=200&$select=id,name,size,webUrl,lastModifiedDateTime,folder,file`
+    : `${GRAPH_ORIGIN}/v1.0/drives/${encodeURIComponent(driveId)}/root/children?$top=200&$select=id,name,size,webUrl,lastModifiedDateTime,folder,file`;
+
+  try {
+    const json = await graphGetJson(url, accessToken);
+    const rawItems = Array.isArray(json.value) ? (json.value as Array<Record<string, unknown>>) : [];
+    const items: SharePointBrowseItem[] = rawItems.map((it) => {
+      const name = String(it.name ?? '');
+      const fileObj = it.file && typeof it.file === 'object' ? (it.file as Record<string, unknown>) : null;
+      return {
+        id: String(it.id ?? ''),
+        name,
+        isFolder: Boolean(it.folder),
+        sizeBytes: Number(it.size ?? 0),
+        webUrl: typeof it.webUrl === 'string' ? it.webUrl : undefined,
+        lastModifiedDateTime: typeof it.lastModifiedDateTime === 'string' ? it.lastModifiedDateTime : undefined,
+        mimeType: fileObj && typeof fileObj.mimeType === 'string' ? fileObj.mimeType : undefined,
+        folderPath: cleanRel ? `/${cleanRel}/${name}` : `/${name}`,
+      };
+    });
+    return { ok: true, folderPath: cleanRel ? `/${cleanRel}` : '/', drivePath, items };
+  } catch (err) {
+    return {
+      ok: false,
+      folderPath: cleanRel ? `/${cleanRel}` : '/',
+      drivePath,
+      items: [],
+      error: `${redactEntraSecrets((err as Error).message, [accessToken])} (path: /Shared Documents/${drivePath})`,
+    };
+  }
+}
+
+export async function searchSharePointFiles(
+  query: string,
+  folderPath?: string,
+  opts?: SharePointPathOptions
+): Promise<{
+  ok: boolean;
+  drivePath?: string;
+  items: SharePointBrowseItem[];
+  error?: string;
+}> {
+  const safeQ = String(query ?? '').replace(/['"\\]/g, ' ').trim().slice(0, 120);
+  if (!safeQ) return { ok: true, items: [] };
+  const config = getSharePointConfigStatus();
+  if (!config.configured) {
+    return { ok: false, items: [], error: 'SharePoint Online is not configured.' };
+  }
+  const probe = await probeSharePointConnectivity();
+  if (!probe.ok || !probe.resolvedSiteId) {
+    return { ok: false, items: [], error: probe.error || 'SharePoint connector is not ready.' };
+  }
+  const { accessToken, driveId } = await resolveDefaultDriveAndToken(probe.resolvedSiteId, probe.driveName);
+  if (!driveId) {
+    return { ok: false, items: [], error: 'SharePoint document library drive not found.' };
+  }
+  const target = normalizeSharePointSiteTarget();
+  const cleanRel = parseSharePointFolderInput(folderPath ?? '');
+  const segments = [
+    ...(!opts?.fromDriveRoot && target.baseFolder ? target.baseFolder.split('/').filter(Boolean) : []),
+    ...cleanRel.split('/').filter(Boolean),
+  ];
+  const drivePath = segments.join('/');
+  const encoded = segments.map((s) => encodeURIComponent(s)).join('/');
+  const qEsc = encodeURIComponent(safeQ);
+  const url = encoded
+    ? `${GRAPH_ORIGIN}/v1.0/drives/${encodeURIComponent(driveId)}/root:/${encoded}:/search(q='${qEsc}')?$top=30&$select=id,name,size,webUrl,lastModifiedDateTime,folder,file,parentReference`
+    : `${GRAPH_ORIGIN}/v1.0/drives/${encodeURIComponent(driveId)}/root/search(q='${qEsc}')?$top=30&$select=id,name,size,webUrl,lastModifiedDateTime,folder,file,parentReference`;
+
+  try {
+    const json = await graphGetJson(url, accessToken);
+    const rawItems = Array.isArray(json.value) ? (json.value as Array<Record<string, unknown>>) : [];
+    const items: SharePointBrowseItem[] = rawItems.map((it) => {
+      const parent = it.parentReference && typeof it.parentReference === 'object'
+        ? (it.parentReference as Record<string, unknown>)
+        : {};
+      const name = String(it.name ?? '');
+      const fileObj = it.file && typeof it.file === 'object' ? (it.file as Record<string, unknown>) : null;
+      return {
+        id: String(it.id ?? ''),
+        name,
+        isFolder: Boolean(it.folder),
+        sizeBytes: Number(it.size ?? 0),
+        webUrl: typeof it.webUrl === 'string' ? it.webUrl : undefined,
+        lastModifiedDateTime: typeof it.lastModifiedDateTime === 'string' ? it.lastModifiedDateTime : undefined,
+        mimeType: fileObj && typeof fileObj.mimeType === 'string' ? fileObj.mimeType : undefined,
+        folderPath: typeof parent.path === 'string' ? `${parent.path}/${name}` : `/${name}`,
+      };
+    });
+    return { ok: true, drivePath, items };
+  } catch (err) {
+    return {
+      ok: false,
+      drivePath,
+      items: [],
+      error: `${redactEntraSecrets((err as Error).message, [accessToken])} (path: /Shared Documents/${drivePath})`,
+    };
+  }
+}
+
+export async function ensureDriveRootFolderPath(folderPath: string): Promise<{
+  ok: boolean;
+  folderId?: string;
+  webUrl?: string;
+  folderPath: string;
+  drivePath?: string;
+  error?: string;
+}> {
+  const cleanRel = parseSharePointFolderInput(folderPath);
+  const normalized = cleanRel ? `/${cleanRel}/` : '/';
+  const config = getSharePointConfigStatus();
+  if (!config.configured) {
+    return { ok: false, folderPath: normalized, error: 'SharePoint Online is not configured.' };
+  }
+  const probe = await probeSharePointConnectivity();
+  if (!probe.ok || !probe.resolvedSiteId) {
+    return { ok: false, folderPath: normalized, error: probe.error || 'SharePoint connector is not ready.' };
+  }
+  const { accessToken, driveId } = await resolveDefaultDriveAndToken(probe.resolvedSiteId, probe.driveName);
+  if (!driveId) {
+    return { ok: false, folderPath: normalized, error: 'Document library drive not found.' };
+  }
+  const relSegments = cleanRel.split('/').filter(Boolean);
+  const currentSegments: string[] = [];
+  let lastId: string | undefined;
+  let lastWebUrl: string | undefined;
+
+  for (const seg of relSegments) {
+    const parentEncoded = currentSegments.map((s) => encodeURIComponent(s)).join('/');
+    const createUrl = parentEncoded
+      ? `${GRAPH_ORIGIN}/v1.0/drives/${encodeURIComponent(driveId)}/root:/${parentEncoded}:/children`
+      : `${GRAPH_ORIGIN}/v1.0/drives/${encodeURIComponent(driveId)}/root/children`;
+    const nextSegments = [...currentSegments, seg];
+    const nextEncoded = nextSegments.map((s) => encodeURIComponent(s)).join('/');
+    const existingUrl = `${GRAPH_ORIGIN}/v1.0/drives/${encodeURIComponent(driveId)}/root:/${nextEncoded}?$select=id,webUrl`;
+
+    const createRes = await fetch(createUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        name: seg,
+        folder: {},
+        '@microsoft.graph.conflictBehavior': 'fail',
+      }),
+      redirect: 'manual',
+    });
+
+    if (createRes.status === 409) {
+      const existing = await graphGetJson(existingUrl, accessToken);
+      lastId = typeof existing.id === 'string' ? existing.id : lastId;
+      lastWebUrl = typeof existing.webUrl === 'string' ? existing.webUrl : lastWebUrl;
+    } else if (createRes.ok) {
+      const body = (await createRes.json().catch(() => ({}))) as Record<string, unknown>;
+      lastId = typeof body.id === 'string' ? body.id : lastId;
+      lastWebUrl = typeof body.webUrl === 'string' ? body.webUrl : lastWebUrl;
+    } else {
+      const body = (await createRes.json().catch(() => ({}))) as Record<string, unknown>;
+      const errObj = body.error && typeof body.error === 'object' ? (body.error as Record<string, unknown>) : {};
+      return {
+        ok: false,
+        folderPath: normalized,
+        error: redactEntraSecrets(String(errObj.message ?? `HTTP ${createRes.status}`), [accessToken]),
+      };
+    }
+    currentSegments.push(seg);
+  }
+
+  return {
+    ok: true,
+    folderId: lastId,
+    webUrl: lastWebUrl,
+    folderPath: normalized,
+    drivePath: currentSegments.join('/'),
+  };
+}
+
+export async function uploadProposalFileToSharePoint(params: {
+  folderPath: string;
+  fileName: string;
+  content: Buffer;
+  contentType?: string;
+  fromDriveRoot?: boolean;
+}): Promise<{
+  ok: boolean;
+  itemId?: string;
+  webUrl?: string;
+  folderPath: string;
+  error?: string;
+}> {
+  const cleanRelStr = parseSharePointFolderInput(params.folderPath);
+  const cleanRel = `/${cleanRelStr}/`;
+  const config = getSharePointConfigStatus();
+  if (!config.configured) {
+    return { ok: false, folderPath: cleanRel, error: 'SharePoint Online is not configured.' };
+  }
+  if (params.content.length === 0 || params.content.length > 50 * 1024 * 1024) {
+    return { ok: false, folderPath: cleanRel, error: 'Proposal upload size must be between 1 byte and 50 MB.' };
+  }
+
+  const probe = await probeSharePointConnectivity();
+  if (!probe.ok || !probe.resolvedSiteId) {
+    return { ok: false, folderPath: cleanRel, error: probe.error || 'SharePoint connector is not reachable.' };
+  }
+  const { accessToken, driveId } = await resolveDefaultDriveAndToken(probe.resolvedSiteId, probe.driveName);
+  if (!driveId) {
+    return { ok: false, folderPath: cleanRel, error: 'SharePoint document library drive not found.' };
+  }
+
+  const ensured = params.fromDriveRoot
+    ? await ensureDriveRootFolderPath(cleanRelStr)
+    : await ensureSharePointFolderPath(cleanRel);
+  if (!ensured.ok) {
+    return { ok: false, folderPath: cleanRel, error: ensured.error || 'Could not ensure SharePoint folder.' };
+  }
+
+  const target = normalizeSharePointSiteTarget();
+  const baseSegments = !params.fromDriveRoot && target.baseFolder ? target.baseFolder.split('/').filter(Boolean) : [];
+  const relSegments = cleanRelStr.split('/').filter(Boolean);
+  const safeFile = sanitizeSharePointSegment(params.fileName, 'proposal.pptx', 120);
+  const fullEncoded = [...baseSegments, ...relSegments, safeFile].map((s) => encodeURIComponent(s)).join('/');
+
+  try {
+    const sessionUrl = `${GRAPH_ORIGIN}/v1.0/drives/${encodeURIComponent(driveId)}/root:/${fullEncoded}:/createUploadSession`;
+    const sessionRes = await fetchWithRetry(sessionUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        item: {
+          '@microsoft.graph.conflictBehavior': 'rename',
+          name: safeFile,
+        },
+      }),
+    });
+    const sessionBody = (await sessionRes.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!sessionRes.ok || typeof sessionBody.uploadUrl !== 'string') {
+      const errObj = sessionBody.error && typeof sessionBody.error === 'object'
+        ? (sessionBody.error as Record<string, unknown>)
+        : {};
+      return {
+        ok: false,
+        folderPath: cleanRel,
+        error: redactEntraSecrets(String(errObj.message ?? `Upload session HTTP ${sessionRes.status}`), [accessToken]),
+      };
+    }
+
+    const uploadUrl = sessionBody.uploadUrl;
+    const chunkSize = 5 * 1024 * 1024;
+    const total = params.content.length;
+    let offset = 0;
+    let finalBody: Record<string, unknown> = {};
+
+    while (offset < total) {
+      const end = Math.min(offset + chunkSize, total);
+      const chunk = params.content.subarray(offset, end);
+      const putRes = await fetchWithRetry(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Length': String(chunk.length),
+          'Content-Range': `bytes ${offset}-${end - 1}/${total}`,
+          'Content-Type': params.contentType || 'application/octet-stream',
+        },
+        body: new Uint8Array(chunk),
+      });
+      finalBody = (await putRes.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!putRes.ok && putRes.status !== 202) {
+        return {
+          ok: false,
+          folderPath: cleanRel,
+          error: redactEntraSecrets(`Chunk upload HTTP ${putRes.status}`, [accessToken]),
+        };
+      }
+      offset = end;
+    }
+
+    return {
+      ok: true,
+      itemId: typeof finalBody.id === 'string' ? finalBody.id : undefined,
+      webUrl: typeof finalBody.webUrl === 'string' ? finalBody.webUrl : ensured.webUrl,
+      folderPath: cleanRel,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      folderPath: cleanRel,
+      error: redactEntraSecrets((err as Error).message, [accessToken]),
+    };
+  }
+}
+
+export async function deleteSharePointDriveItemById(
+  itemId: string
+): Promise<{ ok: boolean; alreadyMissing?: boolean; error?: string }> {
+  const cleanId = String(itemId || '').trim();
+  if (!cleanId) return { ok: true, alreadyMissing: true };
+
+  const config = getSharePointConfigStatus();
+  if (!config.configured) {
+    return { ok: false, error: 'SharePoint Online is not configured.' };
+  }
+  const probe = await probeSharePointConnectivity();
+  if (!probe.ok || !probe.resolvedSiteId) {
+    return { ok: false, error: probe.error || 'SharePoint connector is not reachable.' };
+  }
+  const { accessToken, driveId } = await resolveDefaultDriveAndToken(probe.resolvedSiteId, probe.driveName);
+  if (!driveId) {
+    return { ok: false, error: 'SharePoint document library drive not found.' };
+  }
+
+  const delUrl = `${GRAPH_ORIGIN}/v1.0/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(cleanId)}`;
+  try {
+    const res = await fetchWithRetry(delUrl, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      redirect: 'manual',
+    });
+    if (res.status === 204 || res.status === 200) {
+      return { ok: true };
+    }
+    if (res.status === 404) {
+      return { ok: true, alreadyMissing: true };
+    }
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const errObj = body.error && typeof body.error === 'object' ? (body.error as Record<string, unknown>) : {};
+    return {
+      ok: false,
+      error: redactEntraSecrets(String(errObj.message ?? `HTTP ${res.status}`), [accessToken]),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: redactEntraSecrets((err as Error).message, [accessToken]),
+    };
+  }
+}

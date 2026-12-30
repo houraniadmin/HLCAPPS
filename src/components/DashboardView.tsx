@@ -176,7 +176,7 @@ export function DashboardView({ data, onOpenRequest, onOpenNewRequest, onRefresh
           </div>
           <div className="mt-2 text-xs text-slate-500 dark:text-slate-400">
             {!data.supabaseConfig?.dbConnected && data.supabaseConfig?.postgresOnly
-              ? `PostgreSQL required — writes paused${data.supabaseConfig?.dbError ? ` (${data.supabaseConfig.dbError})` : ''}`
+              ? `PostgreSQL required - writes paused${data.supabaseConfig?.dbError ? ` (${data.supabaseConfig.dbError})` : ''}`
               : `${data.reconciliation.reconciled3ECount}/${data.reconciliation.openMattersCount} open matters synced to 3E`}
           </div>
         </div>
@@ -323,13 +323,15 @@ export function DashboardView({ data, onOpenRequest, onOpenNewRequest, onRefresh
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               Adjust your search terms or create a new intake request.
             </p>
-            <button
-              type="button"
-              onClick={onOpenNewRequest}
-              className="mt-4 px-4 py-2 text-xs font-medium text-white bg-[#1E3A5F] rounded-md hover:bg-[#162b47] transition-colors"
-            >
-              New Intake Request
-            </button>
+            {(data.effectiveAccess?.functions.create_intake ?? true) && (
+              <button
+                type="button"
+                onClick={onOpenNewRequest}
+                className="mt-4 px-4 py-2 text-xs font-medium text-white bg-[#1E3A5F] rounded-md hover:bg-[#162b47] transition-colors"
+              >
+                New Intake Request
+              </button>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">

@@ -199,7 +199,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
         msg:
           res.suspendedCount > 0
             ? `Auto-suspended ${res.suspendedCount} overdue Urgent Opening request(s): ${res.suspendedRefs.join(', ')}`
-            : 'Checked all Urgent Openings — none past regularization deadline.',
+            : 'Checked all Urgent Openings - none past regularization deadline.',
       });
       onRefresh();
     } catch (err) {

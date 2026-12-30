@@ -204,7 +204,7 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
       } else if (run?.status === 'no_change') {
         setFeedback({
           type: 'success',
-          msg: `${SOURCE_LABELS[source]} checked — no changes detected (SHA-256 unchanged, ${activeTotal.toLocaleString()} active records preserved).`,
+          msg: `${SOURCE_LABELS[source]} checked - no changes detected (SHA-256 unchanged, ${activeTotal.toLocaleString()} active records preserved).`,
         });
       } else {
         setFeedback({
@@ -816,7 +816,7 @@ export function SanctionsListsPanel({ activeUserId, activeUserRole, onSettingsUp
                 hits={reviewHits}
                 initialExpandedHitId={hitsOverlayState.focusHitId}
                 meta={{
-                  title: 'Synced Sanctions Lists — Search Hits Review',
+                  title: 'Synced Sanctions Lists - Search Hits Review',
                   subtitle: `Query: ${query.trim()}`,
                   listsChecked: ['UN Consolidated XML', 'UAE Local EOCN PDF', 'OFAC SDN (CSV Trio)'],
                 }}

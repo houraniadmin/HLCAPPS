@@ -454,7 +454,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
       : '';
     const warnText =
       warnings.length > 0 ? ` · ${warnings.length} warning(s): ${warnings[0]}` : '';
-    return `Elite 3E [${modeText}] sync completed (${result.runRecord.correlationId}) — ${result.newlyImportedParties.toLocaleString()} new party record(s) imported.${fetchedSummary ? ` ${fetchedSummary}${deltaDetail}.` : ''}${savedSummary ? ` ${savedSummary}.` : ''}${linkedSummary}${metaText}${warnText}`;
+    return `Elite 3E [${modeText}] sync completed (${result.runRecord.correlationId}) - ${result.newlyImportedParties.toLocaleString()} new party record(s) imported.${fetchedSummary ? ` ${fetchedSummary}${deltaDetail}.` : ''}${savedSummary ? ` ${savedSummary}.` : ''}${linkedSummary}${metaText}${warnText}`;
   }, []);
 
   const loadUnifiedOverview = useCallback(async () => {
@@ -510,7 +510,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
         onRefreshRef.current();
       }
     } catch {
-      // Transient polling interruption — retry once while background sync continues
+      // Transient polling interruption - retry once while background sync continues
       if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = window.setTimeout(() => {
         void pollThreeESyncStatus();
@@ -595,7 +595,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
         });
         onFeedback(
           result.alreadyRunning
-            ? 'An Elite 3E sync is already running in the background — waiting for completion…'
+            ? 'An Elite 3E sync is already running in the background - waiting for completion…'
             : `Elite 3E ${result.status?.syncType === 'delta' ? 'delta' : 'full'} sync started in the background. You can keep working while it finishes.`
         );
         pollTimerRef.current = window.setTimeout(() => {
@@ -982,7 +982,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                 })}
                 {filteredParties.length > 200 && (
                   <div className="p-3 text-center text-[11px] text-slate-500 bg-slate-50/70 dark:bg-slate-950/40">
-                    Showing first 200 of {filteredParties.length.toLocaleString()} matching parties — narrow your search to find specific records.
+                    Showing first 200 of {filteredParties.length.toLocaleString()} matching parties - narrow your search to find specific records.
                   </div>
                 )}
               </div>
@@ -1068,25 +1068,25 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                       <div>
                         <div className="text-[11px] text-slate-500">Trade License</div>
                         <div className="font-mono text-slate-900 dark:text-slate-100">
-                          {selectedParty.identifiers.tradeLicense ?? selectedParty.identifiers.tradeLicenseOrPassport ?? '—'}
+                          {selectedParty.identifiers.tradeLicense ?? selectedParty.identifiers.tradeLicenseOrPassport ?? '-'}
                         </div>
                       </div>
                       <div>
                         <div className="text-[11px] text-slate-500">Emirates ID / National ID</div>
                         <div className="font-mono text-slate-900 dark:text-slate-100">
-                          {selectedParty.identifiers.emiratesId ?? selectedParty.identifiers.emiratesIdOrNationalId ?? '—'}
+                          {selectedParty.identifiers.emiratesId ?? selectedParty.identifiers.emiratesIdOrNationalId ?? '-'}
                         </div>
                       </div>
                       <div>
                         <div className="text-[11px] text-slate-500">Passport Number</div>
                         <div className="font-mono text-slate-900 dark:text-slate-100">
-                          {selectedParty.identifiers.passportNumber ?? '—'}
+                          {selectedParty.identifiers.passportNumber ?? '-'}
                         </div>
                       </div>
                       <div>
                         <div className="text-[11px] text-slate-500">LEI / D-U-N-S</div>
                         <div className="font-mono text-slate-900 dark:text-slate-100">
-                          {selectedParty.identifiers.lei ?? '—'}
+                          {selectedParty.identifiers.lei ?? '-'}
                           {selectedParty.identifiers.duns ? ` · ${selectedParty.identifiers.duns}` : ''}
                         </div>
                       </div>
@@ -1174,7 +1174,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
               >
                 {activeParties.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.nameEn} {showArabicFields && p.nameAr ? `— ${p.nameAr}` : ''} ({p.country})
+                    {p.nameEn} {showArabicFields && p.nameAr ? `- ${p.nameAr}` : ''} ({p.country})
                   </option>
                 ))}
               </select>
@@ -1632,7 +1632,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                             </div>
                           )}
                           <div className="text-slate-500">
-                            {party.country} · ID: {party.identifiers.tradeLicense ?? party.identifiers.emiratesId ?? '—'} · Source: {party.source}
+                            {party.country} · ID: {party.identifiers.tradeLicense ?? party.identifiers.emiratesId ?? '-'} · Source: {party.source}
                           </div>
                           <div className="text-slate-500">
                             Aliases: {party.aliases.join(', ') || 'None'}
@@ -1695,7 +1695,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                 </h3>
               </div>
               <p className="text-xs text-slate-500">
-                Single source of truth for Elite 3E API synchronization. Updates Master Catalog (Clients, Matters, Parties, Timekeepers, Offices, Practices, AR/Billing), Client Listing (KYC/Expiry/PEP), and Billing &amp; Activity Intelligence (InvMaster, Payor, Site, Address, RcptMaster, TimeCard) in one run — never writes back to 3E.
+                Single source of truth for Elite 3E API synchronization. Updates Master Catalog (Clients, Matters, Parties, Timekeepers, Offices, Practices, AR/Billing), Client Listing (KYC/Expiry/PEP), and Billing &amp; Activity Intelligence (InvMaster, Payor, Site, Address, RcptMaster, TimeCard) in one run - never writes back to 3E.
               </p>
               <div className="text-[11px] font-mono text-slate-500">
                 Adapter Status: {!data.vendorStatus.threeEAvailable
@@ -1703,7 +1703,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                   : data.threeECatalog?.mode === 'live_odata'
                     ? `ONLINE (Live OData · ${data.threeECatalog.odataHost ?? 'Preview'})`
                     : data.elite3ePreviewReady
-                      ? `READY (Live OData Preview Ready — click ${data.elite3eLocalSyncMeta?.hasLocalSnapshot ? 'Run Delta Sync' : 'Run Full Sync'})`
+                      ? `READY (Live OData Preview Ready - click ${data.elite3eLocalSyncMeta?.hasLocalSnapshot ? 'Run Delta Sync' : 'Run Full Sync'})`
                       : 'NOT CONFIGURED (Configure in Audit, Security & Monitoring → Elite 3E Management)'}
                 {data.threeECatalog ? ` · Last Payload Correlation: ${data.threeECatalog.correlationId}` : ''}
               </div>
@@ -1712,7 +1712,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                 if (!localMeta?.hasLocalSnapshot) {
                   return (
                     <div className="text-[11px] font-mono text-slate-500">
-                      Local Snapshot: None yet — first sync saves the full baseline locally; future syncs fetch modified records only.
+                      Local Snapshot: None yet - first sync saves the full baseline locally; future syncs fetch modified records only.
                     </div>
                   );
                 }
@@ -1730,7 +1730,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                       {localMeta.counts.arBilling.toLocaleString()} AR)
                     </div>
                     <div>
-                      Last full sync: {localMeta.lastFullSyncAt ? formatGstDateTime(localMeta.lastFullSyncAt) : '—'}
+                      Last full sync: {localMeta.lastFullSyncAt ? formatGstDateTime(localMeta.lastFullSyncAt) : '-'}
                       {' · '}
                       Last delta sync: {localMeta.lastDeltaSyncAt ? formatGstDateTime(localMeta.lastDeltaSyncAt) : 'Not run yet'}
                       {deltaEntries.length > 0
@@ -1775,7 +1775,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
             <div className="p-3 bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 rounded-lg text-xs text-sky-900 dark:text-sky-200 flex items-center gap-2">
               <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
               <span>
-                Running unified Elite 3E {syncJobState.syncType === 'delta' ? 'Delta' : 'Full'} Sync —{' '}
+                Running unified Elite 3E {syncJobState.syncType === 'delta' ? 'Delta' : 'Full'} Sync -{' '}
                 {syncJobState.stage === 'linked_tables'
                   ? 'Syncing Client Listing (KYC/Expiry/PEP) & Billing/Activity tables…'
                   : 'Syncing Master Catalog (Clients, Matters, Parties, Timekeepers, AR)…'}
@@ -2005,7 +2005,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                         <tr key={`${c.clientNumber}-${idx}`}>
                           <td className="py-2.5 px-4 font-mono">{c.clientNumber}</td>
                           <td className="py-2.5 px-4 font-medium">{c.nameEn}</td>
-                          {showArabicFields && <td className="py-2.5 px-4 text-right" dir="rtl">{c.nameAr ?? '—'}</td>}
+                          {showArabicFields && <td className="py-2.5 px-4 text-right" dir="rtl">{c.nameAr ?? '-'}</td>}
                           <td className="py-2.5 px-4 font-mono">{c.primaryOfficeCode}</td>
                           <td className="py-2.5 px-4 font-mono">{c.responsibleTimekeeperId}</td>
                           <td className="py-2.5 px-4 text-emerald-700 dark:text-emerald-400">{c.status}</td>
@@ -2058,8 +2058,8 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                         <tr key={`${p.threeEPartyId}-${idx}`}>
                           <td className="py-2.5 px-4 font-mono">{p.threeEPartyId}</td>
                           <td className="py-2.5 px-4 font-medium">{p.nameEn}</td>
-                          {showArabicFields && <td className="py-2.5 px-4 text-right" dir="rtl">{p.nameAr ?? '—'}</td>}
-                          <td className="py-2.5 px-4 font-mono">{p.tradeLicenseOrPassport ?? '—'}</td>
+                          {showArabicFields && <td className="py-2.5 px-4 text-right" dir="rtl">{p.nameAr ?? '-'}</td>}
+                          <td className="py-2.5 px-4 font-mono">{p.tradeLicenseOrPassport ?? '-'}</td>
                           <td className="py-2.5 px-4">{p.jurisdiction}</td>
                         </tr>
                       ))}

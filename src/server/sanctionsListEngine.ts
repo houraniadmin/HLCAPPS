@@ -588,7 +588,7 @@ function extractCabinetRef(text: string): string | undefined {
 
 function isPlaceholderDash(s: string): boolean {
   const t = s.trim();
-  return !t || /^[-–—]+$/.test(t);
+  return !t || /^[-–-]+$/.test(t);
 }
 
 /**
@@ -1717,7 +1717,7 @@ async function safeFetchWithRetry(
           const fbMsg = formatFetchError(fallbackErr);
           if (attempt >= maxRetries) {
             throw new Error(
-              `Connection timed out reaching ${host} (${msg}; IPv4 fallback: ${fbMsg}). The source server may be blocking this hosting region or temporarily unreachable — please use Upload File to import the latest PDF/Excel directly.`
+              `Connection timed out reaching ${host} (${msg}; IPv4 fallback: ${fbMsg}). The source server may be blocking this hosting region or temporarily unreachable - please use Upload File to import the latest PDF/Excel directly.`
             );
           }
           lastErr = new Error(`${msg}; IPv4 fallback: ${fbMsg}`);

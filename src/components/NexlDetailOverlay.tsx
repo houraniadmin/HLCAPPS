@@ -253,7 +253,7 @@ function prettyFieldLabel(key: string): string {
 }
 
 function formatFieldVal(key: string, val: unknown): string {
-  if (val === null || val === undefined || val === '') return '—';
+  if (val === null || val === undefined || val === '') return '-';
   if (typeof val === 'boolean') return val ? 'Yes' : 'No';
   if (typeof val === 'number') return val.toLocaleString();
   const s = String(val);
@@ -627,7 +627,7 @@ export function NexlDetailOverlay({
                       { label: 'Website', value: formatFieldVal('website', r.website), href: safeExternalUrl(r.website) },
                       { label: 'Employees', value: formatFieldVal('numberOfEmployees', r.numberOfEmployees), mono: true },
                       { label: 'Open Opportunities', value: formatFieldVal('openOpportunityCount', r.openOpportunityCount), mono: true },
-                      { label: 'LinkedIn', value: r.linkedinUrl ? 'View Profile' : '—', href: safeExternalUrl(r.linkedinUrl) },
+                      { label: 'LinkedIn', value: r.linkedinUrl ? 'View Profile' : '-', href: safeExternalUrl(r.linkedinUrl) },
                       { label: 'Last Synced (GST)', value: formatFieldVal('lastSeenAt', r.lastSeenAt), mono: true },
                     ]}
                   />
@@ -647,7 +647,7 @@ export function NexlDetailOverlay({
                       { label: 'Office', value: formatFieldVal('office', r.office) },
                       { label: 'Key Contact', value: formatFieldVal('isKeyContact', r.isKeyContact) },
                       { label: 'Archived', value: formatFieldVal('isArchived', r.isArchived) },
-                      { label: 'LinkedIn', value: r.linkedinUrl ? 'View Profile' : '—', href: safeExternalUrl(r.linkedinUrl) },
+                      { label: 'LinkedIn', value: r.linkedinUrl ? 'View Profile' : '-', href: safeExternalUrl(r.linkedinUrl) },
                       { label: 'Created in NEXL (GST)', value: formatFieldVal('sourceCreatedAt', r.sourceCreatedAt), mono: true },
                     ]}
                   />
@@ -672,7 +672,7 @@ export function NexlDetailOverlay({
                   <FieldGrid
                     items={[
                       { label: 'Workspace Type', value: formatFieldVal('workspaceTypeLabel', r.workspaceTypeLabel) },
-                      { label: 'Primary Owner', value: r.primaryOwnerName ? String(r.primaryOwnerName) : '— (not set in API)' },
+                      { label: 'Primary Owner', value: r.primaryOwnerName ? String(r.primaryOwnerName) : '- (not set in API)' },
                       { label: 'Created By', value: formatFieldVal('createdByName', r.createdByName) },
                       { label: 'Team Members', value: formatFieldVal('teamMembersCount', r.teamMembersCount), mono: true },
                       { label: 'Named Members', value: formatFieldVal('namedMemberCount', r.namedMemberCount), mono: true },
@@ -799,25 +799,25 @@ export function NexlDetailOverlay({
                               <div>
                                 <div className="text-[10px] uppercase tracking-wide text-emerald-700/80 dark:text-emerald-400/80">CDate</div>
                                 <div className="font-mono text-emerald-950 dark:text-emerald-100">
-                                  {payload.related.suggestedThreeEClient.openDate || '—'}
+                                  {payload.related.suggestedThreeEClient.openDate || '-'}
                                 </div>
                               </div>
                               <div>
                                 <div className="text-[10px] uppercase tracking-wide text-emerald-700/80 dark:text-emerald-400/80">Office</div>
                                 <div className="text-emerald-950 dark:text-emerald-100 truncate">
-                                  {payload.related.suggestedThreeEClient.office || '—'}
+                                  {payload.related.suggestedThreeEClient.office || '-'}
                                 </div>
                               </div>
                               <div>
                                 <div className="text-[10px] uppercase tracking-wide text-emerald-700/80 dark:text-emerald-400/80">Partner</div>
                                 <div className="text-emerald-950 dark:text-emerald-100 truncate">
-                                  {payload.related.suggestedThreeEClient.partner || '—'}
+                                  {payload.related.suggestedThreeEClient.partner || '-'}
                                 </div>
                               </div>
                               <div>
                                 <div className="text-[10px] uppercase tracking-wide text-emerald-700/80 dark:text-emerald-400/80">Status</div>
                                 <div className="font-medium text-emerald-950 dark:text-emerald-100">
-                                  {payload.related.suggestedThreeEClient.status || '—'}
+                                  {payload.related.suggestedThreeEClient.status || '-'}
                                 </div>
                               </div>
                             </div>
@@ -866,23 +866,23 @@ export function NexlDetailOverlay({
                                         <div className="mt-1 grid grid-cols-2 sm:grid-cols-5 gap-x-2 gap-y-1 text-[10px]">
                                           <div>
                                             <span className="text-slate-500">Practice: </span>
-                                            <span className="text-slate-800 dark:text-slate-200">{m.practice || '—'}</span>
+                                            <span className="text-slate-800 dark:text-slate-200">{m.practice || '-'}</span>
                                           </div>
                                           <div>
                                             <span className="text-slate-500">Office: </span>
-                                            <span className="text-slate-800 dark:text-slate-200">{m.office || '—'}</span>
+                                            <span className="text-slate-800 dark:text-slate-200">{m.office || '-'}</span>
                                           </div>
                                           <div>
                                             <span className="text-slate-500">Open Date: </span>
-                                            <span className="font-mono text-slate-800 dark:text-slate-200">{m.openDate || '—'}</span>
+                                            <span className="font-mono text-slate-800 dark:text-slate-200">{m.openDate || '-'}</span>
                                           </div>
                                           <div>
                                             <span className="text-slate-500">Partner: </span>
-                                            <span className="text-slate-800 dark:text-slate-200">{m.partner || '—'}</span>
+                                            <span className="text-slate-800 dark:text-slate-200">{m.partner || '-'}</span>
                                           </div>
                                           <div>
                                             <span className="text-slate-500">Status: </span>
-                                            <span className="font-medium text-slate-800 dark:text-slate-200">{m.status || '—'}</span>
+                                            <span className="font-medium text-slate-800 dark:text-slate-200">{m.status || '-'}</span>
                                           </div>
                                         </div>
                                       </div>
@@ -1104,10 +1104,10 @@ export function NexlDetailOverlay({
                                     ) : null}
                                   </td>
                                   <td className="py-1.5 px-2 text-right font-mono">
-                                    {it.interactionsCount !== null ? it.interactionsCount.toLocaleString() : '—'}
+                                    {it.interactionsCount !== null ? it.interactionsCount.toLocaleString() : '-'}
                                   </td>
                                   <td className="py-1.5 px-2 font-mono text-[10px] whitespace-nowrap text-slate-500">
-                                    {it.lastInteractionAt ? formatGstDateTime(it.lastInteractionAt) : '—'}
+                                    {it.lastInteractionAt ? formatGstDateTime(it.lastInteractionAt) : '-'}
                                   </td>
                                 </tr>
                               ))}
@@ -1149,7 +1149,7 @@ export function NexlDetailOverlay({
                             </td>
                             <td className="py-1.5 px-2 text-right font-mono font-semibold">{rel.totalTouchpoints}</td>
                             <td className="py-1.5 px-2 font-mono text-[10px] whitespace-nowrap text-slate-500">
-                              {rel.lastInteractionAt ? formatGstDateTime(rel.lastInteractionAt) : '—'}
+                              {rel.lastInteractionAt ? formatGstDateTime(rel.lastInteractionAt) : '-'}
                             </td>
                           </tr>
                         ))}

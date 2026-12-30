@@ -1,18 +1,28 @@
 import {
   Activity,
+  Award,
   Briefcase,
   Building2,
+  Calculator,
   FilePlus2,
+  FolderSearch,
+  Gavel,
   LayoutDashboard,
   LogOut,
   Moon,
   ShieldCheck,
+  SlidersHorizontal,
   Sun,
   Users,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { getUserRoles, userHasAnyRole } from './lib/roles';
-import type { Role } from './types/domain';
+import { getUserRoles } from './lib/roles';
+import {
+  computeEffectiveAccess,
+  PAGE_KEYS,
+  PAGE_PERMISSIONS,
+  type PagePermissionKey,
+} from './lib/accessControl';
 import { ClientPortalView } from './components/ClientPortalView';
 import { ComplianceGovernanceView } from './components/ComplianceGovernanceView';
 import { DashboardView } from './components/DashboardView';
@@ -23,6 +33,9 @@ import { NexlBdIntelligenceView } from './components/NexlBdIntelligenceView';
 import { PartiesAndWallsView } from './components/PartiesAndWallsView';
 import { Phase7LifecycleDashboardView } from './components/Phase7LifecycleDashboardView';
 import { RequestWorkbench } from './components/RequestWorkbench';
+import { ProposalsModuleView } from './components/ProposalsModuleView';
+import { ExperienceCredentialsView, ProposalPrecedentsView } from './components/ProposalLibraryViews';
+import { PricingCommitteeView, ProposalAdminView } from './components/ProposalGovernanceViews';
 import { UserGroupManagementView } from './components/UserGroupManagementView';
 import {
   apiRequest,
@@ -37,27 +50,22 @@ import {
   type PublicAuthConfig,
 } from './lib/supabaseClient';
 
-type NavSection = 'intake' | 'parties_walls' | 'compliance' | 'lifecycle' | 'nexl_bd' | 'users_groups' | 'monitoring_audit';
+type NavSection = PagePermissionKey;
 
-const USER_GROUP_NAV_ROLES = new Set<Role>([
-  'it_admin',
-  'general_counsel',
-  'compliance_mlro',
-  'management_committee',
-  'read_only_auditor',
-]);
-
-const NEXL_NAV_ROLES = new Set<Role>([
-  'management_committee',
-  'general_counsel',
-  'responsible_partner',
-  'finance',
-  'compliance_mlro',
-  'conflicts_analyst',
-  'conflicts_counsel',
-  'it_admin',
-  'read_only_auditor',
-]);
+const NAV_META: Record<PagePermissionKey, { Icon: typeof LayoutDashboard; headerTitle: string }> = {
+  intake: { Icon: LayoutDashboard, headerTitle: 'Intake Queue' },
+  parties_walls: { Icon: Building2, headerTitle: 'Parties, Walls & Synonyms' },
+  compliance: { Icon: ShieldCheck, headerTitle: 'Governance Settings, Risk Rules & MLRO' },
+  lifecycle: { Icon: Activity, headerTitle: 'Lifecycle, Risk & Tests' },
+  nexl_bd: { Icon: Briefcase, headerTitle: 'CRM & BD (NEXL)' },
+  proposals: { Icon: Calculator, headerTitle: 'Fee Proposals & Quick Pricing' },
+  proposal_precedents: { Icon: FolderSearch, headerTitle: 'Proposal Precedents' },
+  proposal_credentials: { Icon: Award, headerTitle: 'Experience & Credentials' },
+  pricing_committee: { Icon: Gavel, headerTitle: 'Pricing Committee' },
+  proposal_admin: { Icon: SlidersHorizontal, headerTitle: 'Proposal Admin & Rates' },
+  users_groups: { Icon: Users, headerTitle: 'User & Group Management' },
+  monitoring_audit: { Icon: Activity, headerTitle: 'Audit & Security Console, Break-Glass & Monitoring' },
+};
 
 export default function App() {
   const [activeUserId, setActiveUserId] = useState(() => {
@@ -74,13 +82,13 @@ export default function App() {
   const [section, setSection] = useState<NavSection>(() => {
     try {
       const saved = window.localStorage.getItem('intake_active_section') as NavSection | null;
-      const valid: NavSection[] = ['intake', 'parties_walls', 'compliance', 'lifecycle', 'nexl_bd', 'users_groups', 'monitoring_audit'];
-      return saved && valid.includes(saved) ? saved : 'intake';
+      return saved && (PAGE_KEYS as string[]).includes(saved) ? saved : 'intake';
     } catch {
       return 'intake';
     }
   });
   const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
+  const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
   const [showNewModal, setShowNewModal] = useState(false);
   const [darkMode, setDarkMode] = useState(() => {
     try {
@@ -265,14 +273,26 @@ export default function App() {
     }
   }, [activeIncomingDelegations, delegateForId]);
 
+  const effectiveAccess = useMemo(() => {
+    if (!data?.activeUser) return null;
+    return data.effectiveAccess ?? computeEffectiveAccess(data.activeUser, data.accessMatrix);
+  }, [data]);
+
+  const allowedNavItems = useMemo(() => {
+    const allItems = PAGE_PERMISSIONS.map((pg) => [pg.key, pg.label, NAV_META[pg.key].Icon] as const);
+    if (!effectiveAccess) return allItems.filter(([id]) => id !== 'nexl_bd' && id !== 'users_groups');
+    return allItems.filter(([id]) => effectiveAccess.pages[id]);
+  }, [effectiveAccess]);
+
   useEffect(() => {
-    if (data && section === 'users_groups' && !userHasAnyRole(data.activeUser, USER_GROUP_NAV_ROLES)) {
-      setSection('intake');
+    if (!data || !effectiveAccess) return;
+    if (!effectiveAccess.pages[section]) {
+      const firstAllowed = allowedNavItems[0]?.[0];
+      if (firstAllowed && firstAllowed !== section) {
+        setSection(firstAllowed);
+      }
     }
-    if (data && section === 'nexl_bd' && !userHasAnyRole(data.activeUser, NEXL_NAV_ROLES)) {
-      setSection('intake');
-    }
-  }, [data, section]);
+  }, [data, effectiveAccess, section, allowedNavItems]);
 
   const selectedRequest =
     data && selectedRequestId ? data.requests.find((r) => r.id === selectedRequestId) ?? null : null;
@@ -323,21 +343,7 @@ export default function App() {
         </div>
 
         <nav className="flex-1 p-3 space-y-1">
-          {(
-            [
-              ['intake', 'Intake & Conflicts', LayoutDashboard],
-              ['parties_walls', 'Parties & Ethical Walls', Building2],
-              ['compliance', 'Compliance & Governance', ShieldCheck],
-              ['lifecycle', 'Lifecycle, Risk & Tests', Activity],
-              ...(data?.activeUser && userHasAnyRole(data.activeUser, NEXL_NAV_ROLES)
-                ? ([['nexl_bd', 'CRM & BD (NEXL)', Briefcase]] as const)
-                : []),
-              ...(data?.activeUser && userHasAnyRole(data.activeUser, USER_GROUP_NAV_ROLES)
-                ? ([['users_groups', 'Users & Groups', Users]] as const)
-                : []),
-              ['monitoring_audit', 'Audit, Security & Monitoring', Activity],
-            ] as const
-          ).map(([id, label, Icon]) => {
+          {allowedNavItems.map(([id, label, Icon]) => {
             const active = section === id;
             return (
               <button
@@ -384,7 +390,7 @@ export default function App() {
                 >
                   {data.personas.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name} — {p.roleLabel}
+                      {p.name} - {p.roleLabel}
                     </option>
                   ))}
                 </select>
@@ -457,19 +463,7 @@ export default function App() {
             <span>HOURANI · Business Applications</span>
             <span className="mx-2">/</span>
             <span className="font-medium text-slate-900 dark:text-slate-100">
-              {selectedRequest
-                ? selectedRequest.referenceNumber
-                : section === 'intake'
-                  ? 'Intake Queue'
-                  : section === 'parties_walls'
-                    ? 'Parties, Walls & Synonyms'
-                    : section === 'compliance'
-                      ? 'Governance Settings, Risk Rules & MLRO'
-                      : section === 'users_groups'
-                        ? 'User & Group Management'
-                        : section === 'lifecycle'
-                          ? 'Lifecycle, Risk & Tests'
-                          : 'Audit & Security Console, Break-Glass & Monitoring'}
+              {selectedRequest ? selectedRequest.referenceNumber : NAV_META[section].headerTitle}
             </span>
             {delegateForId && data && (
               <span className="ml-3 font-mono text-[11px] text-sky-700 dark:text-sky-400">
@@ -509,14 +503,16 @@ export default function App() {
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setShowNewModal(true)}
-              className="px-4 py-2 text-xs font-medium text-white bg-[#1E3A5F] rounded-md hover:bg-[#162b47] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <FilePlus2 className="w-3.5 h-3.5" />
-              <span>New Intake Request</span>
-            </button>
+            {(effectiveAccess?.functions.create_intake ?? true) && (
+              <button
+                type="button"
+                onClick={() => setShowNewModal(true)}
+                className="px-4 py-2 text-xs font-medium text-white bg-[#1E3A5F] rounded-md hover:bg-[#162b47] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <FilePlus2 className="w-3.5 h-3.5" />
+                <span>New Intake Request</span>
+              </button>
+            )}
           </div>
         </header>
 
@@ -584,6 +580,40 @@ export default function App() {
                 setSelectedRequestId(id);
               }}
             />
+          )}
+
+          {data && section === 'proposals' && (
+            <ProposalsModuleView
+              activeUserId={activeUserId}
+              initialProposalId={selectedProposalId}
+              onClearInitialProposal={() => setSelectedProposalId(null)}
+              onOpenIntake={(id) => {
+                setSection('intake');
+                setSelectedRequestId(id);
+              }}
+            />
+          )}
+
+          {data && section === 'proposal_precedents' && (
+            <ProposalPrecedentsView activeUserId={activeUserId} />
+          )}
+
+          {data && section === 'proposal_credentials' && (
+            <ExperienceCredentialsView activeUserId={activeUserId} />
+          )}
+
+          {data && section === 'pricing_committee' && (
+            <PricingCommitteeView
+              activeUserId={activeUserId}
+              onOpenProposal={(id) => {
+                setSelectedProposalId(id);
+                setSection('proposals');
+              }}
+            />
+          )}
+
+          {data && section === 'proposal_admin' && (
+            <ProposalAdminView activeUserId={activeUserId} />
           )}
 
           {data && section === 'users_groups' && (

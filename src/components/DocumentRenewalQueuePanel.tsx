@@ -1368,16 +1368,16 @@ export function DocumentRenewalQueuePanel({
                             {r.partnerName}
                           </td>
                           <td className="py-2.5 px-3 text-stone-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
-                            {r.creationDate || '—'}
+                            {r.creationDate || '-'}
                           </td>
                           <td className="py-2.5 px-3 text-stone-700 dark:text-slate-300 whitespace-nowrap">
                             {r.clientType}
                           </td>
                           <td className="py-2.5 px-3 text-stone-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
-                            {r.docNumber || '—'}
+                            {r.docNumber || '-'}
                           </td>
                           <td className="py-2.5 px-3 text-stone-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
-                            {r.documentExpiry || '—'}
+                            {r.documentExpiry || '-'}
                           </td>
                           <td className="py-2.5 px-3 text-stone-700 dark:text-slate-300 whitespace-nowrap">
                             {r.status}
@@ -1600,7 +1600,7 @@ export function DocumentRenewalQueuePanel({
                               Locked to original EA
                             </span>
                           ) : (
-                            <span className="text-[10px] text-stone-400">—</span>
+                            <span className="text-[10px] text-stone-400">-</span>
                           )}
                         </td>
                       </tr>
@@ -1645,7 +1645,7 @@ export function DocumentRenewalQueuePanel({
                   <option value="">Auto-assign each Partner&apos;s Primary EA</option>
                   {allEas.map((u) => (
                     <option key={u.id} value={u.id}>
-                      {u.name} — {u.office}
+                      {u.name} - {u.office}
                     </option>
                   ))}
                 </select>
@@ -1771,7 +1771,7 @@ export function DocumentRenewalQueuePanel({
                       <div className="font-medium mt-0.5">
                         {dossier.responsibleTimekeeper
                           ? `${dossier.responsibleTimekeeper.displayName} (${dossier.responsibleTimekeeper.timekeeperId})`
-                          : '—'}
+                          : '-'}
                       </div>
                     </div>
                     <div>
@@ -1788,7 +1788,7 @@ export function DocumentRenewalQueuePanel({
                         {dossier.identifiers.tradeLicense ??
                           dossier.identifiers.tradeLicenseOrPassport ??
                           dossier.identifiers.emiratesId ??
-                          '—'}
+                          '-'}
                       </div>
                     </div>
                     <div>
@@ -1796,7 +1796,7 @@ export function DocumentRenewalQueuePanel({
                       <div className="font-mono mt-0.5">
                         {dossier.arSummary
                           ? `${formatAed(dossier.arSummary.arBalanceAed)} / ${formatAed(dossier.arSummary.unbilledWipAed)}`
-                          : '—'}
+                          : '-'}
                       </div>
                     </div>
                     <div>
@@ -1810,13 +1810,13 @@ export function DocumentRenewalQueuePanel({
                         <div>
                           <div className="text-[10px] uppercase tracking-wider text-stone-500">Entity No.</div>
                           <div className="font-mono mt-0.5">
-                            {dossier.listingDetails.entityNo ?? '—'}
+                            {dossier.listingDetails.entityNo ?? '-'}
                           </div>
                         </div>
                         <div>
                           <div className="text-[10px] uppercase tracking-wider text-stone-500">Nationality / Place of Birth</div>
                           <div className="font-medium mt-0.5">
-                            {dossier.listingDetails.nationality || '—'}
+                            {dossier.listingDetails.nationality || '-'}
                             {dossier.listingDetails.placeOfBirth ? ` · ${dossier.listingDetails.placeOfBirth}` : ''}
                           </div>
                         </div>
@@ -1955,9 +1955,9 @@ export function DocumentRenewalQueuePanel({
                               </td>
                               <td className="py-2 px-3 text-[11px]">
                                 <div className="font-mono text-stone-700 dark:text-slate-300">
-                                  {doc.documentNumber ?? '—'}
+                                  {doc.documentNumber ?? '-'}
                                 </div>
-                                <div className="text-stone-500">{doc.holderName ?? doc.rationale ?? '—'}</div>
+                                <div className="text-stone-500">{doc.holderName ?? doc.rationale ?? '-'}</div>
                               </td>
                               <td className="py-2 px-3 whitespace-nowrap">
                                 <DocExpiryBadge status={doc.expiryStatus} days={doc.daysUntilExpiry} />
@@ -2030,7 +2030,7 @@ export function DocumentRenewalQueuePanel({
                           <optgroup label="Mapped to Responsible Partner">
                             {mappedEas.map(({ user, isPrimary }) => (
                               <option key={user.id} value={user.id}>
-                                {user.name} {isPrimary ? '(Primary EA)' : '(Mapped)'} — {user.office}
+                                {user.name} {isPrimary ? '(Primary EA)' : '(Mapped)'} - {user.office}
                               </option>
                             ))}
                           </optgroup>
@@ -2038,7 +2038,7 @@ export function DocumentRenewalQueuePanel({
                         <optgroup label="All Other Executive Assistants">
                           {otherEas.map((u) => (
                             <option key={u.id} value={u.id}>
-                              {u.name} — {u.email} ({u.office})
+                              {u.name} - {u.email} ({u.office})
                             </option>
                           ))}
                         </optgroup>

@@ -79,7 +79,7 @@ const TABLE_LABELS: Record<
 };
 
 function formatCellValue(val: unknown): string {
-  if (val === null || val === undefined || val === '') return '—';
+  if (val === null || val === undefined || val === '') return '-';
   if (typeof val === 'object') {
     const s = JSON.stringify(val);
     return s.length > 64 ? `${s.slice(0, 64)}…` : s;
@@ -275,7 +275,7 @@ export function Elite3ETableInspectorPanel({
           <div className="flex items-center gap-2">
             <Table2 className="w-4 h-4 text-stone-600 dark:text-slate-400" />
             <h3 className="text-xs font-semibold text-stone-900 dark:text-slate-100">
-              Discovered Columns — {tableInfo.label} ({payload?.columns.length ?? 0} total)
+              Discovered Columns - {tableInfo.label} ({payload?.columns.length ?? 0} total)
             </h3>
           </div>
           <label className="inline-flex items-center gap-2 text-xs text-stone-600 dark:text-slate-300 cursor-pointer">
@@ -350,7 +350,7 @@ export function Elite3ETableInspectorPanel({
                       )}
                     </td>
                     <td className="py-2 px-4 font-mono text-[11px] text-stone-600 dark:text-slate-300 max-w-md truncate">
-                      {col.sampleValues.length > 0 ? col.sampleValues.join(' · ') : '—'}
+                      {col.sampleValues.length > 0 ? col.sampleValues.join(' · ') : '-'}
                     </td>
                   </tr>
                 ))}
@@ -364,7 +364,7 @@ export function Elite3ETableInspectorPanel({
       <div className="rounded-lg border border-stone-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="px-4 py-3 border-b border-stone-200 dark:border-slate-800 bg-[#FAF9F7] dark:bg-slate-950 flex flex-wrap items-center justify-between gap-2">
           <div className="text-xs font-semibold text-stone-900 dark:text-slate-100">
-            Stored Records — {tableInfo.label} ({(payload?.filteredRows ?? 0).toLocaleString()} matching)
+            Stored Records - {tableInfo.label} ({(payload?.filteredRows ?? 0).toLocaleString()} matching)
             <span className="ml-2 font-normal text-stone-500">
               Click any row to inspect the full JSON payload.
             </span>
@@ -494,7 +494,7 @@ export function Elite3ETableInspectorPanel({
           >
             <div className="px-4 py-3 border-b border-stone-200 dark:border-slate-800 flex items-center justify-between">
               <div className="text-xs font-semibold text-stone-900 dark:text-slate-100">
-                Full Raw Record ({Object.keys(selectedRecord).length} columns) — {tableInfo.label}
+                Full Raw Record ({Object.keys(selectedRecord).length} columns) - {tableInfo.label}
               </div>
               <button
                 type="button"

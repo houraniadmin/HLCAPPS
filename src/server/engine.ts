@@ -219,7 +219,7 @@ export function runConflictsSearchEngine(params: {
             matchedNameEn: wall ? 'Walled Matter Hit' : party.nameEn,
             matchedNameAr: wall ? undefined : party.nameAr,
             matchedContext: wall
-              ? 'Active Ethical Wall — Details Masked'
+              ? 'Active Ethical Wall - Details Masked'
               : `${party.source} (${party.country})`,
             matchType,
             confidence,
@@ -294,7 +294,7 @@ export function runConflictsSearchEngine(params: {
           matchType: 'fuzzy',
           confidence: Math.min(90, score + 15),
           suggestedGroup: 'issue',
-          suggestionReason: 'Personal interest declaration overlap — classify as personal_interest if relevant.',
+          suggestionReason: 'Personal interest declaration overlap - classify as personal_interest if relevant.',
           disposition: 'pending',
           isWalledMasked: false,
           deltaNew: existingHits.length > 0,
@@ -323,10 +323,10 @@ export function runConflictsSearchEngine(params: {
           matchedRecordId: histReq.id,
           matchedNameEn: reqWall ? 'Walled Matter Hit' : `${histReq.referenceNumber}: ${histReq.title}`,
           matchedContext: reqWall
-            ? 'Active Ethical Wall — Details Masked'
+            ? 'Active Ethical Wall - Details Masked'
             : isDecline
               ? `Historical Declined Mandate (${histReq.practice})`
-              : `Historical Request — ${histReq.state} (${histReq.practice})`,
+              : `Historical Request - ${histReq.state} (${histReq.practice})`,
           matchType: 'fuzzy',
           confidence: Math.min(92, score + 10),
           suggestedGroup: reqWall || isDecline ? 'issue' : 'uncertain',
@@ -404,7 +404,7 @@ export function evaluateRiskAssessment(params: {
         points: maxOpt.points,
         maxPoints: factor.maxPoints,
         missingOrUnknown: true,
-        complianceNote: note ?? 'Awaiting input — highest risk points applied until resolved.',
+        complianceNote: note ?? 'Awaiting input - highest risk points applied until resolved.',
       };
     }
     const matched =
@@ -894,16 +894,16 @@ export function sanitizeRequestForRole(
     kycRecords: request.kycRecords.map((k) => ({
       ...k,
       // Field-level protection for Source of Wealth & detailed screening evidence for non-KYC/MLRO roles
-      sourceOfWealth: isKycOrCompliance ? k.sourceOfWealth : '[Field-Level Protected — KYC/Compliance Only]',
+      sourceOfWealth: isKycOrCompliance ? k.sourceOfWealth : '[Field-Level Protected - KYC/Compliance Only]',
       sourceOfFunds: isKycOrCompliance || userHasRole(user, 'finance') ? k.sourceOfFunds : '[Protected]',
       screeningMatches: isKycOrCompliance
         ? k.screeningMatches
         : k.screeningMatches.map((m) => ({
             ...m,
-            evidenceSummary: '[Restricted — Screening Team Only]',
+            evidenceSummary: '[Restricted - Screening Team Only]',
             details: undefined,
             matchedName: m.listSource === 'UAE Local Terrorist List' || m.listSource === 'UN Consolidated List'
-              ? '[Compliance Screening Match — Details Restricted]'
+              ? '[Compliance Screening Match - Details Restricted]'
               : m.matchedName,
           })),
     })),
@@ -1158,7 +1158,7 @@ export function detectDuplicatePartyCandidates(
   const pairKey = (a: string, b: string) => (a < b ? `${a}::${b}` : `${b}::${a}`);
   const seen = new Set(existingOut.map((r) => pairKey(r.partyAId, r.partyBId)));
 
-  // Precompute phonetic strings, distinctive tokens, and identifiers once per party — O(N)
+  // Precompute phonetic strings, distinctive tokens, and identifiers once per party - O(N)
   const pre = active.map((p) => {
     const phonEn = transliterateToPhonetic(p.nameEn || '');
     const phonAr = p.nameAr ? transliterateToPhonetic(p.nameAr) : '';
@@ -1411,13 +1411,13 @@ export function buildWallFilteredClearanceReportHtml(params: {
       const name = masked ? 'Walled Matter Hit (Ethical Wall Masked)' : `${h.matchedNameEn}${h.matchedNameAr ? ` (${h.matchedNameAr})` : ''}`;
       const detail = masked
         ? `Match Reason: Active Ethical Wall intersection. Contact: ${h.maskedContactPerson ?? 'Conflicts Counsel'}`
-        : `${h.matchedContext} — ${h.suggestionReason}`;
+        : `${h.matchedContext} - ${h.suggestionReason}`;
       return `<tr>
         <td>${escapeHtml(h.queriedPartyName)}</td>
         <td><strong>${escapeHtml(name)}</strong><div class="sub">${escapeHtml(detail)}</div></td>
         <td>${escapeHtml(h.matchType)} (${escapeHtml(h.confidence)}%)</td>
         <td>${escapeHtml(h.disposition.replace(/_/g, ' '))}${h.issueClassification ? ` / ${escapeHtml(h.issueClassification)}` : ''}</td>
-        <td>${escapeHtml(h.dispositionReason ?? '—')}</td>
+        <td>${escapeHtml(h.dispositionReason ?? '-')}</td>
         <td>${escapeHtml(h.reviewedByName ?? 'Pending')}</td>
       </tr>`;
     })
@@ -1427,9 +1427,9 @@ export function buildWallFilteredClearanceReportHtml(params: {
     .map(
       (w) => `<tr>
         <td>${escapeHtml(w.kind.toUpperCase())}: ${escapeHtml(w.title)}</td>
-        <td>${escapeHtml(w.consentingParty ?? '—')}</td>
+        <td>${escapeHtml(w.consentingParty ?? '-')}</td>
         <td>${escapeHtml(w.scope)}</td>
-        <td>${escapeHtml(w.issueDate ?? '—')} / ${escapeHtml(w.expiryDate ?? w.dueDate)}</td>
+        <td>${escapeHtml(w.issueDate ?? '-')} / ${escapeHtml(w.expiryDate ?? w.dueDate)}</td>
         <td>${escapeHtml(w.status.toUpperCase())}${w.signedFileName ? ` (${escapeHtml(w.signedFileName)})` : ''}</td>
       </tr>`
     )
@@ -1441,7 +1441,7 @@ export function buildWallFilteredClearanceReportHtml(params: {
         <td>${escapeHtml(q.targetUserName)}</td>
         <td>${escapeHtml(q.question)}</td>
         <td>${escapeHtml(q.status.replace(/_/g, ' '))}</td>
-        <td>${escapeHtml(q.reply ?? 'No reply — does not count as clearance')}</td>
+        <td>${escapeHtml(q.reply ?? 'No reply - does not count as clearance')}</td>
       </tr>`
     )
     .join('');
@@ -1450,7 +1450,7 @@ export function buildWallFilteredClearanceReportHtml(params: {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Conflicts Clearance Report — ${escapeHtml(request.referenceNumber)}</title>
+<title>Conflicts Clearance Report - ${escapeHtml(request.referenceNumber)}</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #0f172a; margin: 32px; line-height: 1.45; }
   h1 { font-size: 20px; margin: 0 0 4px; color: #1E3A5F; }
@@ -1466,7 +1466,7 @@ export function buildWallFilteredClearanceReportHtml(params: {
 </style>
 </head>
 <body>
-  <h1>Hourani Partners — Conflicts Clearance Report</h1>
+  <h1>Hourani Partners - Conflicts Clearance Report</h1>
   <div class="meta">
     Clearance ID: <strong>${escapeHtml(run?.clearanceReportId ?? 'DRAFT')}</strong> ·
     Request: <strong>${escapeHtml(request.referenceNumber)}</strong> ·
@@ -1477,7 +1477,7 @@ export function buildWallFilteredClearanceReportHtml(params: {
     <div><strong>Matter Title:</strong><br/>${escapeHtml(request.title)}</div>
     <div><strong>Outcome:</strong><br/>${escapeHtml((run?.outcome ?? 'pending').replace(/_/g, ' ').toUpperCase())}</div>
     <div><strong>Snapshot Hash:</strong><br/><code>${escapeHtml(run?.snapshotHash ?? 'N/A')}</code></div>
-    <div><strong>Executed By:</strong><br/>${escapeHtml(run?.runBy ?? '—')} (${escapeHtml(run?.runAt ?? '—')})</div>
+    <div><strong>Executed By:</strong><br/>${escapeHtml(run?.runBy ?? '-')} (${escapeHtml(run?.runAt ?? '-')})</div>
     <div><strong>Synonym Version:</strong><br/>${escapeHtml(run?.synonymLibraryVersion ?? 'syn-v1')}</div>
     <div><strong>Escalation Level:</strong><br/>${escapeHtml((run?.escalationLevel ?? 'analyst').replace(/_/g, ' ').toUpperCase())}</div>
   </div>

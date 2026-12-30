@@ -58,7 +58,7 @@ function getActiveKey(): Buffer | null {
     if (!warnedMissingKey) {
       warnedMissingKey = true;
       console.warn(
-        '[cryptoVault] APP_ENCRYPTION_KEY is not set — running in smooth-transition mode (reads/writes unencrypted until key is configured).'
+        '[cryptoVault] APP_ENCRYPTION_KEY is not set - running in smooth-transition mode (reads/writes unencrypted until key is configured).'
       );
     }
     return null;
@@ -68,7 +68,7 @@ function getActiveKey(): Buffer | null {
     if (!warnedInvalidKey) {
       warnedInvalidKey = true;
       console.warn(
-        '[cryptoVault] APP_ENCRYPTION_KEY could not be parsed as a 32-byte base64/hex key — running in smooth-transition mode.'
+        '[cryptoVault] APP_ENCRYPTION_KEY could not be parsed as a 32-byte base64/hex key - running in smooth-transition mode.'
       );
     }
     return null;

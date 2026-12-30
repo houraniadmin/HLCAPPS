@@ -235,7 +235,7 @@ export function PartiesAndWallsView({ data, onRefresh }: PartiesAndWallsViewProp
             >
               {data.requests.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {r.referenceNumber} — {r.title.slice(0, 35)}
+                  {r.referenceNumber} - {r.title.slice(0, 35)}
                 </option>
               ))}
             </select>
@@ -298,7 +298,7 @@ export function PartiesAndWallsView({ data, onRefresh }: PartiesAndWallsViewProp
                     <span className="font-mono text-slate-400">({syn.category})</span>
                   </div>
                   <div className="mt-1 text-slate-600 dark:text-slate-300">
-                    Variants: {(showArabicFields ? syn.variants : syn.variants.filter((v) => !/[\u0600-\u06FF]/.test(v))).join(' · ') || '—'}
+                    Variants: {(showArabicFields ? syn.variants : syn.variants.filter((v) => !/[\u0600-\u06FF]/.test(v))).join(' · ') || '-'}
                   </div>
                 </div>
                 <span className="text-slate-500">Approved: {syn.approvedBy}</span>

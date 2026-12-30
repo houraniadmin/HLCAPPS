@@ -66,7 +66,7 @@ export function getNexlConfigStatus(): {
     hasApiKey: Boolean(apiKey),
     hostAllowed,
     regionNote: rawUrl.includes('eu.nexl.cloud')
-      ? 'EU tenancy (eu.nexl.cloud) — UAE PDPL cross-border safeguards apply'
+      ? 'EU tenancy (eu.nexl.cloud) - UAE PDPL cross-border safeguards apply'
       : 'Configured NEXL GraphQL endpoint',
   };
 }

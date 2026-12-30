@@ -267,8 +267,8 @@ export function getIManageConnectorProfile(): IManageConnectorProfile {
   if (!hasUsername && !hasPassword) {
     missingRequirements.push('IMANAGE_USERNAME & IMANAGE_PASSWORD (for Service Account password grant apps)');
   }
-  if (!rawTokenUrl) missingRequirements.push('IMANAGE_TOKEN_URL (optional — defaults to <IMANAGE_BASE_URL>/auth/oauth2/token)');
-  if (!hasTemplateId) missingRequirements.push('IMANAGE_WORKSPACE_TEMPLATE_ID (optional — default matter workspace template ID)');
+  if (!rawTokenUrl) missingRequirements.push('IMANAGE_TOKEN_URL (optional - defaults to <IMANAGE_BASE_URL>/auth/oauth2/token)');
+  if (!hasTemplateId) missingRequirements.push('IMANAGE_WORKSPACE_TEMPLATE_ID (optional - default matter workspace template ID)');
 
   const urlValidationError =
     (baseValidation && !baseValidation.ok ? `IMANAGE_BASE_URL: ${baseValidation.error}` : undefined) ??
@@ -337,7 +337,7 @@ export function enqueueIntegrationJob(
     attempts: 1,
     lastError: params.vendorAvailable
       ? undefined
-      : `Mocked ${params.system} outage active — Fail-Closed Hold applied (never treats missing check as clear).`,
+      : `Mocked ${params.system} outage active - Fail-Closed Hold applied (never treats missing check as clear).`,
     createdAt: new Date().toISOString(),
     mockNote,
   };
@@ -358,7 +358,7 @@ export function mockThreeEPrefill(
   if (!vendorAvailable) {
     return {
       ok: false,
-      error: 'Elite 3E Cloud Stage adapter unavailable — prefill held; manual verification required.',
+      error: 'Elite 3E Cloud Stage adapter unavailable - prefill held; manual verification required.',
       candidates: [],
     };
   }
@@ -390,7 +390,7 @@ export function mockBridgerScreening(params: {
   if (!params.vendorAvailable) {
     return {
       ok: false,
-      error: 'Bridger Insight XG adapter unavailable — request placed On Hold (fail-closed policy).',
+      error: 'Bridger Insight XG adapter unavailable - request placed On Hold (fail-closed policy).',
       matches: [],
     };
   }
@@ -410,7 +410,7 @@ export function mockBridgerScreening(params: {
       matchedName: `${params.subjectName} (Synthetic Test List Entry)`,
       confidence: 97,
       suggestedDisposition: 'true_match',
-      evidenceSummary: 'Mocked Bridger UAE Local Terrorist List synthetic match — escalate to MLRO.',
+      evidenceSummary: 'Mocked Bridger UAE Local Terrorist List synthetic match - escalate to MLRO.',
     });
   } else if (lower.includes('falasi') || lower.includes('ameri') || lower.includes('minister') || lower.includes('sheikh')) {
     matches.push({
@@ -418,7 +418,7 @@ export function mockBridgerScreening(params: {
       matchedName: `${params.subjectName} (Public Official / Board)`,
       confidence: 91,
       suggestedDisposition: 'true_match',
-      evidenceSummary: 'Mocked Bridger PEP screening hit — verify domestic/foreign PEP status.',
+      evidenceSummary: 'Mocked Bridger PEP screening hit - verify domestic/foreign PEP status.',
     });
   }
 

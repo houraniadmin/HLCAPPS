@@ -212,7 +212,7 @@ interface ThreeEBiOverview {
 }
 
 function fmtMoney(amount: number | null | undefined, currency?: string | null): string {
-  if (amount === null || amount === undefined || !Number.isFinite(amount)) return '—';
+  if (amount === null || amount === undefined || !Number.isFinite(amount)) return '-';
   const cur = (currency || '').trim();
   const formatted = amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   return cur ? `${cur} ${formatted}` : formatted;
@@ -678,7 +678,7 @@ export function Phase7LifecycleDashboardView({
           />
           <KpiCard
             label="3E Dormant Matters"
-            value={bi ? bi.counts.dormantMatters : '—'}
+            value={bi ? bi.counts.dormantMatters : '-'}
             sub={bi ? `${bi.counts.thirdPartyPayorFlags} 3rd-party payor` : biRestricted ? 'Restricted role' : 'Not synced'}
           />
         </div>
@@ -906,7 +906,7 @@ export function Phase7LifecycleDashboardView({
                             {c.pep}
                           </td>
                           <td className="py-1.5 px-3 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                            {c.expiryDate || '—'}
+                            {c.expiryDate || '-'}
                             {c.daysUntilExpiry !== null && (
                               <span className="ml-1 text-[10px] text-slate-400">
                                 ({c.daysUntilExpiry < 0 ? `${Math.abs(c.daysUntilExpiry)}d ago` : `${c.daysUntilExpiry}d`})
@@ -982,7 +982,7 @@ export function Phase7LifecycleDashboardView({
                   {bi.unpaidByCurrency.length === 0 ? (
                     <div className="py-4 text-slate-500">
                       {bi.counts.invoices === 0
-                        ? 'No invoices or AR rows available yet — run Full or Delta Sync under Parties & Ethical Walls → Elite 3E Read/Sync Adapter to load unpaid balances and aging risk.'
+                        ? 'No invoices or AR rows available yet - run Full or Delta Sync under Parties & Ethical Walls → Elite 3E Read/Sync Adapter to load unpaid balances and aging risk.'
                         : 'No unpaid balances across synced records.'}
                     </div>
                   ) : (
@@ -1065,7 +1065,7 @@ export function Phase7LifecycleDashboardView({
                     {bi.invoiceSource === 'master_ar_billing'
                       ? 'Master 3E Sync AR/Billing rows do not include Payor (DefPayor) links. Run Full or Delta Sync under Parties & Ethical Walls → Elite 3E Read/Sync Adapter to refresh InvMaster + Payor joins.'
                       : bi.counts.invoices === 0
-                        ? 'No InvMaster invoices synced yet — run Full or Delta Sync under Parties & Ethical Walls → Elite 3E Read/Sync Adapter to evaluate third-party payor flags.'
+                        ? 'No InvMaster invoices synced yet - run Full or Delta Sync under Parties & Ethical Walls → Elite 3E Read/Sync Adapter to evaluate third-party payor flags.'
                         : 'No third-party payor flags match the current filter.'}
                   </div>
                 ) : (
@@ -1086,18 +1086,18 @@ export function Phase7LifecycleDashboardView({
                           <tr key={`${tp.instanceId}-${tp.invIndex}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                             <td className="py-1.5 px-3 font-mono">{tp.invNumber || `#${tp.invIndex}`}</td>
                             <td className="py-1.5 px-3">
-                              <div className="font-medium">{tp.leadClientName || '—'}</div>
+                              <div className="font-medium">{tp.leadClientName || '-'}</div>
                               {tp.leadClientNumber && <div className="font-mono text-[10px] text-slate-500">#{tp.leadClientNumber}</div>}
                             </td>
                             <td className="py-1.5 px-3">
-                              <div className="font-medium">{tp.payorName || '—'}</div>
+                              <div className="font-medium">{tp.payorName || '-'}</div>
                               {tp.payorClientNumber && <div className="font-mono text-[10px] text-slate-500">#{tp.payorClientNumber}</div>}
                             </td>
                             <td className="py-1.5 px-3 text-right font-mono">{fmtMoney(tp.balAmt, tp.currency)}</td>
                             <td className={`py-1.5 px-3 font-mono text-[10px] uppercase ${tp.isPaid ? 'text-emerald-700' : 'text-amber-700'}`}>
-                              {tp.isPaid === true ? 'Paid' : tp.isPaid === false ? 'Unpaid' : '—'}
+                              {tp.isPaid === true ? 'Paid' : tp.isPaid === false ? 'Unpaid' : '-'}
                             </td>
-                            <td className="py-1.5 px-3 font-mono text-[10px] text-slate-500">{tp.invDate || '—'}</td>
+                            <td className="py-1.5 px-3 font-mono text-[10px] text-slate-500">{tp.invDate || '-'}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -1162,14 +1162,14 @@ export function Phase7LifecycleDashboardView({
                                 ) : m.clientNumber ? (
                                   <div className="font-mono text-[10px] text-slate-500">#{m.clientNumber}</div>
                                 ) : (
-                                  <span className="text-slate-400">—</span>
+                                  <span className="text-slate-400">-</span>
                                 )}
                               </td>
                               <td className="py-1.5 px-2 font-mono text-[10px] text-slate-600 dark:text-slate-400 whitespace-nowrap">
                                 {m.lastWorkDate ? m.lastWorkDate.slice(0, 10) : 'No entries'}
                               </td>
                               <td className="py-1.5 px-2 text-right font-mono text-amber-700 dark:text-amber-400">
-                                {m.daysSinceLastWork !== null ? `${m.daysSinceLastWork}d` : '—'}
+                                {m.daysSinceLastWork !== null ? `${m.daysSinceLastWork}d` : '-'}
                               </td>
                             </tr>
                           ))}
@@ -1214,7 +1214,7 @@ export function Phase7LifecycleDashboardView({
                               </td>
                               <td className="py-1.5 px-2 text-right font-mono">{tk.activeMattersCount}</td>
                               <td className="py-1.5 px-2 text-right font-mono">{tk.totalHrs.toLocaleString(undefined, { maximumFractionDigits: 1 })}</td>
-                              <td className="py-1.5 px-2 font-mono text-[10px] text-slate-500">{tk.lastWorkDate || '—'}</td>
+                              <td className="py-1.5 px-2 font-mono text-[10px] text-slate-500">{tk.lastWorkDate || '-'}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1805,7 +1805,7 @@ export function Phase7LifecycleDashboardView({
                           onClick={() => onOpenRequest?.(o.requestId)}
                           className="font-medium text-[#1E3A5F] dark:text-sky-400 hover:underline text-left"
                         >
-                          {o.referenceNumber} — {o.obligation}
+                          {o.referenceNumber} - {o.obligation}
                         </button>
                         <div className="text-[11px] text-slate-500">Due {o.dueDate} · Status: {o.status}</div>
                       </div>
@@ -1886,7 +1886,7 @@ export function Phase7LifecycleDashboardView({
                     >
                       {filteredThreeEMatters.map((m) => (
                         <option key={m.mattIndex} value={m.mattIndex}>
-                          {m.matterNumber || `#${m.mattIndex}`} — {m.displayName || 'Untitled matter'}
+                          {m.matterNumber || `#${m.mattIndex}`} - {m.displayName || 'Untitled matter'}
                           {m.clientNumber ? ` (Client #${m.clientNumber})` : ''}
                           {m.isDormant ? ' [Dormant]' : ''}
                           {m.closedAt ? ' [Closed]' : ''}
@@ -1980,7 +1980,7 @@ export function Phase7LifecycleDashboardView({
                   >
                     {data.requests.map((r) => (
                       <option key={r.id} value={r.id}>
-                        {r.referenceNumber} — {r.title}
+                        {r.referenceNumber} - {r.title}
                         {r.threeEMatterNumber ? ` (3E #${r.threeEMatterNumber})` : ''}
                       </option>
                     ))}

@@ -276,13 +276,13 @@ const KNOWN_WHO_KNOWS_REFS = [
     testId: 'Test 52',
     timestampUtc: '2026-12-26T00:51:49Z',
     requestId: 'd481ee99-5a53-4d45-808c-4ec259cf09b3',
-    error: 'HTTP 500 — Something has gone wrong (unfiltered baseline)',
+    error: 'HTTP 500 - Something has gone wrong (unfiltered baseline)',
   },
   {
     testId: 'Test 53',
     timestampUtc: '2026-12-26T00:52:47Z',
     requestId: 'c5e47812-3794-4d15-8a2b-dcc017d420b1',
-    error: 'HTTP 500 — Something has gone wrong (minimal _typename)',
+    error: 'HTTP 500 - Something has gone wrong (minimal _typename)',
   },
 ];
 

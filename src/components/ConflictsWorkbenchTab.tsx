@@ -310,7 +310,7 @@ export function ConflictsWorkbenchTab({
                           diffOnly: true,
                         }),
                       }),
-                    'Diff-only conflicts rerun complete — delta hits highlighted.'
+                    'Diff-only conflicts rerun complete - delta hits highlighted.'
                   )
                 }
                 className="px-3 py-2 text-xs font-medium border border-[#1E3A5F] text-[#1E3A5F] dark:border-sky-500 dark:text-sky-300 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
@@ -490,7 +490,7 @@ export function ConflictsWorkbenchTab({
               <span className="font-semibold text-slate-700 dark:text-slate-200">
                 {selectedHitIds.length} selected
                 {selectedHitsGroups.size > 1 && (
-                  <span className="ml-1 text-red-600">(Mixed groups — bulk blocked!)</span>
+                  <span className="ml-1 text-red-600">(Mixed groups - bulk blocked!)</span>
                 )}
               </span>
               <select
@@ -623,7 +623,7 @@ export function ConflictsWorkbenchTab({
                         )}
                         {hit.dispositionReason && (
                           <span className="text-slate-500 font-normal">
-                            — &ldquo;{hit.dispositionReason}&rdquo; ({hit.reviewedByName}{hit.reviewedAt ? ` · ${formatGstDateTime(hit.reviewedAt)}` : ''})
+                            - &ldquo;{hit.dispositionReason}&rdquo; ({hit.reviewedByName}{hit.reviewedAt ? ` · ${formatGstDateTime(hit.reviewedAt)}` : ''})
                           </span>
                         )}
                       </div>
@@ -881,7 +881,7 @@ export function ConflictsWorkbenchTab({
             {unsignedWaivers > 0 && (
               <div className="flex items-center gap-1.5 text-xs font-medium text-amber-800 dark:text-amber-300">
                 <AlertTriangle className="w-4 h-4" />
-                <span>{unsignedWaivers} signed consent(s) pending — G7 Opening blocked</span>
+                <span>{unsignedWaivers} signed consent(s) pending - G7 Opening blocked</span>
               </div>
             )}
           </div>
@@ -906,7 +906,7 @@ export function ConflictsWorkbenchTab({
                     <div className="text-slate-500 italic">&ldquo;{w.wording}&rdquo;</div>
                   )}
                   <div className="text-[11px] text-slate-500">
-                    Issued: {w.issueDate ?? '—'} · Due: {w.dueDate} · Expiry: {w.expiryDate ?? 'None'} · Signed File: {w.signedFileName ?? 'Not uploaded'}
+                    Issued: {w.issueDate ?? '-'} · Due: {w.dueDate} · Expiry: {w.expiryDate ?? 'None'} · Signed File: {w.signedFileName ?? 'Not uploaded'}
                   </div>
                 </div>
                 {w.status !== 'satisfied' && (
@@ -1062,7 +1062,7 @@ export function ConflictsWorkbenchTab({
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 <span>
                   {affMeta.status === 'not_synced'
-                    ? '3E Site, Address & Payor data not synced yet (check incomplete — not cleared)'
+                    ? '3E Site, Address & Payor data not synced yet (check incomplete - not cleared)'
                     : affMeta.status === 'missing_identifier'
                       ? 'No 3E Client # or Party Entity ID linked on this request'
                       : '3E identifier not matched in synced records'}

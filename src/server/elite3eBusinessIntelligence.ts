@@ -46,7 +46,7 @@ export interface ThreeEMatterIndexRow {
   instanceId: string;
   mattIndex: number;
   matterId: string | null;
-  matterNumber: string | null; // String — preserves leading zeroes
+  matterNumber: string | null; // String - preserves leading zeroes
   clientIndex: number | null;
   displayName: string | null;
   isOpen: boolean | null;
@@ -742,7 +742,7 @@ export async function syncVerifiedBusinessIntelligenceFromPreview(params: {
       filter: deltaFilter ?? undefined,
       idField: 'RcptIndex',
     }),
-    // 7. TimeCard / Timecard (PDF p.10 casing caveat — probe cached entity first, then fallback)
+    // 7. TimeCard / Timecard (PDF p.10 casing caveat - probe cached entity first, then fallback)
     (async (): Promise<{
       entityUsed: 'TimeCard' | 'Timecard' | null;
       rows: ThreeETimecardRow[] | null;

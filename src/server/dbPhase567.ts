@@ -24,7 +24,7 @@ export const DEFAULT_ENGAGEMENT_TEMPLATES: EngagementTemplate[] = [
     name: 'Standard Commercial Engagement Letter (UAE)',
     jurisdiction: 'All',
     bodyTemplate: [
-      'ENGAGEMENT LETTER — {{REFERENCE}}',
+      'ENGAGEMENT LETTER - {{REFERENCE}}',
       'Date: {{DATE}}',
       'Client: {{CLIENT_NAME}}',
       'Matter: {{TITLE}} ({{PRACTICE}} / {{JURISDICTION}})',
@@ -54,7 +54,7 @@ export const DEFAULT_ENGAGEMENT_TEMPLATES: EngagementTemplate[] = [
     name: 'Joint Client Representation & Consent Addendum',
     jurisdiction: 'All',
     bodyTemplate: [
-      'JOINT CLIENT ENGAGEMENT LETTER — {{REFERENCE}}',
+      'JOINT CLIENT ENGAGEMENT LETTER - {{REFERENCE}}',
       'Date: {{DATE}}',
       'Joint Clients: {{CLIENT_NAME}}',
       'Matter: {{TITLE}} ({{PRACTICE}} / {{JURISDICTION}})',
@@ -79,7 +79,7 @@ export const DEFAULT_ENGAGEMENT_TEMPLATES: EngagementTemplate[] = [
     name: 'Formal Non-Engagement / Declination Letter',
     jurisdiction: 'All',
     bodyTemplate: [
-      'NON-ENGAGEMENT LETTER — {{REFERENCE}}',
+      'NON-ENGAGEMENT LETTER - {{REFERENCE}}',
       'Date: {{DATE}}',
       'Addressee: {{CLIENT_NAME}}',
       'Re: {{TITLE}}',
@@ -381,6 +381,102 @@ export async function runPhase567Migration(p: Pool) {
     }
   } catch (err) {
     console.warn('Migration 0025 warning (continuing with core DB):', (err as Error).message);
+  }
+
+  // Idempotently ensure configurable Page & Function Access Matrix table + RLS exist
+  try {
+    const amCheck = await p.query<{ ok: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+           FROM information_schema.tables
+          WHERE table_schema = 'public'
+            AND table_name = 'access_matrix_config'
+       ) AS ok`
+    );
+    if (!amCheck.rows[0]?.ok) {
+      const mig26Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0026_access_matrix.sql'
+      );
+      if (fs.existsSync(mig26Path)) {
+        await p.query(fs.readFileSync(mig26Path, 'utf8'));
+        console.info('[DB] Applied 0026_access_matrix.sql (access_matrix_config table with RLS).');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0026 warning (continuing with core DB):', (err as Error).message);
+  }
+
+  // Idempotently ensure Proposal Pricer core tables, RLS, triggers, rate cards & approved named-user roles exist
+  try {
+    const propCheck = await p.query<{ ok: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+           FROM information_schema.tables
+          WHERE table_schema = 'public'
+            AND table_name = 'proposals'
+       ) AS ok`
+    );
+    if (!propCheck.rows[0]?.ok) {
+      const mig27Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0027_proposal_pricer_core.sql'
+      );
+      if (fs.existsSync(mig27Path)) {
+        await p.query(fs.readFileSync(mig27Path, 'utf8'));
+        console.info('[DB] Applied 0027_proposal_pricer_core.sql (11 Proposal Pricer tables with RLS & immutable triggers).');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0027 warning (continuing with core DB):', (err as Error).message);
+  }
+
+  // Idempotently ensure migration 0028 (existing/new client intake, initial risk assessment & verified SharePoint Precedent Proposals path)
+  try {
+    const colCheck = await p.query<{ ok: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'proposals' AND column_name = 'initial_risk_jsonb'
+      ) AS ok
+    `);
+    const spCheck = await p.query<{ folder: string | null }>(`
+      SELECT proposal_sharepoint_base_folder AS folder FROM public.integration_settings WHERE id = 'default' LIMIT 1
+    `).catch(() => ({ rows: [] as Array<{ folder: string | null }> }));
+    const curFolder = (spCheck.rows[0]?.folder ?? '').trim();
+    if (!colCheck.rows[0]?.ok || !curFolder || curFolder === 'Proposals' || curFolder === 'Precedent Proposals') {
+      const mig28Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0028_proposal_client_intake_and_sp_path.sql'
+      );
+      if (fs.existsSync(mig28Path)) {
+        await p.query(fs.readFileSync(mig28Path, 'utf8'));
+        console.info('[DB] Applied 0028_proposal_client_intake_and_sp_path.sql.');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0028 warning (continuing with core DB):', (err as Error).message);
+  }
+
+  // Idempotently ensure migration 0029 (configurable Proposal Risk Assessment Matrix)
+  try {
+    const rmColCheck = await p.query<{ ok: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'integration_settings' AND column_name = 'proposal_risk_matrix_jsonb'
+      ) AS ok
+    `);
+    if (!rmColCheck.rows[0]?.ok) {
+      const mig29Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0029_proposal_risk_matrix.sql'
+      );
+      if (fs.existsSync(mig29Path)) {
+        await p.query(fs.readFileSync(mig29Path, 'utf8'));
+        console.info('[DB] Applied 0029_proposal_risk_matrix.sql (configurable Proposal Risk Matrix).');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0029 warning (continuing with core DB):', (err as Error).message);
   }
 
   // Idempotently ensure normalized NEXL CRM & BD tables, RLS, and delta checkpoint columns exist

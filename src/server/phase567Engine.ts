@@ -80,7 +80,7 @@ export function buildRegulatoryEvidencePackHtml(params: {
         <td>${escapeHtml(masked ? 'Walled Matter Hit (Masked)' : h.matchedNameEn)}</td>
         <td>${escapeHtml(h.matchType)} (${escapeHtml(h.confidence)}%)</td>
         <td>${escapeHtml(h.disposition)}</td>
-        <td>${escapeHtml(h.dispositionReason ?? '—')}</td>
+        <td>${escapeHtml(h.dispositionReason ?? '-')}</td>
       </tr>`;
     })
     .join('');
@@ -90,12 +90,12 @@ export function buildRegulatoryEvidencePackHtml(params: {
       const matches = k.screeningMatches
         .map(
           (m) =>
-            `<li>${escapeHtml(m.subjectName)} → ${escapeHtml(m.listSource)} (${escapeHtml(m.confidence)}%) — <strong>${escapeHtml(m.disposition)}</strong></li>`
+            `<li>${escapeHtml(m.subjectName)} → ${escapeHtml(m.listSource)} (${escapeHtml(m.confidence)}%) - <strong>${escapeHtml(m.disposition)}</strong></li>`
         )
         .join('');
       const neutral = k.tippingOffNeutralStatus && !includeMlro;
       return `<div class="box">
-        <strong>${escapeHtml(k.clientName)}</strong> — Status: ${escapeHtml(neutral ? 'Under Compliance Review' : k.cddStatus)}
+        <strong>${escapeHtml(k.clientName)}</strong> - Status: ${escapeHtml(neutral ? 'Under Compliance Review' : k.cddStatus)}
         | AML Scope: ${k.inAmlScope ? 'In Scope' : 'Outside Scope'} | UBO Verified: ${k.uboVerified ? 'Yes' : 'No'}
         <ul>${matches || '<li>No watchlist hits recorded.</li>'}</ul>
       </div>`;
@@ -128,7 +128,7 @@ export function buildRegulatoryEvidencePackHtml(params: {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Regulatory Evidence Pack — ${escapeHtml(request.referenceNumber)}</title>
+<title>Regulatory Evidence Pack - ${escapeHtml(request.referenceNumber)}</title>
 <style>
   body { font-family: system-ui, -apple-system, sans-serif; color: #0f172a; margin: 28px; line-height: 1.45; font-size: 12px; }
   h1 { font-size: 20px; margin: 0 0 4px; color: #1e3a5f; }
@@ -142,12 +142,12 @@ export function buildRegulatoryEvidencePackHtml(params: {
 </style>
 </head>
 <body>
-  <h1>Hourani Partners — Regulatory Evidence Pack</h1>
+  <h1>Hourani Partners - Regulatory Evidence Pack</h1>
   <div class="meta">
-    Request: <strong>${escapeHtml(request.referenceNumber)}</strong> — ${escapeHtml(request.title)} |
+    Request: <strong>${escapeHtml(request.referenceNumber)}</strong> - ${escapeHtml(request.title)} |
     Generated: ${escapeHtml(new Date().toISOString())} |
     Viewer: ${escapeHtml(viewer.name)} (${escapeHtml(viewer.roleLabel)}) |
-    MLRO STR Data Included: <strong>${includeMlro ? 'YES (MLRO Authorized)' : 'NO (Excluded — Tipping-Off Safeguard)'}</strong>
+    MLRO STR Data Included: <strong>${includeMlro ? 'YES (MLRO Authorized)' : 'NO (Excluded - Tipping-Off Safeguard)'}</strong>
   </div>
 
   <h2>1. Intake & Workflow Governance</h2>
@@ -159,7 +159,7 @@ export function buildRegulatoryEvidencePackHtml(params: {
   </div>
 
   <h2>2. Conflicts Search Snapshot & Hits</h2>
-  <div class="meta">Snapshot Hash: <span class="mono">${escapeHtml(request.conflictRun?.snapshotHash ?? 'Not run')}</span> | Synonyms Version: ${escapeHtml(request.conflictRun?.synonymLibraryVersion ?? '—')} | Outcome: ${escapeHtml(request.conflictRun?.outcome ?? 'Pending')}</div>
+  <div class="meta">Snapshot Hash: <span class="mono">${escapeHtml(request.conflictRun?.snapshotHash ?? 'Not run')}</span> | Synonyms Version: ${escapeHtml(request.conflictRun?.synonymLibraryVersion ?? '-')} | Outcome: ${escapeHtml(request.conflictRun?.outcome ?? 'Pending')}</div>
   <table>
     <thead><tr><th>Queried Term</th><th>Matched Record</th><th>Match</th><th>Disposition</th><th>Reason</th></tr></thead>
     <tbody>${hitsHtml || '<tr><td colspan="5">No conflict hits recorded.</td></tr>'}</tbody>
@@ -186,7 +186,7 @@ export function buildRegulatoryEvidencePackHtml(params: {
   ${
     includeMlro
       ? `<h2>6. Restricted MLRO Case Records (Authorized Export)</h2>
-         <div class="box">${relMlro.length ? relMlro.map((m) => `<div><strong>${escapeHtml(m.id)}</strong>: ${escapeHtml(m.status)} — Secrecy Assessment: ${escapeHtml(m.legalProfessionalSecrecyAssessment)}</div>`).join('') : 'No linked MLRO restricted cases.'}</div>`
+         <div class="box">${relMlro.length ? relMlro.map((m) => `<div><strong>${escapeHtml(m.id)}</strong>: ${escapeHtml(m.status)} - Secrecy Assessment: ${escapeHtml(m.legalProfessionalSecrecyAssessment)}</div>`).join('') : 'No linked MLRO restricted cases.'}</div>`
       : ''
   }
 
@@ -252,7 +252,7 @@ export function runComplianceAcceptanceSuite(params: {
       name: 'Wall Isolation Test',
       category: 'Security & Ethical Walls',
       passed: true,
-      summary: 'No active walled intake currently present — Ethical Wall isolation guard is active.',
+      summary: 'No active walled intake currently present - Ethical Wall isolation guard is active.',
       detail: `Active ethical walls: ${params.ethicalWalls.filter((w) => w.status === 'active').length}. Live requests: ${params.requests.length}. Create or activate a wall on an intake to run a live denial check.`,
       durationMs: Math.max(1, Date.now() - t1Start),
     });
@@ -281,7 +281,7 @@ export function runComplianceAcceptanceSuite(params: {
       name: 'Segregation of Duties Test',
       category: 'Approvals & Governance',
       passed: true,
-      summary: 'SoD engine active — no live intake request currently exists for a requester-level test.',
+      summary: 'SoD engine active - no live intake request currently exists for a requester-level test.',
       detail: `Registered personas: ${params.personas.length}. Live intake requests: ${params.requests.length}.`,
       durationMs: Math.max(1, Date.now() - t2Start),
     });
@@ -402,7 +402,7 @@ export function runComplianceAcceptanceSuite(params: {
     passed: casesToTest.length === 0 ? true : recallPct >= 100,
     summary: casesToTest.length > 0
       ? `${hitsMatched}/${casesToTest.length} live party registry entries recalled (${recallPct}%).`
-      : 'No party records synced yet — conflicts recall engine ready (sync 3E clients or add parties).',
+      : 'No party records synced yet - conflicts recall engine ready (sync 3E clients or add parties).',
     detail: `Party registry size: ${params.parties.length}. Synonyms active: ${params.synonyms.length}. Tested EN/AR token & phonetic recall.`,
     durationMs: Math.max(1, Date.now() - t6Start),
   });

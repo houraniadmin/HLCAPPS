@@ -222,7 +222,7 @@ export async function verifyM365BearerRequest(
     });
   }
 
-  // Enforce M365 Entra ID (azure) provider ONLY — block password, magic link, Google, etc.
+  // Enforce M365 Entra ID (azure) provider ONLY - block password, magic link, Google, etc.
   if (!isAzureSsoUser(sbUser)) {
     return {
       ok: false,

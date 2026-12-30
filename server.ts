@@ -135,6 +135,17 @@ import {
   persistDirtyLocalTables,
   saveLocalTable,
 } from './src/server/localStateStore.ts';
+import {
+  buildDefaultAccessMatrix,
+  canAccessFunction,
+  canAccessPage,
+  computeEffectiveAccess,
+} from './src/lib/accessControl.ts';
+import {
+  getCachedAccessMatrix,
+  hydrateAccessMatrix,
+  saveAccessMatrix,
+} from './src/server/accessMatrixStore.ts';
 import type { ThreeESyncResponse } from './supabase/functions/integration-3e-sync/index.ts';
 import { probeIManageCloudConnectivity } from './src/server/iManageCloudAdapter.ts';
 import {
@@ -234,6 +245,7 @@ import {
 } from './src/server/userGroupService.ts';
 import { registerUserGroupRoutes } from './src/server/userGroupRoutes.ts';
 import { registerNexlRoutes } from './src/server/nexlRoutes.ts';
+import { registerProposalRoutes } from './src/server/proposalRoutes.ts';
 import { hydrateNexlStoreFromDb } from './src/server/nexlStore.ts';
 import type {
   AccessRecertificationRecord,
@@ -786,6 +798,9 @@ async function startServer() {
       await initIntegrationSettingsStore().catch((err) =>
         console.warn('[integrationSettingsStore] boot warning:', (err as Error).message)
       );
+      await hydrateAccessMatrix(getActiveDbPool()).catch((err) =>
+        console.warn('[accessMatrix] boot warning:', (err as Error).message)
+      );
       const persistedIntFinal = getCachedIntegrationSettings();
       if (persistedIntFinal.bridgerEnvironment) {
         state.bridgerEnvironment = persistedIntFinal.bridgerEnvironment;
@@ -1327,6 +1342,8 @@ async function startServer() {
       ethicalWalls: visibleWalls,
       mlroCases: visibleMlroCases,
       mlroStoreAllowed: mlroAllowed,
+      accessMatrix: getCachedAccessMatrix(),
+      effectiveAccess: computeEffectiveAccess(user, getCachedAccessMatrix()),
       monitoringAlerts: visibleAlerts,
       personalInterests: state.personalInterests,
       lateralHires:
@@ -1704,6 +1721,9 @@ async function startServer() {
   app.post('/api/requests', async (req: Request, res: Response) => {
     try {
       const user = getActiveUser(req);
+      if (!canAccessFunction(user, 'create_intake', getCachedAccessMatrix())) {
+        return res.status(403).json({ error: 'Access denied. Your role or user override does not allow creating new intakes.' });
+      }
       const body = req.body ?? {};
       const clientSubmissionId = String(
         body.clientSubmissionId || req.headers['x-idempotency-key'] || ''
@@ -2989,6 +3009,9 @@ async function startServer() {
 
   app.post('/api/requests/:id/conflicts/waiver', async (req: Request, res: Response) => {
     const user = getActiveUser(req);
+    if (!canAccessFunction(user, 'approve_waivers', getCachedAccessMatrix())) {
+      return res.status(403).json({ error: 'Access denied. Your role or user override does not allow recording conflict waivers.' });
+    }
     const target = state.requests.find((r) => r.id === req.params.id);
     if (!target || !target.conflictRun) return res.status(404).json({ error: 'Conflict run not found' });
     if (!canUserAccessRequest(user, target, state.ethicalWalls, state.breakGlassRequests, state.partnerEaMappings, state.documentRenewalRequests)) {
@@ -4123,6 +4146,9 @@ async function startServer() {
   app.get('/api/requests/:id/evidence-pack', async (req: Request, res: Response, next) => {
     if (req.query.format !== 'json') return next();
     const user = getActiveUser(req);
+    if (!canAccessFunction(user, 'export_evidence_pack', getCachedAccessMatrix())) {
+      return res.status(403).json({ error: 'Access denied. Your role or user override does not allow exporting evidence packs.' });
+    }
     const target = state.requests.find((r) => r.id === req.params.id);
     if (!target) return res.status(404).json({ error: 'Request not found' });
     if (!canUserAccessRequest(user, target, state.ethicalWalls, state.breakGlassRequests, state.partnerEaMappings, state.documentRenewalRequests)) {
@@ -4270,8 +4296,8 @@ async function startServer() {
 
   app.post('/api/config/synonyms', async (req: Request, res: Response) => {
     const user = getActiveUser(req);
-    if (!userHasAnyRole(user, ['conflicts_analyst', 'conflicts_counsel', 'compliance_mlro', 'general_counsel', 'it_admin'])) {
-      return res.status(403).json({ error: 'Only Conflicts, Compliance/MLRO, GC, or IT Admin may modify the Synonym Library.' });
+    if (!canAccessFunction(user, 'manage_synonyms', getCachedAccessMatrix())) {
+      return res.status(403).json({ error: 'Access denied. You do not have permission to modify the Synonym Library.' });
     }
     if (!String(req.body?.term ?? '').trim()) {
       return res.status(400).json({ error: 'Synonym base term is required.' });
@@ -4300,8 +4326,8 @@ async function startServer() {
 
   app.patch('/api/config/synonyms/:id', async (req: Request, res: Response) => {
     const user = getActiveUser(req);
-    if (!userHasAnyRole(user, ['conflicts_analyst', 'conflicts_counsel', 'compliance_mlro', 'general_counsel', 'it_admin'])) {
-      return res.status(403).json({ error: 'Only Conflicts, Compliance/MLRO, GC, or IT Admin may modify the Synonym Library.' });
+    if (!canAccessFunction(user, 'manage_synonyms', getCachedAccessMatrix())) {
+      return res.status(403).json({ error: 'Access denied. You do not have permission to modify the Synonym Library.' });
     }
     const entry = state.synonyms.find((s) => s.id === req.params.id);
     if (!entry) return res.status(404).json({ error: 'Synonym entry not found' });
@@ -5303,8 +5329,8 @@ async function startServer() {
 
   app.post('/api/settings/compliance', async (req: Request, res: Response) => {
     const user = getActiveUser(req);
-    if (!userHasAnyRole(user, ['compliance_mlro', 'general_counsel', 'it_admin'])) {
-      return res.status(403).json({ error: 'Only Compliance/MLRO, General Counsel, or IT Admin may modify global governance toggles.' });
+    if (!canAccessFunction(user, 'manage_compliance_settings', getCachedAccessMatrix())) {
+      return res.status(403).json({ error: 'Access denied. You do not have permission to modify global governance toggles.' });
     }
     const prev = { ...state.complianceSettings };
     const next: ComplianceSettings = {
@@ -6724,7 +6750,7 @@ async function startServer() {
 
   app.post('/api/integrations/3e-sync', async (req: Request, res: Response) => {
     const user = getActiveUser(req);
-    if (!userHasAnyRole(user, THREE_E_SYNC_ROLES)) {
+    if (!canAccessFunction(user, 'run_3e_sync', getCachedAccessMatrix())) {
       return res.status(403).json({ error: 'Not authorized to trigger Elite 3E catalog sync.' });
     }
     const body = (req.body ?? {}) as {
@@ -6848,8 +6874,8 @@ async function startServer() {
 
   app.post('/api/config/forms', async (req: Request, res: Response) => {
     const user = getActiveUser(req);
-    if (!userHasAnyRole(user, ['it_admin', 'compliance_mlro', 'general_counsel'])) {
-      return res.status(403).json({ error: 'Only IT Admin, Compliance/MLRO, or General Counsel can edit Form Configs.' });
+    if (!canAccessFunction(user, 'manage_forms_workflows', getCachedAccessMatrix())) {
+      return res.status(403).json({ error: 'Access denied. You do not have permission to edit Form Configs.' });
     }
     const body = req.body as Partial<FormConfigVersion>;
     if (!body.name?.trim() || !Array.isArray(body.sections)) {
@@ -6891,8 +6917,8 @@ async function startServer() {
 
   app.post('/api/config/workflow-slas', async (req: Request, res: Response) => {
     const user = getActiveUser(req);
-    if (!userHasAnyRole(user, ['it_admin', 'compliance_mlro', 'general_counsel'])) {
-      return res.status(403).json({ error: 'Only IT Admin, Compliance/MLRO, or General Counsel can edit Workflow SLA Configs.' });
+    if (!canAccessFunction(user, 'manage_forms_workflows', getCachedAccessMatrix())) {
+      return res.status(403).json({ error: 'Access denied. You do not have permission to edit Workflow SLA Configs.' });
     }
     const active = state.workflowConfigs.find((w) => w.status === 'published') ?? state.workflowConfigs[0];
     const body = req.body as Partial<WorkflowConfigVersion>;
@@ -7994,11 +8020,24 @@ async function startServer() {
     recordAudit,
   });
 
+  registerProposalRoutes(app, {
+    state,
+    getActiveUser,
+    recordAudit: (entry) => {
+      void recordAudit(null, entry.actor, {
+        action: entry.action,
+        objectType: entry.entityType,
+        objectId: entry.entityId,
+        reason: entry.summary,
+      });
+    },
+  });
+
   app.post('/api/admin/requests/purge-seeded', async (req: Request, res: Response) => {
     const actor = getActiveUser(req);
-    if (!userHasAnyRole(actor, ['it_admin', 'general_counsel'])) {
+    if (!canAccessFunction(actor, 'purge_intakes', getCachedAccessMatrix())) {
       return res.status(403).json({
-        error: 'Access denied. Only IT Administrator or General Counsel can delete seeded intake requests.',
+        error: 'Access denied. You do not have permission to delete seeded intake requests.',
       });
     }
     const seedIds = ['req-001', 'req-002', 'req-003', 'req-004', 'req-005'];
@@ -8228,11 +8267,65 @@ async function startServer() {
     });
   });
 
+  app.get('/api/admin/access-matrix', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!canAccessPage(actor, 'users_groups', getCachedAccessMatrix())) {
+      return res.status(403).json({ error: 'Access denied. Users & Groups permission is required to view the Access Matrix.' });
+    }
+    res.json({
+      matrix: getCachedAccessMatrix(),
+      canEdit: canAccessFunction(actor, 'manage_access_matrix', getCachedAccessMatrix()),
+    });
+  });
+
+  app.put('/api/admin/access-matrix', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!canAccessFunction(actor, 'manage_access_matrix', getCachedAccessMatrix())) {
+      return res.status(403).json({ error: 'Access denied. Only IT Administrator or General Counsel may edit the Access Matrix.' });
+    }
+    try {
+      const prev = getCachedAccessMatrix();
+      const { matrix, dbSaved } = await saveAccessMatrix(getActiveDbPool(), req.body?.matrix ?? req.body, actor.name);
+      await recordAudit(req, actor, {
+        action: 'ACCESS_MATRIX_UPDATED',
+        objectType: 'AccessMatrixConfig',
+        objectId: 'default',
+        beforeValue: `overrides=${Object.keys(prev.userOverrides).length}`,
+        afterValue: `overrides=${Object.keys(matrix.userOverrides).length}`,
+        reason: typeof req.body?.reason === 'string' && req.body.reason.trim() ? req.body.reason.trim() : 'Role and user access matrix update',
+      });
+      res.json({ ok: true, matrix, dbSaved });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/admin/access-matrix/reset', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!canAccessFunction(actor, 'manage_access_matrix', getCachedAccessMatrix())) {
+      return res.status(403).json({ error: 'Access denied. Only IT Administrator or General Counsel may reset the Access Matrix.' });
+    }
+    try {
+      const defaults = buildDefaultAccessMatrix();
+      const { matrix, dbSaved } = await saveAccessMatrix(getActiveDbPool(), defaults, actor.name);
+      await recordAudit(req, actor, {
+        action: 'ACCESS_MATRIX_RESET',
+        objectType: 'AccessMatrixConfig',
+        objectId: 'default',
+        afterValue: 'Reset to default role matrix (0 user overrides)',
+        reason: 'Administrator reset Access Matrix to defaults',
+      });
+      res.json({ ok: true, matrix, dbSaved });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
   app.post('/api/admin/requests/purge-all', async (req: Request, res: Response) => {
     const actor = getActiveUser(req);
-    if (!userHasAnyRole(actor, ['it_admin', 'general_counsel'])) {
+    if (!canAccessFunction(actor, 'purge_intakes', getCachedAccessMatrix())) {
       return res.status(403).json({
-        error: 'Access denied. Only IT Administrator or General Counsel can delete all intake requests.',
+        error: 'Access denied. You do not have permission to delete all intake requests.',
       });
     }
     const pool = getActiveDbPool();
