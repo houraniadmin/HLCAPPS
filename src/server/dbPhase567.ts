@@ -354,6 +354,35 @@ export async function runPhase567Migration(p: Pool) {
     console.warn('Migration 0024 warning (continuing with core DB):', (err as Error).message);
   }
 
+  // Idempotently add global UI toggle for showing/hiding Arabic fields (default FALSE)
+  try {
+    const colCheck = await p.query<{ ok: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+           FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'compliance_settings'
+            AND column_name = 'show_arabic_fields'
+       ) AS ok`
+    );
+    if (!colCheck.rows[0]?.ok) {
+      const mig25Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0025_compliance_show_arabic_fields.sql'
+      );
+      if (fs.existsSync(mig25Path)) {
+        await p.query(fs.readFileSync(mig25Path, 'utf8'));
+        console.info('[DB] Applied 0025_compliance_show_arabic_fields.sql (show_arabic_fields toggle added, default false).');
+      } else {
+        await p.query(
+          `ALTER TABLE public.compliance_settings ADD COLUMN IF NOT EXISTS show_arabic_fields BOOLEAN NOT NULL DEFAULT FALSE;`
+        );
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0025 warning (continuing with core DB):', (err as Error).message);
+  }
+
   // Idempotently ensure normalized NEXL CRM & BD tables, RLS, and delta checkpoint columns exist
   try {
     const { ensureNexlTablesPg } = await import('./nexlPgSync.ts');

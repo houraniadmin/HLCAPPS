@@ -328,6 +328,7 @@ export function DocumentRenewalQueuePanel({
   data: BootstrapPayload;
   onRefresh: () => void;
 }) {
+  const showArabicFields = Boolean(data.complianceSettings.showArabicFields);
   const mappings = data.partnerEaMappings ?? [];
   const allEas = useMemo(
     () => data.personas.filter((p) => userHasRole(p, 'executive_assistant')),
@@ -1704,7 +1705,7 @@ export function DocumentRenewalQueuePanel({
                     </span>
                   )}
                 </div>
-                {dossier?.nameAr && (
+                {showArabicFields && dossier?.nameAr && (
                   <div className="text-xs text-stone-500 mt-0.5 truncate" dir="rtl">
                     {dossier.nameAr}
                   </div>

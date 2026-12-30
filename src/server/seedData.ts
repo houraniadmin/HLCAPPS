@@ -1701,6 +1701,7 @@ export const INITIAL_COMPLIANCE_SETTINGS: ComplianceSettings = {
   personalTaskClaimingEnabled: true,
   urgentOpeningHoursCap: 72,
   strictMlroIsolation: true,
+  showArabicFields: false,
   updatedBy: 'Khalid Al Nuaimi',
   updatedAt: '2026-12-01T08:00:00Z',
 };

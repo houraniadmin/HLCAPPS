@@ -1050,6 +1050,7 @@ export interface ComplianceSettings {
   personalTaskClaimingEnabled: boolean;
   urgentOpeningHoursCap: number;
   strictMlroIsolation: boolean;
+  showArabicFields?: boolean;
   screeningMode?: ScreeningExecutionMode;
   sanctionsMatchThreshold?: number;
   ofacMatchThreshold?: number;

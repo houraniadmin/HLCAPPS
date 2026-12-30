@@ -33,14 +33,17 @@ export function ComplianceGovernanceView({ data, onRefresh }: ComplianceGovernan
   const [fourEyesEnabled, setFourEyesEnabled] = useState(data.complianceSettings.fourEyesReviewEnabled);
   const [claimingEnabled, setClaimingEnabled] = useState(data.complianceSettings.personalTaskClaimingEnabled);
   const [urgentCapHours, setUrgentCapHours] = useState(data.complianceSettings.urgentOpeningHoursCap);
+  const [showArabicFields, setShowArabicFields] = useState(Boolean(data.complianceSettings.showArabicFields));
   useEffect(() => {
     setFourEyesEnabled(data.complianceSettings.fourEyesReviewEnabled);
     setClaimingEnabled(data.complianceSettings.personalTaskClaimingEnabled);
     setUrgentCapHours(data.complianceSettings.urgentOpeningHoursCap);
+    setShowArabicFields(Boolean(data.complianceSettings.showArabicFields));
   }, [
     data.complianceSettings.fourEyesReviewEnabled,
     data.complianceSettings.personalTaskClaimingEnabled,
     data.complianceSettings.urgentOpeningHoursCap,
+    data.complianceSettings.showArabicFields,
   ]);
   const publishedModel = data.riskModels.find((m) => m.status === 'published') ?? data.riskModels[0];
   const draftModel = data.riskModels.find((m) => m.status === 'draft');
@@ -190,6 +193,7 @@ export function ComplianceGovernanceView({ data, onRefresh }: ComplianceGovernan
           personalTaskClaimingEnabled: claimingEnabled,
           urgentOpeningHoursCap: Number(urgentCapHours) || 72,
           strictMlroIsolation: true,
+          showArabicFields,
         }),
       });
       setFeedback({ type: 'success', msg: 'Global compliance governance settings persisted and audit-logged.' });
@@ -328,6 +332,21 @@ export function ComplianceGovernanceView({ data, onRefresh }: ComplianceGovernan
                 Enforced via PostgreSQL RLS (`mlro_restricted_cases`): strictly visible to `compliance_mlro` and active MLRO delegates. Read-only Auditors and standard admins are blocked.
               </p>
             </div>
+
+            <label className="md:col-span-2 p-4 border border-slate-200 dark:border-slate-800 rounded-lg flex items-start justify-between gap-4 cursor-pointer">
+              <div>
+                <div className="font-semibold text-slate-900 dark:text-slate-100">Show Arabic Fields</div>
+                <p className="text-slate-500 mt-1">
+                  Display Arabic legal name inputs, Arabic field labels, and stored Arabic names across intake, party directory, workbench, and renewal views. When Off (default), Arabic data remains preserved in the database and active for backend search and Elite 3E sync.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={showArabicFields}
+                onChange={(e) => setShowArabicFields(e.target.checked)}
+                className="mt-1 h-4 w-4 accent-[#1E3A5F]"
+              />
+            </label>
           </div>
         </div>
       )}

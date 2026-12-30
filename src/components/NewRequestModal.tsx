@@ -62,6 +62,7 @@ function sectionMatches(
 export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalProps) {
   const activeForm = data.formConfigs.find((f) => f.status === 'published') ?? data.formConfigs[0];
   const activeWf = data.workflowConfigs.find((w) => w.status === 'published') ?? data.workflowConfigs[0];
+  const showArabicFields = Boolean(data.complianceSettings.showArabicFields);
 
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
 
@@ -189,7 +190,9 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
   // Email / Document Upload Parser (AI/Parsed Suggestion — Requester Must Confirm)
   const [showExtractor, setShowExtractor] = useState(false);
   const [rawEmailText, setRawEmailText] = useState(
-    'Subject: DIFC HoldCo Acquisition Instruction\nClient: Al Noor Capital Partners LLC\nالاسم: شركة النور كابيتال\nAdverse: Horizon Emirates Contracting\nJurisdiction: DIFC\nEstimated Fee: AED 480,000'
+    showArabicFields
+      ? 'Subject: DIFC HoldCo Acquisition Instruction\nClient: Al Noor Capital Partners LLC\nالاسم: شركة النور كابيتال\nAdverse: Horizon Emirates Contracting\nJurisdiction: DIFC\nEstimated Fee: AED 480,000'
+      : 'Subject: DIFC HoldCo Acquisition Instruction\nClient: Al Noor Capital Partners LLC\nAdverse: Horizon Emirates Contracting\nJurisdiction: DIFC\nEstimated Fee: AED 480,000'
   );
   const [uploadedFileName, setUploadedFileName] = useState<string>('forwarded-instruction.eml');
   const [uploadedFileType, setUploadedFileType] = useState<'email' | 'pdf' | 'docx' | 'text'>('email');
@@ -1036,7 +1039,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Primary Client (English & Arabic) · 3E Prefill & Duplicate Check
+                  {showArabicFields ? 'Primary Client (English & Arabic)' : 'Primary Client'} · 3E Prefill & Duplicate Check
                 </h3>
                 <div className="flex items-center gap-2">
                   <input
@@ -1131,10 +1134,10 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                 />
               )}
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className={`grid grid-cols-1 ${showArabicFields ? 'md:grid-cols-2' : ''} gap-4`}>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Client Legal Name (English) *
+                    {showArabicFields ? 'Client Legal Name (English) *' : 'Client Legal Name *'}
                   </label>
                   <input
                     type="text"
@@ -1144,19 +1147,21 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Client Legal Name (Arabic / الاسم بالعربية)
-                  </label>
-                  <input
-                    type="text"
-                    dir="rtl"
-                    value={clientNameAr}
-                    onChange={(e) => setClientNameAr(e.target.value)}
-                    placeholder="مثال: شركة النور كابيتال ذ.م.م"
-                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-                  />
-                </div>
+                {showArabicFields && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Client Legal Name (Arabic / الاسم بالعربية)
+                    </label>
+                    <input
+                      type="text"
+                      dir="rtl"
+                      value={clientNameAr}
+                      onChange={(e) => setClientNameAr(e.target.value)}
+                      placeholder="مثال: شركة النور كابيتال ذ.م.م"
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
@@ -1271,7 +1276,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                       <span>Primary client joint-retainer consent letter signed</span>
                     </label>
                     {jointClientList.map((jc, idx) => (
-                      <div key={jc.id} className="p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded grid grid-cols-1 md:grid-cols-5 gap-2 items-center text-xs">
+                      <div key={jc.id} className={`p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded grid grid-cols-1 ${showArabicFields ? 'md:grid-cols-5' : 'md:grid-cols-4'} gap-2 items-center text-xs`}>
                         <input
                           type="text"
                           value={jc.nameEn}
@@ -1280,21 +1285,23 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                               prev.map((x, i) => (i === idx ? { ...x, nameEn: e.target.value } : x))
                             )
                           }
-                          placeholder="Joint client (English)"
+                          placeholder={showArabicFields ? 'Joint client (English)' : 'Joint client name'}
                           className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
                         />
-                        <input
-                          type="text"
-                          dir="rtl"
-                          value={jc.nameAr}
-                          onChange={(e) =>
-                            setJointClientList((prev) =>
-                              prev.map((x, i) => (i === idx ? { ...x, nameAr: e.target.value } : x))
-                            )
-                          }
-                          placeholder="الاسم بالعربية"
-                          className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
-                        />
+                        {showArabicFields && (
+                          <input
+                            type="text"
+                            dir="rtl"
+                            value={jc.nameAr}
+                            onChange={(e) =>
+                              setJointClientList((prev) =>
+                                prev.map((x, i) => (i === idx ? { ...x, nameAr: e.target.value } : x))
+                              )
+                            }
+                            placeholder="الاسم بالعربية"
+                            className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                          />
+                        )}
                         <input
                           type="text"
                           value={jc.identifier}
@@ -1333,10 +1340,10 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
 
               {/* Adverse Party (Mandatory for G0) */}
               <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className={`grid grid-cols-1 ${showArabicFields ? 'md:grid-cols-2' : ''} gap-4`}>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Adverse / Counterparty Name (English)
+                      {showArabicFields ? 'Adverse / Counterparty Name (English)' : 'Adverse / Counterparty Name'}
                     </label>
                     <input
                       type="text"
@@ -1346,18 +1353,20 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                       className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
                     />
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Adverse / Counterparty Name (Arabic)
-                    </label>
-                    <input
-                      type="text"
-                      dir="rtl"
-                      value={adverseNameAr}
-                      onChange={(e) => setAdverseNameAr(e.target.value)}
-                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-                    />
-                  </div>
+                  {showArabicFields && (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Adverse / Counterparty Name (Arabic)
+                      </label>
+                      <input
+                        type="text"
+                        dir="rtl"
+                        value={adverseNameAr}
+                        onChange={(e) => setAdverseNameAr(e.target.value)}
+                        className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                      />
+                    </div>
+                  )}
                 </div>
                 <label className="flex items-center gap-2 text-xs cursor-pointer">
                   <input
@@ -1390,7 +1399,13 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                         {sec.fields.map((fld) => (
                           <div key={fld.id}>
                             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                              {fld.label} {fld.required && <span className="text-red-500">*</span>}
+                              {fld.label}
+                              {showArabicFields && fld.labelAr && (
+                                <span className="ml-1.5 text-slate-500 font-normal" dir="rtl">
+                                  ({fld.labelAr})
+                                </span>
+                              )}{' '}
+                              {fld.required && <span className="text-red-500">*</span>}
                             </label>
                             {fld.type === 'textarea' ? (
                               <textarea
@@ -1488,7 +1503,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                 </div>
 
                 {serviceComplexity !== 'outside_aml' && (
-                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3 p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md">
+                  <div className={`grid grid-cols-1 ${showArabicFields ? 'md:grid-cols-4' : 'md:grid-cols-3'} gap-3 p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md`}>
                     <input
                       type="text"
                       value={uboNameEn}
@@ -1496,14 +1511,16 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                       placeholder="Primary UBO (≥25%)"
                       className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
                     />
-                    <input
-                      type="text"
-                      dir="rtl"
-                      value={uboNameAr}
-                      onChange={(e) => setUboNameAr(e.target.value)}
-                      placeholder="الاسم بالعربية"
-                      className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
-                    />
+                    {showArabicFields && (
+                      <input
+                        type="text"
+                        dir="rtl"
+                        value={uboNameAr}
+                        onChange={(e) => setUboNameAr(e.target.value)}
+                        placeholder="الاسم بالعربية"
+                        className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                      />
+                    )}
                     <input
                       type="number"
                       value={uboPct}

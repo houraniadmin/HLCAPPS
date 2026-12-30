@@ -18,9 +18,12 @@ export function SynonymLibraryModule({ data, onRefresh }: SynonymLibraryModulePr
     'it_admin',
   ]);
 
+  const showArabicFields = Boolean(data.complianceSettings.showArabicFields);
   const [term, setTerm] = useState('');
   const [variants, setVariants] = useState('');
-  const [category, setCategory] = useState<SynonymEntry['category']>('arabic_transliteration');
+  const [category, setCategory] = useState<SynonymEntry['category']>(
+    showArabicFields ? 'arabic_transliteration' : 'entity_alias'
+  );
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -68,7 +71,11 @@ export function SynonymLibraryModule({ data, onRefresh }: SynonymLibraryModulePr
         <div>
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
             <BookOpenCheck className="w-4 h-4 text-[#1E3A5F] dark:text-sky-400" />
-            <span>Versioned Synonym, Abbreviation &amp; Arabic Transliteration Library</span>
+            <span>
+              {showArabicFields
+                ? 'Versioned Synonym, Abbreviation & Arabic Transliteration Library'
+                : 'Versioned Synonym & Abbreviation Library'}
+            </span>
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
             Library Version: <span className="font-mono font-semibold">syn-v{maxVer}</span> · Every conflicts snapshot logs exact synonyms applied.
@@ -101,7 +108,11 @@ export function SynonymLibraryModule({ data, onRefresh }: SynonymLibraryModulePr
             type="text"
             value={variants}
             onChange={(e) => setVariants(e.target.value)}
-            placeholder="Variants comma-separated (المكتوم, Almaktoum)"
+            placeholder={
+              showArabicFields
+                ? 'Variants comma-separated (المكتوم, Almaktoum)'
+                : 'Variants comma-separated (e.g. Almaktoum, Al-Maktoum)'
+            }
             className="md:col-span-2 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded"
           />
           <div className="flex gap-2">
@@ -110,7 +121,9 @@ export function SynonymLibraryModule({ data, onRefresh }: SynonymLibraryModulePr
               onChange={(e) => setCategory(e.target.value as SynonymEntry['category'])}
               className="flex-1 px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded"
             >
-              <option value="arabic_transliteration">Arabic Transliteration</option>
+              {showArabicFields && (
+                <option value="arabic_transliteration">Arabic Transliteration</option>
+              )}
               <option value="abbreviation">Abbreviation</option>
               <option value="legal_suffix">Legal Suffix</option>
               <option value="entity_alias">Entity Alias</option>
@@ -132,7 +145,7 @@ export function SynonymLibraryModule({ data, onRefresh }: SynonymLibraryModulePr
           <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
             <tr>
               <th className="py-2 pr-3">Term</th>
-              <th className="py-2 pr-3">Approved Variants / Arabic</th>
+              <th className="py-2 pr-3">{showArabicFields ? 'Approved Variants / Arabic' : 'Approved Variants'}</th>
               <th className="py-2 pr-3">Category</th>
               <th className="py-2 pr-3">Ver</th>
               <th className="py-2 pr-3">Approved By</th>
@@ -143,8 +156,14 @@ export function SynonymLibraryModule({ data, onRefresh }: SynonymLibraryModulePr
             {data.synonyms.map((s) => (
               <tr key={s.id} className={!s.active ? 'opacity-50' : ''}>
                 <td className="py-2.5 pr-3 font-medium text-slate-900 dark:text-slate-100">{s.term}</td>
-                <td className="py-2.5 pr-3 text-slate-600 dark:text-slate-300">{s.variants.join(' · ')}</td>
-                <td className="py-2.5 pr-3 font-mono text-[11px]">{s.category.replace(/_/g, ' ')}</td>
+                <td className="py-2.5 pr-3 text-slate-600 dark:text-slate-300">
+                  {(showArabicFields ? s.variants : s.variants.filter((v) => !/[\u0600-\u06FF]/.test(v))).join(' · ') || '—'}
+                </td>
+                <td className="py-2.5 pr-3 font-mono text-[11px]">
+                  {!showArabicFields && s.category === 'arabic_transliteration'
+                    ? 'transliteration'
+                    : s.category.replace(/_/g, ' ')}
+                </td>
                 <td className="py-2.5 pr-3 font-mono">v{s.version ?? 1}</td>
                 <td className="py-2.5 pr-3 text-slate-500">{s.approvedBy}</td>
                 <td className="py-2.5">

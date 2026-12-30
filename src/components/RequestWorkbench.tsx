@@ -40,6 +40,7 @@ interface RequestWorkbenchProps {
 type WorkbenchTab = 'overview' | 'conflicts' | 'kyc' | 'risk' | 'approvals_opening';
 
 export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPortal }: RequestWorkbenchProps) {
+  const showArabicFields = Boolean(data.complianceSettings.showArabicFields);
   const [tab, setTab] = useState<WorkbenchTab>(() => {
     try {
       const saved = window.localStorage.getItem('intake_workbench_tab') as WorkbenchTab | null;
@@ -257,22 +258,28 @@ export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPorta
             </select>
           </div>
           {(matChangeType === 'party' || matChangeType === 'owner') && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className={`grid grid-cols-1 ${showArabicFields ? 'md:grid-cols-2' : ''} gap-3`}>
               <input
                 type="text"
                 value={newPartyEn}
                 onChange={(e) => setNewPartyEn(e.target.value)}
-                placeholder={matChangeType === 'owner' ? 'New UBO / Shareholder Name (English)' : 'New Adverse / Related Party Name (English)'}
+                placeholder={
+                  matChangeType === 'owner'
+                    ? showArabicFields ? 'New UBO / Shareholder Name (English)' : 'New UBO / Shareholder Name'
+                    : showArabicFields ? 'New Adverse / Related Party Name (English)' : 'New Adverse / Related Party Name'
+                }
                 className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
               />
-              <input
-                type="text"
-                dir="rtl"
-                value={newPartyAr}
-                onChange={(e) => setNewPartyAr(e.target.value)}
-                placeholder="الاسم بالعربية (اختياري)"
-                className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-              />
+              {showArabicFields && (
+                <input
+                  type="text"
+                  dir="rtl"
+                  value={newPartyAr}
+                  onChange={(e) => setNewPartyAr(e.target.value)}
+                  placeholder="الاسم بالعربية (اختياري)"
+                  className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                />
+              )}
             </div>
           )}
           {matChangeType === 'jurisdiction' && (
@@ -712,7 +719,7 @@ export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPorta
                       <span className="font-medium text-sm text-slate-900 dark:text-slate-100">
                         {party!.nameEn}
                       </span>
-                      {party!.nameAr && (
+                      {showArabicFields && party!.nameAr && (
                         <span className="ml-2 text-sm text-slate-600 dark:text-slate-300" dir="rtl">
                           {party!.nameAr}
                         </span>
@@ -733,7 +740,7 @@ export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPorta
                       {party!.ownersAndDirectors.map((o) => (
                         <div key={o.id} className="text-xs flex flex-wrap items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
                           <span>
-                            {o.nameEn} {o.nameAr && <span className="text-slate-500">({o.nameAr})</span>} — {o.role.replace(/_/g, ' ')}
+                            {o.nameEn} {showArabicFields && o.nameAr && <span className="text-slate-500">({o.nameAr})</span>} — {o.role.replace(/_/g, ' ')}
                             {o.ownershipPct !== undefined ? ` · ${o.ownershipPct}%` : ''}
                           </span>
                           <span className="font-mono text-[11px] text-slate-500">

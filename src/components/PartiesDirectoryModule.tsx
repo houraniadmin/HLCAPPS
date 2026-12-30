@@ -121,6 +121,7 @@ function partyMatchesQuery(party: PartyRecord, rawQuery: string): boolean {
 }
 
 export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesDirectoryModuleProps) {
+  const showArabicFields = Boolean(data.complianceSettings.showArabicFields);
   const [view, setView] = useState<ModuleView>('directory');
   const [searchQuery, setSearchQuery] = useState('');
   const [clientTypeFilter, setClientTypeFilter] = useState<'all' | PartyClientType>('all');
@@ -726,14 +727,16 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  New Canonical Party (Bilingual EN / Arabic RTL)
+                  {showArabicFields ? 'New Canonical Party (Bilingual EN / Arabic RTL)' : 'New Canonical Party'}
                 </h3>
                 <span className="text-xs text-slate-500">Logged to append-only audit trail</span>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              <div className={`grid grid-cols-1 ${showArabicFields ? 'md:grid-cols-3' : 'md:grid-cols-2'} gap-3 text-xs`}>
                 <div>
-                  <label className="block text-[11px] text-slate-500 mb-1">English Legal Name *</label>
+                  <label className="block text-[11px] text-slate-500 mb-1">
+                    {showArabicFields ? 'English Legal Name *' : 'Legal Name *'}
+                  </label>
                   <input
                     type="text"
                     value={npNameEn}
@@ -742,17 +745,19 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                     className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
                   />
                 </div>
-                <div>
-                  <label className="block text-[11px] text-slate-500 mb-1">Arabic Name (RTL Input)</label>
-                  <input
-                    type="text"
-                    dir="rtl"
-                    value={npNameAr}
-                    onChange={(e) => setNpNameAr(e.target.value)}
-                    placeholder="مثال: شركة النور القابضة للبنية التحتية ذ.م.م"
-                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                  />
-                </div>
+                {showArabicFields && (
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">Arabic Name (RTL Input)</label>
+                    <input
+                      type="text"
+                      dir="rtl"
+                      value={npNameAr}
+                      onChange={(e) => setNpNameAr(e.target.value)}
+                      placeholder="مثال: شركة النور القابضة للبنية التحتية ذ.م.م"
+                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                    />
+                  </div>
+                )}
                 <div>
                   <label className="block text-[11px] text-slate-500 mb-1">Client Type</label>
                   <select
@@ -952,7 +957,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                           {party.threeEPartyId ?? party.id}
                         </span>
                       </div>
-                      {party.nameAr && (
+                      {showArabicFields && party.nameAr && (
                         <div className="mt-1 text-sm text-slate-700 dark:text-slate-300" dir="rtl">
                           {party.nameAr}
                         </div>
@@ -993,7 +998,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                           {selectedParty.nameEn}
                         </h2>
                       </div>
-                      {selectedParty.nameAr && (
+                      {showArabicFields && selectedParty.nameAr && (
                         <div className="mt-1 text-base text-slate-700 dark:text-slate-300" dir="rtl">
                           {selectedParty.nameAr}
                         </div>
@@ -1169,7 +1174,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
               >
                 {activeParties.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.nameEn} {p.nameAr ? `— ${p.nameAr}` : ''} ({p.country})
+                    {p.nameEn} {showArabicFields && p.nameAr ? `— ${p.nameAr}` : ''} ({p.country})
                   </option>
                 ))}
               </select>
@@ -1344,7 +1349,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                 <div className="text-base font-bold text-slate-900 dark:text-slate-100">
                   {selectedParty.nameEn}
                 </div>
-                {selectedParty.nameAr && (
+                {showArabicFields && selectedParty.nameAr && (
                   <div className="text-sm text-slate-700 dark:text-slate-300" dir="rtl">
                     {selectedParty.nameAr}
                   </div>
@@ -1458,17 +1463,19 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                 type="text"
                 value={relNameEn}
                 onChange={(e) => setRelNameEn(e.target.value)}
-                placeholder="Related Person / Entity (EN)"
+                placeholder={showArabicFields ? 'Related Person / Entity (EN)' : 'Related Person / Entity'}
                 className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
               />
-              <input
-                type="text"
-                dir="rtl"
-                value={relNameAr}
-                onChange={(e) => setRelNameAr(e.target.value)}
-                placeholder="الاسم بالعربية (اختياري)"
-                className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-              />
+              {showArabicFields && (
+                <input
+                  type="text"
+                  dir="rtl"
+                  value={relNameAr}
+                  onChange={(e) => setRelNameAr(e.target.value)}
+                  placeholder="الاسم بالعربية (اختياري)"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                />
+              )}
 
               <select
                 value={relRole}
@@ -1551,7 +1558,9 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                 De-duplication Review Queue
               </h3>
               <p className="text-xs text-slate-500">
-                Flags fuzzy English, Arabic script, cross-script transliteration, and shared-ID duplicate candidates. Merging preserves all aliases, Arabic variants, matter links, and audit history.
+                {showArabicFields
+                  ? 'Flags fuzzy English, Arabic script, cross-script transliteration, and shared-ID duplicate candidates. Merging preserves all aliases, Arabic variants, matter links, and audit history.'
+                  : 'Flags fuzzy name, alias, and shared-ID duplicate candidates. Merging preserves all aliases, matter links, and audit history.'}
               </p>
             </div>
             <div className="text-xs text-slate-500 tabular-nums">
@@ -1617,7 +1626,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                           <div className="font-semibold text-sm text-slate-900 dark:text-slate-100">
                             {party.nameEn}
                           </div>
-                          {party.nameAr && (
+                          {showArabicFields && party.nameAr && (
                             <div className="text-sm text-slate-700 dark:text-slate-300" dir="rtl">
                               {party.nameAr}
                             </div>
@@ -1984,8 +1993,8 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                     <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 border-b border-slate-200 dark:border-slate-800">
                       <tr>
                         <th className="py-2.5 px-4 font-medium">3E Client #</th>
-                        <th className="py-2.5 px-4 font-medium">English Name</th>
-                        <th className="py-2.5 px-4 font-medium text-right">Arabic Name</th>
+                        <th className="py-2.5 px-4 font-medium">{showArabicFields ? 'English Name' : 'Client Name'}</th>
+                        {showArabicFields && <th className="py-2.5 px-4 font-medium text-right">Arabic Name</th>}
                         <th className="py-2.5 px-4 font-medium">Office</th>
                         <th className="py-2.5 px-4 font-medium">Resp. TK</th>
                         <th className="py-2.5 px-4 font-medium">Status</th>
@@ -1996,7 +2005,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                         <tr key={`${c.clientNumber}-${idx}`}>
                           <td className="py-2.5 px-4 font-mono">{c.clientNumber}</td>
                           <td className="py-2.5 px-4 font-medium">{c.nameEn}</td>
-                          <td className="py-2.5 px-4 text-right" dir="rtl">{c.nameAr ?? '—'}</td>
+                          {showArabicFields && <td className="py-2.5 px-4 text-right" dir="rtl">{c.nameAr ?? '—'}</td>}
                           <td className="py-2.5 px-4 font-mono">{c.primaryOfficeCode}</td>
                           <td className="py-2.5 px-4 font-mono">{c.responsibleTimekeeperId}</td>
                           <td className="py-2.5 px-4 text-emerald-700 dark:text-emerald-400">{c.status}</td>
@@ -2038,8 +2047,8 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                     <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 border-b border-slate-200 dark:border-slate-800">
                       <tr>
                         <th className="py-2.5 px-4 font-medium">3E Party ID</th>
-                        <th className="py-2.5 px-4 font-medium">English Name</th>
-                        <th className="py-2.5 px-4 font-medium text-right">Arabic Name</th>
+                        <th className="py-2.5 px-4 font-medium">{showArabicFields ? 'English Name' : 'Party Name'}</th>
+                        {showArabicFields && <th className="py-2.5 px-4 font-medium text-right">Arabic Name</th>}
                         <th className="py-2.5 px-4 font-medium">Identifier</th>
                         <th className="py-2.5 px-4 font-medium">Jurisdiction</th>
                       </tr>
@@ -2049,7 +2058,7 @@ export function PartiesDirectoryModule({ data, onRefresh, onFeedback }: PartiesD
                         <tr key={`${p.threeEPartyId}-${idx}`}>
                           <td className="py-2.5 px-4 font-mono">{p.threeEPartyId}</td>
                           <td className="py-2.5 px-4 font-medium">{p.nameEn}</td>
-                          <td className="py-2.5 px-4 text-right" dir="rtl">{p.nameAr ?? '—'}</td>
+                          {showArabicFields && <td className="py-2.5 px-4 text-right" dir="rtl">{p.nameAr ?? '—'}</td>}
                           <td className="py-2.5 px-4 font-mono">{p.tradeLicenseOrPassport ?? '—'}</td>
                           <td className="py-2.5 px-4">{p.jurisdiction}</td>
                         </tr>

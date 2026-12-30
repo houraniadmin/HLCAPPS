@@ -9,6 +9,7 @@ interface PartiesAndWallsViewProps {
 }
 
 export function PartiesAndWallsView({ data, onRefresh }: PartiesAndWallsViewProps) {
+  const showArabicFields = Boolean(data.complianceSettings.showArabicFields);
   type PartiesSubTab = 'parties' | 'walls' | 'synonyms';
   const [subTab, setSubTab] = useState<PartiesSubTab>(() => {
     try {
@@ -71,7 +72,7 @@ export function PartiesAndWallsView({ data, onRefresh }: PartiesAndWallsViewProp
       body: JSON.stringify({
         term: synTerm,
         variants: synVariants,
-        category: 'arabic_transliteration',
+        category: showArabicFields ? 'arabic_transliteration' : 'entity_alias',
       }),
     });
     setSynTerm('');
@@ -88,7 +89,9 @@ export function PartiesAndWallsView({ data, onRefresh }: PartiesAndWallsViewProp
             Parties, Ethical Walls & Synonym Library
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Canonical bilingual party records, UBO trees (&ge;25% + senior official fallback), PostgreSQL RLS & iManage-enforced barriers, and Arabic transliteration library.
+            {showArabicFields
+              ? 'Canonical bilingual party records, UBO trees (≥25% + senior official fallback), PostgreSQL RLS & iManage-enforced barriers, and Arabic transliteration library.'
+              : 'Canonical party records, UBO trees (≥25% + senior official fallback), PostgreSQL RLS & iManage-enforced barriers, and synonym library.'}
           </p>
         </div>
 
@@ -295,7 +298,7 @@ export function PartiesAndWallsView({ data, onRefresh }: PartiesAndWallsViewProp
                     <span className="font-mono text-slate-400">({syn.category})</span>
                   </div>
                   <div className="mt-1 text-slate-600 dark:text-slate-300">
-                    Variants: {syn.variants.join(' · ')}
+                    Variants: {(showArabicFields ? syn.variants : syn.variants.filter((v) => !/[\u0600-\u06FF]/.test(v))).join(' · ') || '—'}
                   </div>
                 </div>
                 <span className="text-slate-500">Approved: {syn.approvedBy}</span>
@@ -319,7 +322,7 @@ export function PartiesAndWallsView({ data, onRefresh }: PartiesAndWallsViewProp
               type="text"
               value={synVariants}
               onChange={(e) => setSynVariants(e.target.value)}
-              placeholder="Comma variants (e.g. Al-Noor, النور)"
+              placeholder={showArabicFields ? 'Comma variants (e.g. Al-Noor, النور)' : 'Comma variants (e.g. Al-Noor, ANCP)'}
               className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
             />
             <button

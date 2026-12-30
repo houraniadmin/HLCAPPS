@@ -832,6 +832,7 @@ async function loadHydratedPhase1State(p: Pool) {
         personalTaskClaimingEnabled: Boolean(settingsRow.personal_task_claiming_enabled),
         urgentOpeningHoursCap: Number(settingsRow.urgent_opening_hours_cap),
         strictMlroIsolation: Boolean(settingsRow.strict_mlro_isolation),
+        showArabicFields: Boolean(settingsRow.show_arabic_fields),
         updatedBy: settingsRow.updated_by,
         updatedAt: new Date(settingsRow.updated_at).toISOString(),
       }
@@ -1331,14 +1332,16 @@ export async function saveComplianceSettingsDb(actor: UserPersona, settings: Com
            personal_task_claiming_enabled = $2,
            urgent_opening_hours_cap = $3,
            strict_mlro_isolation = $4,
-           updated_by = $5,
-           updated_at = $6
+           show_arabic_fields = $5,
+           updated_by = $6,
+           updated_at = $7
        WHERE id = 'default'`,
       [
         settings.fourEyesReviewEnabled,
         settings.personalTaskClaimingEnabled,
         settings.urgentOpeningHoursCap,
         settings.strictMlroIsolation,
+        Boolean(settings.showArabicFields),
         settings.updatedBy,
         settings.updatedAt,
       ]

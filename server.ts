@@ -5324,6 +5324,10 @@ async function startServer() {
         typeof req.body?.strictMlroIsolation === 'boolean'
           ? req.body.strictMlroIsolation
           : prev.strictMlroIsolation,
+      showArabicFields:
+        typeof req.body?.showArabicFields === 'boolean'
+          ? req.body.showArabicFields
+          : Boolean(prev.showArabicFields),
       screeningMode: prev.screeningMode ?? 'hybrid',
       sanctionsMatchThreshold: prev.sanctionsMatchThreshold ?? 82,
       ofacMatchThreshold: prev.ofacMatchThreshold ?? 88,
@@ -5341,8 +5345,8 @@ async function startServer() {
       action: 'COMPLIANCE_GOVERNANCE_SETTINGS_UPDATED',
       objectType: 'ComplianceSettings',
       objectId: 'default',
-      beforeValue: `Four-Eyes: ${prev.fourEyesReviewEnabled} | Queue Claiming: ${prev.personalTaskClaimingEnabled}`,
-      afterValue: `Four-Eyes: ${next.fourEyesReviewEnabled} | Queue Claiming: ${next.personalTaskClaimingEnabled}`,
+      beforeValue: `Four-Eyes: ${prev.fourEyesReviewEnabled} | Queue Claiming: ${prev.personalTaskClaimingEnabled} | Arabic UI: ${Boolean(prev.showArabicFields)}`,
+      afterValue: `Four-Eyes: ${next.fourEyesReviewEnabled} | Queue Claiming: ${next.personalTaskClaimingEnabled} | Arabic UI: ${Boolean(next.showArabicFields)}`,
       reason: req.body?.reason || 'Global compliance governance configuration update',
     });
     res.json(next);
