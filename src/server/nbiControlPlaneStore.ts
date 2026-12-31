@@ -625,6 +625,22 @@ export function discoverExternalSystemColumns(): ExternalSystemColumn[] {
 // 3. Seed All 8 Intake Categories, Versions, Rules, Gates, Approvals & Mappings
 // ---------------------------------------------------------------------------
 
+const LEGACY_COMPLIANCE_OWNER_ROLES = new Set([
+  'intake team',
+  'conflicts analyst / counsel',
+  'conflicts analyst',
+  'conflicts counsel',
+  'kyc analyst',
+]);
+
+function normalizeComplianceOwnerRole(ownerRole: string): string {
+  const clean = (ownerRole ?? '').trim();
+  if (LEGACY_COMPLIANCE_OWNER_ROLES.has(clean.toLowerCase())) {
+    return 'Compliance';
+  }
+  return clean;
+}
+
 function makeStandardGates(
   versionId: string,
   overrides: Partial<Record<GateId, Partial<NbiCategoryGateConfig>>> = {}
@@ -640,9 +656,9 @@ function makeStandardGates(
     isSkippable: boolean;
   }> = [
     { gateId: 'G0', name: 'Submission', ownerRole: 'Requester', defaultHours: 4, highRiskHours: 4, urgentHours: 2, isSkippable: false, exitCondition: 'Mandatory fields complete, duplicate check reviewed, adverse/related parties listed.' },
-    { gateId: 'G1', name: 'Triage', ownerRole: 'Intake Team', defaultHours: 4, highRiskHours: 2, urgentHours: 1, isSkippable: false, exitCondition: 'Request type, urgency, AML scope, and reviewers confirmed.' },
-    { gateId: 'G2', name: 'Conflicts', ownerRole: 'Conflicts Analyst / Counsel', defaultHours: 8, highRiskHours: 6, urgentHours: 3, isSkippable: true, exitCondition: 'Every conflict hit dispositioned; waivers and walls recorded.' },
-    { gateId: 'G3', name: 'Screening & KYC', ownerRole: 'KYC Analyst', defaultHours: 16, highRiskHours: 12, urgentHours: 6, isSkippable: true, exitCondition: 'All required parties screened, matches resolved, ID and UBO verified.' },
+    { gateId: 'G1', name: 'Triage', ownerRole: 'Compliance', defaultHours: 4, highRiskHours: 2, urgentHours: 1, isSkippable: false, exitCondition: 'Request type, urgency, AML scope, and reviewers confirmed.' },
+    { gateId: 'G2', name: 'Conflicts', ownerRole: 'Compliance', defaultHours: 8, highRiskHours: 6, urgentHours: 3, isSkippable: true, exitCondition: 'Every conflict hit dispositioned; waivers and walls recorded.' },
+    { gateId: 'G3', name: 'Screening & KYC', ownerRole: 'Compliance', defaultHours: 16, highRiskHours: 12, urgentHours: 6, isSkippable: true, exitCondition: 'All required parties screened, matches resolved, ID and UBO verified.' },
     { gateId: 'G4', name: 'Risk Assessment', ownerRole: 'Compliance', defaultHours: 8, highRiskHours: 6, urgentHours: 3, isSkippable: true, exitCondition: 'Score calculated, overrides approved, EDD complete if triggered.' },
     { gateId: 'G5', name: 'Acceptance', ownerRole: 'Partner / GC / Committee', defaultHours: 8, highRiskHours: 8, urgentHours: 2, isSkippable: false, exitCondition: 'Decisions recorded with reasons and structured conditions.' },
     { gateId: 'G6', name: 'Engagement', ownerRole: 'Responsible Partner', defaultHours: 40, highRiskHours: 40, urgentHours: 24, isSkippable: true, exitCondition: 'Engagement letter signed or exception approved; OCG terms recorded.' },
@@ -1805,7 +1821,7 @@ async function loadSnapshotFromPg(pool: Pool): Promise<NbiControlPlaneStoreSnaps
       categoryVersionId: r.category_version_id,
       gateId: r.gate_id,
       name: r.name,
-      ownerRole: r.owner_role,
+      ownerRole: normalizeComplianceOwnerRole(r.owner_role),
       isEnabled: Boolean(r.is_enabled),
       isSkippable: Boolean(r.is_skippable),
       defaultHours: Number(r.default_hours),
@@ -1987,6 +2003,13 @@ export function getNbiControlPlaneSnapshot(): NbiControlPlaneStoreSnapshot {
   if (!cachedStore) {
     cachedStore = loadLocalSnapshot() ?? buildSeedSnapshot();
   }
+  for (const v of cachedStore.versions) {
+    for (const g of v.gates) {
+      if (g.gateId === 'G1' || g.gateId === 'G2' || g.gateId === 'G3') {
+        g.ownerRole = normalizeComplianceOwnerRole(g.ownerRole);
+      }
+    }
+  }
   return cachedStore;
 }
 
@@ -2030,6 +2053,7 @@ export async function createCustomCategory(
     name: string;
     description?: string;
     icon?: string;
+    cloneFromCategoryId?: string;
     actor: { id: string; name: string; role: Role; practice?: string };
   }
 ): Promise<{ category: NbiIntakeCategory; version: NbiCategoryVersion }> {
@@ -2041,6 +2065,24 @@ export async function createCustomCategory(
   if (snap.categories.some((c) => c.code === cleanCode)) {
     throw new Error(`Category code "${cleanCode}" already exists.`);
   }
+
+  const sourceCat = params.cloneFromCategoryId
+    ? snap.categories.find(
+        (c) => c.id === params.cloneFromCategoryId || c.code === params.cloneFromCategoryId
+      )
+    : undefined;
+  if (params.cloneFromCategoryId && !sourceCat) {
+    throw new Error('Source category to clone was not found.');
+  }
+  const sourceVersions = sourceCat
+    ? snap.versions
+        .filter((v) => v.categoryId === sourceCat.id)
+        .sort((a, b) => b.versionNumber - a.versionNumber)
+    : [];
+  const sourceVer = sourceCat
+    ? sourceVersions.find((v) => v.id === sourceCat.activeVersionId) ?? sourceVersions[0]
+    : undefined;
+
   const now = new Date().toISOString();
   const catId = `cat-${cleanCode}`;
   const verId = `cver-${cleanCode}-v1`;
@@ -2050,8 +2092,8 @@ export async function createCustomCategory(
     id: catId,
     code: cleanCode,
     name: params.name.trim(),
-    description: (params.description ?? '').trim(),
-    icon: params.icon?.trim() || 'file-text',
+    description: (params.description ?? sourceCat?.description ?? '').trim(),
+    icon: params.icon?.trim() || sourceCat?.icon || 'file-text',
     status: 'disabled_new_only',
     displayOrder: maxOrder + 10,
     isSystem: false,
@@ -2062,45 +2104,77 @@ export async function createCustomCategory(
   };
 
   const defsByKey = new Map(snap.fieldDefinitions.map((f) => [f.fieldKey, f]));
-  const version: NbiCategoryVersion = {
-    id: verId,
-    categoryId: catId,
-    versionNumber: 1,
-    versionLabel: 'v1.0-draft',
-    workflowVersion: 'wf-v2.2',
-    status: 'draft',
-    notes: 'Initial draft for custom intake category.',
-    draftedBy: params.actor.id,
-    draftedByName: params.actor.name,
-    createdAt: now,
-    updatedAt: now,
-    fields: makeFieldPlacements(verId, defsByKey, [
-      { key: 'matter_title', sectionKey: 'general', sectionTitle: 'General Details', mandatory: true },
-      { key: 'responsible_partner_id', sectionKey: 'general', sectionTitle: 'General Details', mandatory: true },
-      { key: 'office', sectionKey: 'general', sectionTitle: 'General Details', mandatory: true },
-      { key: 'practice_area', sectionKey: 'general', sectionTitle: 'General Details', mandatory: true },
-    ]),
-    rules: [],
-    gates: makeStandardGates(verId),
-    approvals: [
-      {
-        id: `${verId}-a-rp`,
-        categoryVersionId: verId,
-        stageCode: 'PARTNER_ACCEPT',
-        label: 'Responsible Partner Acceptance',
-        approverRole: 'responsible_partner',
-        riskBandFilter: [],
-        minApprovals: 1,
-        disallowSelfApproval: true,
-        requireReason: true,
-        isActive: true,
-        displayOrder: 10,
-      },
-    ],
-    mappings: [],
-  };
+  const version: NbiCategoryVersion = sourceVer
+    ? {
+        id: verId,
+        categoryId: catId,
+        versionNumber: 1,
+        versionLabel: 'v1.0-draft',
+        workflowVersion: sourceVer.workflowVersion || 'wf-v2.2',
+        status: 'draft',
+        notes: `Cloned from ${sourceCat?.name ?? sourceCat?.code} (${sourceVer.versionLabel}). Edit and submit for Maker-Checker approval to activate.`,
+        draftedBy: params.actor.id,
+        draftedByName: params.actor.name,
+        createdAt: now,
+        updatedAt: now,
+        fields: sourceVer.fields.map((f) => ({ ...f, id: uid('cf'), categoryVersionId: verId })),
+        rules: sourceVer.rules.map((r) => ({ ...r, id: uid('cr'), categoryVersionId: verId })),
+        gates: sourceVer.gates.length
+          ? sourceVer.gates.map((g) => ({ ...g, id: uid('cg'), categoryVersionId: verId }))
+          : makeStandardGates(verId),
+        approvals: sourceVer.approvals.map((a) => ({ ...a, id: uid('ca'), categoryVersionId: verId })),
+        mappings: sourceVer.mappings.map((m) => ({ ...m, id: uid('cm'), categoryVersionId: verId })),
+      }
+    : {
+        id: verId,
+        categoryId: catId,
+        versionNumber: 1,
+        versionLabel: 'v1.0-draft',
+        workflowVersion: 'wf-v2.2',
+        status: 'draft',
+        notes: 'Initial draft for custom intake category.',
+        draftedBy: params.actor.id,
+        draftedByName: params.actor.name,
+        createdAt: now,
+        updatedAt: now,
+        fields: makeFieldPlacements(verId, defsByKey, [
+          { key: 'matter_title', sectionKey: 'general', sectionTitle: 'General Details', mandatory: true },
+          { key: 'responsible_partner_id', sectionKey: 'general', sectionTitle: 'General Details', mandatory: true },
+          { key: 'office', sectionKey: 'general', sectionTitle: 'General Details', mandatory: true },
+          { key: 'practice_area', sectionKey: 'general', sectionTitle: 'General Details', mandatory: true },
+        ]),
+        rules: [],
+        gates: makeStandardGates(verId),
+        approvals: [
+          {
+            id: `${verId}-a-rp`,
+            categoryVersionId: verId,
+            stageCode: 'PARTNER_ACCEPT',
+            label: 'Responsible Partner Acceptance',
+            approverRole: 'responsible_partner',
+            riskBandFilter: [],
+            minApprovals: 1,
+            disallowSelfApproval: true,
+            requireReason: true,
+            isActive: true,
+            displayOrder: 10,
+          },
+        ],
+        mappings: [],
+      };
 
-  const perms = makePermissions(catId, cleanCode);
+  const sourcePerms = sourceCat
+    ? snap.permissions.filter((p) => p.categoryId === sourceCat.id)
+    : [];
+  const perms = sourcePerms.length
+    ? sourcePerms.map((p) => ({
+        ...p,
+        id: `${catId}-perm-${p.role}`,
+        categoryId: catId,
+        updatedBy: params.actor.id,
+        updatedAt: now,
+      }))
+    : makePermissions(catId, cleanCode);
 
   if (pool) {
     const client = await pool.connect();
@@ -2427,6 +2501,10 @@ export async function submitVersionForApproval(
   return ver;
 }
 
+export function isMakerCheckerRequired(): boolean {
+  return process.env.NBI_REQUIRE_MAKER_CHECKER === 'true';
+}
+
 export async function approveAndPublishVersion(
   pool: Pool | null,
   params: {
@@ -2440,8 +2518,8 @@ export async function approveAndPublishVersion(
   if (ver.status !== 'pending_approval') {
     throw new Error(`Only pending_approval versions can be published (current status: ${ver.status}).`);
   }
-  // Strict Maker-Checker Segregation of Duties (mirrors DB constraint chk_nbi_ver_maker_checker)
-  if (ver.draftedBy === params.actor.id) {
+  // Maker-Checker Segregation of Duties (toggled via NBI_REQUIRE_MAKER_CHECKER=true)
+  if (isMakerCheckerRequired() && ver.draftedBy === params.actor.id) {
     const err = new Error('Maker-Checker violation: the user who drafted this version cannot approve and publish it.');
     (err as Error & { statusCode?: number }).statusCode = 403;
     throw err;
@@ -2486,6 +2564,14 @@ export async function approveAndPublishVersion(
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
+      const msg = (err as Error)?.message ?? '';
+      if (msg.includes('chk_nbi_ver_maker_checker')) {
+        const hint = new Error(
+          'Database constraint chk_nbi_ver_maker_checker is still active. Run supabase/migrations/0032_nbi_single_admin_publish.sql in Supabase SQL Editor to enable single-admin publishing.'
+        );
+        (hint as Error & { statusCode?: number }).statusCode = 409;
+        throw hint;
+      }
       throw err;
     } finally {
       client.release();
@@ -2563,6 +2649,257 @@ export async function rejectPendingVersion(
   ver.updatedAt = now;
   commitCache(snap);
   return ver;
+}
+
+export async function deleteDraftVersion(
+  pool: Pool | null,
+  params: {
+    versionId: string;
+    reason: string;
+    linkedRequestCount: number;
+    actor: { id: string; name: string; role: Role; practice?: string };
+  }
+): Promise<{ deletedVersionId: string; categoryId: string; versionLabel: string }> {
+  const snap = getNbiControlPlaneSnapshot();
+  const ver = snap.versions.find((v) => v.id === params.versionId);
+  if (!ver) {
+    const err = new Error('Category version not found.') as Error & { statusCode?: number };
+    err.statusCode = 404;
+    throw err;
+  }
+  if (ver.status !== 'draft') {
+    const err = new Error(
+      `Only draft versions can be deleted (current status: ${ver.status}). Published versions remain immutable for audit history.`
+    ) as Error & { statusCode?: number };
+    err.statusCode = 409;
+    throw err;
+  }
+  const cat = snap.categories.find((c) => c.id === ver.categoryId);
+  if (cat && cat.activeVersionId === ver.id) {
+    const err = new Error('Cannot delete the active version of a category.') as Error & { statusCode?: number };
+    err.statusCode = 409;
+    throw err;
+  }
+  if (params.linkedRequestCount > 0) {
+    const err = new Error(
+      `Cannot delete draft ${ver.versionLabel}: ${params.linkedRequestCount} request(s) reference this version.`
+    ) as Error & { statusCode?: number };
+    err.statusCode = 409;
+    throw err;
+  }
+  const cleanReason = params.reason.trim();
+  if (cleanReason.length < 5) {
+    const err = new Error('A clear audit reason (minimum 5 characters) is required to delete a draft.') as Error & {
+      statusCode?: number;
+    };
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let deleteMode: 'hard' | 'soft_retired' = 'hard';
+  const now = new Date().toISOString();
+
+  if (pool) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await applySessionActorGucs(client, params.actor);
+      await client.query(`DELETE FROM public.nbi_category_fields WHERE category_version_id = $1`, [ver.id]);
+      await client.query(`DELETE FROM public.nbi_category_rules WHERE category_version_id = $1`, [ver.id]);
+      await client.query(`DELETE FROM public.nbi_category_gates WHERE category_version_id = $1`, [ver.id]);
+      await client.query(`DELETE FROM public.nbi_category_approvals WHERE category_version_id = $1`, [ver.id]);
+      await client.query(`DELETE FROM public.nbi_category_mappings WHERE category_version_id = $1`, [ver.id]);
+      await client.query(`DELETE FROM public.nbi_category_versions WHERE id = $1 AND status = 'draft'`, [ver.id]);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      const msg = (err as Error)?.message ?? '';
+      if (msg.includes('Hard delete is prohibited')) {
+        // Fallback when DB trigger 0031 is active (0033 not yet applied): soft-retire with audit trail
+        deleteMode = 'soft_retired';
+        const fallbackClient = await pool.connect();
+        try {
+          await fallbackClient.query('BEGIN');
+          await applySessionActorGucs(fallbackClient, params.actor);
+          await fallbackClient.query(
+            `UPDATE public.nbi_category_versions
+                SET status = 'retired',
+                    rejection_reason = $1,
+                    retired_at = $2::timestamptz,
+                    updated_at = $2::timestamptz
+              WHERE id = $3 AND status = 'draft'`,
+            [`[DELETED_DRAFT] ${cleanReason}`, now, ver.id]
+          );
+          await fallbackClient.query('COMMIT');
+        } catch (fallbackErr) {
+          await fallbackClient.query('ROLLBACK').catch(() => {});
+          throw fallbackErr;
+        } finally {
+          fallbackClient.release();
+        }
+      } else {
+        throw err;
+      }
+    } finally {
+      client.release();
+    }
+  } else if (isPostgresOnlyMode()) {
+    throw new Error('PostgreSQL is required to delete a draft version.');
+  }
+
+  if (deleteMode === 'hard') {
+    snap.versions = snap.versions.filter((v) => v.id !== ver.id);
+  } else {
+    ver.status = 'retired';
+    ver.rejectionReason = `[DELETED_DRAFT] ${cleanReason}`;
+    ver.retiredAt = now;
+    ver.updatedAt = now;
+  }
+  commitCache(snap);
+  return { deletedVersionId: ver.id, categoryId: ver.categoryId, versionLabel: ver.versionLabel };
+}
+
+export async function deleteUnusedCustomCategory(
+  pool: Pool | null,
+  params: {
+    categoryId: string;
+    reason: string;
+    linkedRequestCount: number;
+    actor: { id: string; name: string; role: Role; practice?: string };
+  }
+): Promise<{ deletedCategoryId: string; code: string; name: string }> {
+  const snap = getNbiControlPlaneSnapshot();
+  const cat = snap.categories.find((c) => c.id === params.categoryId || c.code === params.categoryId);
+  if (!cat) {
+    const err = new Error('Category not found.') as Error & { statusCode?: number };
+    err.statusCode = 404;
+    throw err;
+  }
+  if (cat.isSystem) {
+    const err = new Error(
+      'Built-in system categories cannot be deleted. Change status to Archived instead.'
+    ) as Error & { statusCode?: number };
+    err.statusCode = 403;
+    throw err;
+  }
+  const hasPublishedOrRetired = snap.versions.some(
+    (v) =>
+      v.categoryId === cat.id &&
+      (v.status === 'published' ||
+        (v.status === 'retired' && !(v.rejectionReason ?? '').startsWith('[DELETED_DRAFT]')))
+  );
+  if (cat.activeVersionId || hasPublishedOrRetired) {
+    const err = new Error(
+      `Only unpublished draft categories can be deleted. "${cat.name}" has a published version — change its status to Archived instead.`
+    ) as Error & { statusCode?: number };
+    err.statusCode = 409;
+    throw err;
+  }
+  if (params.linkedRequestCount > 0) {
+    const err = new Error(
+      `Cannot delete "${cat.name}": ${params.linkedRequestCount} request(s) reference this category. Archive it instead to preserve retention history.`
+    ) as Error & { statusCode?: number };
+    err.statusCode = 409;
+    throw err;
+  }
+  const cleanReason = params.reason.trim();
+  if (cleanReason.length < 5) {
+    const err = new Error('A clear audit reason (minimum 5 characters) is required to delete a category.') as Error & {
+      statusCode?: number;
+    };
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const versionIds = snap.versions.filter((v) => v.categoryId === cat.id).map((v) => v.id);
+  let deleteMode: 'hard' | 'soft_archived' = 'hard';
+  const now = new Date().toISOString();
+
+  if (pool) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await applySessionActorGucs(client, params.actor);
+      for (const vid of versionIds) {
+        await client.query(`DELETE FROM public.nbi_category_fields WHERE category_version_id = $1`, [vid]);
+        await client.query(`DELETE FROM public.nbi_category_rules WHERE category_version_id = $1`, [vid]);
+        await client.query(`DELETE FROM public.nbi_category_gates WHERE category_version_id = $1`, [vid]);
+        await client.query(`DELETE FROM public.nbi_category_approvals WHERE category_version_id = $1`, [vid]);
+        await client.query(`DELETE FROM public.nbi_category_mappings WHERE category_version_id = $1`, [vid]);
+      }
+      await client.query(`DELETE FROM public.nbi_category_permissions WHERE category_id = $1`, [cat.id]);
+      await client.query(`UPDATE public.nbi_intake_categories SET active_version_id = NULL WHERE id = $1`, [cat.id]);
+      await client.query(`DELETE FROM public.nbi_category_versions WHERE category_id = $1`, [cat.id]);
+      await client.query(`DELETE FROM public.nbi_intake_categories WHERE id = $1 AND is_system = false`, [cat.id]);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      const msg = (err as Error)?.message ?? '';
+      if (msg.includes('Hard delete is prohibited')) {
+        // Fallback when DB trigger 0031 is active (0033 not yet applied): soft-archive category + retire its drafts
+        deleteMode = 'soft_archived';
+        const fallbackClient = await pool.connect();
+        try {
+          await fallbackClient.query('BEGIN');
+          await applySessionActorGucs(fallbackClient, params.actor);
+          await fallbackClient.query(
+            `UPDATE public.nbi_category_versions
+                SET status = 'retired',
+                    rejection_reason = $1,
+                    retired_at = $2::timestamptz,
+                    updated_at = $2::timestamptz
+              WHERE category_id = $3 AND status IN ('draft', 'pending_approval')`,
+            [`[DELETED_DRAFT] ${cleanReason}`, now, cat.id]
+          );
+          await fallbackClient.query(
+            `UPDATE public.nbi_intake_categories
+                SET status = 'archived',
+                    disabled_reason = $1,
+                    status_changed_by = $2,
+                    status_changed_at = $3::timestamptz,
+                    updated_by = $2,
+                    updated_at = $3::timestamptz
+              WHERE id = $4 AND is_system = false`,
+            [`[DELETED_UNUSED] ${cleanReason}`, params.actor.id, now, cat.id]
+          );
+          await fallbackClient.query('COMMIT');
+        } catch (fallbackErr) {
+          await fallbackClient.query('ROLLBACK').catch(() => {});
+          throw fallbackErr;
+        } finally {
+          fallbackClient.release();
+        }
+      } else {
+        throw err;
+      }
+    } finally {
+      client.release();
+    }
+  } else if (isPostgresOnlyMode()) {
+    throw new Error('PostgreSQL is required to delete a custom category.');
+  }
+
+  if (deleteMode === 'hard') {
+    snap.versions = snap.versions.filter((v) => v.categoryId !== cat.id);
+    snap.permissions = snap.permissions.filter((p) => p.categoryId !== cat.id);
+    snap.categories = snap.categories.filter((c) => c.id !== cat.id);
+  } else {
+    for (const v of snap.versions) {
+      if (v.categoryId === cat.id && (v.status === 'draft' || v.status === 'pending_approval')) {
+        v.status = 'retired';
+        v.rejectionReason = `[DELETED_DRAFT] ${cleanReason}`;
+        v.retiredAt = now;
+        v.updatedAt = now;
+      }
+    }
+    cat.status = 'archived';
+    cat.disabledReason = `[DELETED_UNUSED] ${cleanReason}`;
+    cat.statusChangedBy = params.actor.id;
+    cat.statusChangedAt = now;
+    cat.updatedAt = now;
+  }
+  commitCache(snap);
+  return { deletedCategoryId: cat.id, code: cat.code, name: cat.name };
 }
 
 export async function updateCategoryPermissions(

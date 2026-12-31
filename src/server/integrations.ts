@@ -381,13 +381,26 @@ export function mockThreeEPrefill(
       candidates: [],
     };
   }
-  const q = threeEPartyIdOrQuery.trim().toLowerCase();
-  const candidates = parties.filter(
-    (p) =>
-      p.threeEPartyId?.toLowerCase().includes(q) ||
-      p.nameEn.toLowerCase().includes(q) ||
-      (p.nameAr && p.nameAr.includes(threeEPartyIdOrQuery))
-  );
+  const raw = threeEPartyIdOrQuery.trim();
+  const q = raw.toLowerCase();
+  const candidates = parties
+    .filter(
+      (p) =>
+        p.nameEn.toLowerCase().includes(q) ||
+        (p.nameAr && p.nameAr.includes(raw)) ||
+        (p.aliases ?? []).some((a) => a.toLowerCase().includes(q)) ||
+        (p.tradingNames ?? []).some((t) => t.toLowerCase().includes(q)) ||
+        p.threeEPartyId?.toLowerCase().includes(q)
+    )
+    .sort((a, b) => {
+      const aStarts = a.nameEn.toLowerCase().startsWith(q) ? 0 : 1;
+      const bStarts = b.nameEn.toLowerCase().startsWith(q) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+      const aName = a.nameEn.toLowerCase().includes(q) ? 0 : 1;
+      const bName = b.nameEn.toLowerCase().includes(q) ? 0 : 1;
+      if (aName !== bName) return aName - bName;
+      return a.nameEn.localeCompare(b.nameEn);
+    });
   return { ok: true, candidates };
 }
 

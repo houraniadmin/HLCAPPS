@@ -12,10 +12,13 @@ import {
   canUserRolesInitiateCategory,
   createCustomCategory,
   createDraftVersionFromExisting,
+  deleteDraftVersion,
+  deleteUnusedCustomCategory,
   discoverExternalSystemColumns,
   findUnmappedRequiredColumns,
   getNbiControlPlaneSnapshot,
   getNbiControlPlaneStorageStatus,
+  isMakerCheckerRequired,
   rejectPendingVersion,
   submitVersionForApproval,
   syncExternalSystemColumns,
@@ -26,11 +29,20 @@ import {
 } from './nbiControlPlaneStore.ts';
 import { evaluateCategoryVersion } from './nbiRuleEngine.ts';
 import type { ExternalSystemColumn, NbiCategoryVersion } from '../types/nbiControlPlane.ts';
+import { loadLocalElite3EOfficesSnapshot } from './elite3eOfficeStore.ts';
+import { loadLocalElite3EPartnersSnapshot } from './elite3ePartnerStore.ts';
+import { loadLocalElite3EPracticesSnapshot } from './elite3ePracticeStore.ts';
 
 export interface NbiControlPlaneRouteDeps {
   state: {
     requests: IntakeRequest[];
     complianceSettings: ComplianceSettings;
+    users?: UserPersona[];
+    threeECatalog?: {
+      offices?: Array<{ officeCode?: string; officeName?: string }>;
+      practices?: Array<{ practiceCode?: string; practiceName?: string }>;
+      timekeepers?: Array<{ timekeeperId?: string; displayName?: string; name?: string; title?: string }>;
+    } | null;
   };
   getActiveUser: (req: Request) => UserPersona;
   recordAudit: (
@@ -186,6 +198,7 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
 
     const visibleCategories = snap.categories
       .filter((c) => {
+        if ((c.disabledReason ?? '').startsWith('[DELETED_UNUSED]')) return false;
         if (isAdmin) return true;
         return snap.permissions.some((p) => p.categoryId === c.id && roles.includes(p.role) && p.canView);
       })
@@ -212,6 +225,7 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
       ok: true,
       canManage: isAdmin,
       showArabicFields: state.complianceSettings?.showArabicFields !== false,
+      makerCheckerRequired: isMakerCheckerRequired(),
       categories: visibleCategories,
       updatedAt: snap.updatedAt,
       storageMode: storageStatus.storageMode,
@@ -239,7 +253,11 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     }
 
     const versions = snap.versions
-      .filter((v) => v.categoryId === cat.id)
+      .filter(
+        (v) =>
+          v.categoryId === cat.id &&
+          !(v.status === 'retired' && (v.rejectionReason ?? '').startsWith('[DELETED_DRAFT]'))
+      )
       .sort((a, b) => b.versionNumber - a.versionNumber);
     const permissions = snap.permissions.filter((p) => p.categoryId === cat.id);
     const inFlightCount = computeInFlightCounts(state.requests).get(cat.code) ?? 0;
@@ -248,6 +266,7 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
       ok: true,
       canManage: isControlPlaneAdmin(actor),
       showArabicFields: state.complianceSettings?.showArabicFields !== false,
+      makerCheckerRequired: isMakerCheckerRequired(),
       category: { ...cat, inFlightCount },
       versions,
       permissions,
@@ -269,11 +288,12 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     if (!isControlPlaneAdmin(actor)) {
       return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may create categories.' });
     }
-    const { code, name, description, icon } = (req.body ?? {}) as {
+    const { code, name, description, icon, cloneFromCategoryId } = (req.body ?? {}) as {
       code?: string;
       name?: string;
       description?: string;
       icon?: string;
+      cloneFromCategoryId?: string;
     };
     if (!code || !name || String(name).trim().length < 3) {
       return res.status(400).json({ error: 'Both category code and name (min 3 chars) are required.' });
@@ -284,14 +304,17 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
         name: String(name),
         description: description ? String(description) : undefined,
         icon: icon ? String(icon) : undefined,
+        cloneFromCategoryId: cloneFromCategoryId ? String(cloneFromCategoryId) : undefined,
         actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
       });
       await recordAudit(req, actor, {
-        action: 'NBI_CATEGORY_CREATED',
+        action: cloneFromCategoryId ? 'NBI_CATEGORY_CLONED' : 'NBI_CATEGORY_CREATED',
         objectType: 'NbiIntakeCategory',
         objectId: created.category.id,
         afterValue: `${created.category.code} (${created.category.name})`,
-        reason: 'Created custom intake category via NBI Control Plane',
+        reason: cloneFromCategoryId
+          ? `Cloned intake category from ${cloneFromCategoryId} via NBI Control Plane`
+          : 'Created custom intake category via NBI Control Plane',
       });
       res.status(201).json({ ok: true, ...created });
     } catch (err) {
@@ -329,6 +352,77 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
         reason: updated.disabledReason,
       });
       res.json({ ok: true, category: updated });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 6b. Delete an unpublished draft custom category (audit-logged; blocks system/published/used categories)
+  app.delete('/api/nbi-control-plane/categories/:id', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may delete categories.' });
+    }
+    const reason = String((req.body ?? {}).reason ?? req.query.reason ?? '').trim();
+    const snap = getNbiControlPlaneSnapshot();
+    const cat = snap.categories.find((c) => c.id === req.params.id || c.code === req.params.id);
+    if (!cat) {
+      return res.status(404).json({ error: 'Category not found.' });
+    }
+    const catVersionIds = new Set(snap.versions.filter((v) => v.categoryId === cat.id).map((v) => v.id));
+    const linkedRequestCount = state.requests.filter(
+      (r) =>
+        r.requestType === cat.code ||
+        r.categoryId === cat.id ||
+        (r.categoryVersionId && catVersionIds.has(r.categoryVersionId))
+    ).length;
+
+    try {
+      const deleted = await deleteUnusedCustomCategory(getActiveDbPool(), {
+        categoryId: cat.id,
+        reason,
+        linkedRequestCount,
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_CUSTOM_CATEGORY_DELETED',
+        objectType: 'NbiIntakeCategory',
+        objectId: deleted.deletedCategoryId,
+        beforeValue: `${deleted.code} (${deleted.name})`,
+        reason,
+      });
+      res.json({ ok: true, ...deleted });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 6c. Delete an unused draft version (audit-logged; never deletes published/retired/pending versions)
+  app.delete('/api/nbi-control-plane/versions/:versionId', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may delete draft versions.' });
+    }
+    const reason = String((req.body ?? {}).reason ?? req.query.reason ?? '').trim();
+    const linkedRequestCount = state.requests.filter(
+      (r) => r.categoryVersionId === req.params.versionId
+    ).length;
+
+    try {
+      const deleted = await deleteDraftVersion(getActiveDbPool(), {
+        versionId: req.params.versionId,
+        reason,
+        linkedRequestCount,
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_DRAFT_VERSION_DELETED',
+        objectType: 'NbiCategoryVersion',
+        objectId: deleted.deletedVersionId,
+        beforeValue: `${deleted.categoryId} ${deleted.versionLabel} (draft)`,
+        reason,
+      });
+      res.json({ ok: true, ...deleted });
     } catch (err) {
       res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
     }
@@ -434,7 +528,9 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
         objectType: 'NbiCategoryVersion',
         objectId: result.version.id,
         afterValue: `published (${result.category.code} ${result.version.versionLabel})`,
-        reason: 'Independent Maker-Checker approval granted',
+        reason: isMakerCheckerRequired()
+          ? 'Independent Maker-Checker approval granted'
+          : 'Single-admin publish (Maker-Checker currently disabled)',
       });
       res.json({ ok: true, ...result });
     } catch (err) {
@@ -611,6 +707,255 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     } catch (err) {
       res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
     }
+  });
+
+  // 13b. Non-walled live Elite 3E & platform reference datasets for dropdown fields
+  const STATIC_REFERENCE_DATASETS: Record<
+    string,
+    { label: string; source: string; suggestedFieldType: string; options: Array<{ value: string; label: string }> }
+  > = {
+    jurisdictions: {
+      label: 'Jurisdictions',
+      source: 'Platform Reference',
+      suggestedFieldType: 'select',
+      options: [
+        { value: 'DIFC', label: 'DIFC' },
+        { value: 'ADGM', label: 'ADGM' },
+        { value: 'onshore', label: 'UAE Onshore' },
+        { value: 'KSA', label: 'Saudi Arabia (KSA)' },
+        { value: 'Qatar', label: 'Qatar' },
+        { value: 'Bahrain', label: 'Bahrain' },
+        { value: 'Kuwait', label: 'Kuwait' },
+        { value: 'Oman', label: 'Oman' },
+        { value: 'UK', label: 'United Kingdom' },
+        { value: 'US', label: 'United States' },
+        { value: 'EU', label: 'European Union' },
+        { value: 'offshore', label: 'Offshore (BVI / Cayman)' },
+        { value: 'other', label: 'Other / Cross-Border' },
+      ],
+    },
+    client_types: {
+      label: 'Client Types',
+      source: 'Platform Reference',
+      suggestedFieldType: 'select',
+      options: [
+        { value: 'individual', label: 'Individual (Person)' },
+        { value: 'private_company', label: 'Private Company' },
+        { value: 'listed', label: 'Listed Entity' },
+        { value: 'trust_foundation_layered', label: 'Trust / Foundation / Layered' },
+        { value: 'government', label: 'Government Entity' },
+      ],
+    },
+    risk_bands: {
+      label: 'AML Risk Bands',
+      source: 'Compliance Policy',
+      suggestedFieldType: 'select',
+      options: [
+        { value: 'Low', label: 'Low' },
+        { value: 'Medium', label: 'Medium' },
+        { value: 'High', label: 'High' },
+      ],
+    },
+    currencies: {
+      label: 'Currencies',
+      source: 'Platform Reference',
+      suggestedFieldType: 'select',
+      options: [
+        { value: 'AED', label: 'AED — UAE Dirham' },
+        { value: 'USD', label: 'USD — US Dollar' },
+        { value: 'SAR', label: 'SAR — Saudi Riyal' },
+        { value: 'EUR', label: 'EUR — Euro' },
+        { value: 'GBP', label: 'GBP — British Pound' },
+        { value: 'QAR', label: 'QAR — Qatari Riyal' },
+        { value: 'BHD', label: 'BHD — Bahraini Dinar' },
+        { value: 'KWD', label: 'KWD — Kuwaiti Dinar' },
+        { value: 'OMR', label: 'OMR — Omani Rial' },
+      ],
+    },
+    fee_arrangements: {
+      label: 'Fee Arrangements',
+      source: 'Platform Reference',
+      suggestedFieldType: 'select',
+      options: [
+        { value: 'hourly', label: 'Hourly Billing' },
+        { value: 'fixed', label: 'Fixed Fee' },
+        { value: 'capped', label: 'Capped Fee' },
+        { value: 'retainer', label: 'Retainer' },
+        { value: 'blended', label: 'Blended Rate' },
+        { value: 'contingency_hybrid', label: 'Contingency / Hybrid' },
+        { value: 'pro_bono', label: 'Pro Bono' },
+      ],
+    },
+  };
+
+  function dedupeOptions(
+    items: Array<{ value: string; label: string }>,
+    sortByLabel = true
+  ): Array<{ value: string; label: string }> {
+    const seen = new Set<string>();
+    const out: Array<{ value: string; label: string }> = [];
+    for (const item of items) {
+      const value = String(item.value ?? '').trim();
+      const label = String(item.label ?? '').trim() || value;
+      if (!value) continue;
+      const key = value.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ value, label });
+    }
+    if (sortByLabel) {
+      out.sort((a, b) => a.label.localeCompare(b.label));
+    }
+    return out;
+  }
+
+  function resolveReferenceDataset(datasetKey: string): {
+    key: string;
+    label: string;
+    source: string;
+    suggestedFieldType: string;
+    options: Array<{ value: string; label: string }>;
+  } | null {
+    const key = datasetKey.trim().toLowerCase();
+    if (key === '3e_partners') {
+      const snap = loadLocalElite3EPartnersSnapshot();
+      const items: Array<{ value: string; label: string }> = [];
+      for (const p of snap.partners) {
+        if (p.isActive === false) continue;
+        const value = (p.timekeeperId || p.id || p.displayName || '').trim();
+        const label = p.displayName
+          ? p.officeCode
+            ? `${p.displayName} (${p.officeCode})`
+            : p.displayName
+          : value;
+        if (value) items.push({ value, label });
+      }
+      for (const tk of state.threeECatalog?.timekeepers ?? []) {
+        const value = (tk.timekeeperId || tk.displayName || tk.name || '').trim();
+        const label = (tk.displayName || tk.name || value).trim();
+        if (value) items.push({ value, label });
+      }
+      if (items.length === 0) {
+        for (const u of state.users ?? []) {
+          const roles = getUserRoles(u);
+          if (
+            roles.includes('responsible_partner') ||
+            roles.includes('management_committee') ||
+            roles.includes('general_counsel')
+          ) {
+            items.push({ value: u.id, label: u.office ? `${u.name} (${u.office})` : u.name });
+          }
+        }
+      }
+      return {
+        key: '3e_partners',
+        label: 'Responsible Partners (Elite 3E)',
+        source: 'Elite 3E API / Directory',
+        suggestedFieldType: 'partner_picker',
+        options: dedupeOptions(items, true),
+      };
+    }
+
+    if (key === '3e_offices') {
+      const snap = loadLocalElite3EOfficesSnapshot();
+      const items: Array<{ value: string; label: string }> = [];
+      for (const o of snap.offices) {
+        if (o.isActive === false) continue;
+        const value = (o.officeCode || o.officeName || '').trim();
+        const label = (o.officeName || o.officeCode || '').trim();
+        if (value) items.push({ value, label });
+      }
+      for (const o of state.threeECatalog?.offices ?? []) {
+        const value = (o.officeCode || o.officeName || '').trim();
+        const label = (o.officeName || o.officeCode || '').trim();
+        if (value) items.push({ value, label });
+      }
+      return {
+        key: '3e_offices',
+        label: 'Offices (Elite 3E)',
+        source: 'Elite 3E API',
+        suggestedFieldType: 'office_picker',
+        options: dedupeOptions(items, true),
+      };
+    }
+
+    if (key === '3e_practices') {
+      const snap = loadLocalElite3EPracticesSnapshot();
+      const items: Array<{ value: string; label: string }> = [];
+      for (const p of snap.practices) {
+        if (p.isActive === false) continue;
+        const value = (p.practiceCode || p.practiceName || '').trim();
+        const label = (p.practiceName || p.practiceCode || '').trim();
+        if (value) items.push({ value, label });
+      }
+      for (const p of state.threeECatalog?.practices ?? []) {
+        const value = (p.practiceCode || p.practiceName || '').trim();
+        const label = (p.practiceName || p.practiceCode || '').trim();
+        if (value) items.push({ value, label });
+      }
+      return {
+        key: '3e_practices',
+        label: 'Practice Groups (Elite 3E)',
+        source: 'Elite 3E API',
+        suggestedFieldType: 'practice_picker',
+        options: dedupeOptions(items, true),
+      };
+    }
+
+    const staticDef = STATIC_REFERENCE_DATASETS[key];
+    if (staticDef) {
+      return {
+        key,
+        label: staticDef.label,
+        source: staticDef.source,
+        suggestedFieldType: staticDef.suggestedFieldType,
+        options: staticDef.options,
+      };
+    }
+
+    return null;
+  }
+
+  const DATASET_KEYS = [
+    '3e_partners',
+    '3e_offices',
+    '3e_practices',
+    'jurisdictions',
+    'client_types',
+    'risk_bands',
+    'currencies',
+    'fee_arrangements',
+  ];
+
+  app.get('/api/nbi-control-plane/datasets', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!actor || actor.role === 'none') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const datasets = DATASET_KEYS.map((key) => {
+      const resolved = resolveReferenceDataset(key);
+      if (!resolved) return null;
+      return {
+        key: resolved.key,
+        label: resolved.label,
+        source: resolved.source,
+        suggestedFieldType: resolved.suggestedFieldType,
+        count: resolved.options.length,
+      };
+    }).filter((d): d is NonNullable<typeof d> => d !== null);
+    res.json({ ok: true, datasets });
+  });
+
+  app.get('/api/nbi-control-plane/datasets/:key/options', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!actor || actor.role === 'none') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const dataset = resolveReferenceDataset(String(req.params.key ?? ''));
+    if (!dataset) {
+      return res.status(404).json({ error: 'Dataset not found.' });
+    }
+    res.json({ ok: true, ...dataset });
   });
 
   // 14. External system columns registry & live sync

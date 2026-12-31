@@ -24,6 +24,7 @@ import {
 import {
   computeMissingMandatoryControlPlaneFields,
   ControlPlaneFieldsRenderer,
+  groupVersionFieldsBySection,
 } from './nbi-intake/ControlPlaneFieldsRenderer';
 import {
   DynamicGatePreviewRail,
@@ -190,6 +191,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
 
   // Step 3: Dynamic Form Fields & AML Inputs
   const [dynamicFields, setDynamicFields] = useState<Record<string, string | number | boolean>>({});
+  const [activeStep3Section, setActiveStep3Section] = useState<string | null>(null);
   const [serviceComplexity, setServiceComplexity] = useState<'outside_aml' | 'in_scope_routine' | 'in_scope_complex'>('in_scope_routine');
   const [fundsType, setFundsType] = useState<'fees_only_clear' | 'transaction_clear' | 'client_money_or_unclear'>('fees_only_clear');
   const [deliveryChannel, setDeliveryChannel] = useState<'met_verified' | 'remote_verified' | 'intermediary_no_direct'>('met_verified');
@@ -482,6 +484,25 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
       skipFieldKeys: coreIntakeSkipKeys,
     });
   }, [activeCategorySchema, dynamicValues, simulation, showArabicFields, coreIntakeSkipKeys]);
+
+  const step3SectionTabs = useMemo(() => {
+    if (!activeCategorySchema) return [];
+    const groups = groupVersionFieldsBySection(activeCategorySchema.version);
+    const visibleSet = simulation ? new Set(simulation.visibleFieldKeys) : null;
+    const defByKey = new Map(activeCategorySchema.fieldDefinitions.map((d) => [d.fieldKey, d]));
+    return groups
+      .map((g) => ({
+        sectionKey: g.sectionKey,
+        sectionTitle: g.sectionTitle,
+        count: g.fields.filter((f) => {
+          if (coreIntakeSkipKeys.has(f.fieldKey)) return false;
+          const def = defByKey.get(f.fieldKey);
+          if (def?.isArabicField && !showArabicFields) return false;
+          return visibleSet ? visibleSet.has(f.fieldKey) : f.isVisible;
+        }).length,
+      }))
+      .filter((g) => g.count > 0);
+  }, [activeCategorySchema, simulation, coreIntakeSkipKeys, showArabicFields]);
   const threeEPractices = useMemo(() => {
     const fallback = ['Corporate M&A', 'Disputes & Arbitration', 'Banking & Finance', 'Real Estate'];
     const synced = data.threeECatalog?.practices ?? [];
@@ -550,20 +571,33 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
   const quickLookupMatches = useMemo(() => {
     const q = matterLookupQuery.trim().toLowerCase();
     if (q.length < 2) return { matters: [], clients: [] };
-    const matters = (data.threeECatalog?.matters ?? [])
-      .filter((m) =>
-        `${m?.matterNumber ?? ''} ${m?.clientNumber ?? ''} ${m?.title ?? ''} ${m?.practiceCode ?? ''}`
-          .toLowerCase()
-          .includes(q)
-      )
-      .slice(0, 8);
+    const isExistingClientMode = requestType === 'new_matter_existing_client';
+    const matters = isExistingClientMode
+      ? []
+      : (data.threeECatalog?.matters ?? [])
+          .filter((m) =>
+            `${m?.matterNumber ?? ''} ${m?.clientNumber ?? ''} ${m?.title ?? ''} ${m?.practiceCode ?? ''}`
+              .toLowerCase()
+              .includes(q)
+          )
+          .slice(0, 8);
     const clients = (data.threeECatalog?.clients ?? [])
-      .filter((c) =>
-        `${c?.clientNumber ?? ''} ${c?.nameEn ?? ''} ${c?.nameAr ?? ''}`.toLowerCase().includes(q)
-      )
-      .slice(0, 8);
+      .filter((c) => {
+        const nameEn = (c?.nameEn ?? '').toLowerCase();
+        const nameAr = c?.nameAr ?? '';
+        if (isExistingClientMode) {
+          return nameEn.includes(q) || nameAr.includes(matterLookupQuery.trim());
+        }
+        return `${c?.clientNumber ?? ''} ${nameEn} ${nameAr}`.toLowerCase().includes(q);
+      })
+      .sort((a, b) => {
+        const aStarts = (a?.nameEn ?? '').toLowerCase().startsWith(q) ? 0 : 1;
+        const bStarts = (b?.nameEn ?? '').toLowerCase().startsWith(q) ? 0 : 1;
+        return aStarts - bStarts || (a?.nameEn ?? '').localeCompare(b?.nameEn ?? '');
+      })
+      .slice(0, 10);
     return { matters, clients };
-  }, [matterLookupQuery, data.threeECatalog?.matters, data.threeECatalog?.clients]);
+  }, [matterLookupQuery, requestType, data.threeECatalog?.matters, data.threeECatalog?.clients]);
 
   const visibleDynamicSections = useMemo(() => {
     return (activeForm?.sections ?? []).filter((sec) =>
@@ -674,7 +708,12 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
     if (!title) setTitle(m.title || `Matter ${m.matterNumber}`);
   }
 
-  async function handleThreeEPrefill() {
+  async function handleThreeEPrefill(queryOverride?: string) {
+    const effectiveQuery = (queryOverride ?? threeEQuery).trim();
+    if (effectiveQuery.length < 2) {
+      setError('Enter at least 2 characters of the client name to fetch data.');
+      return;
+    }
     setError(null);
     setPrefillLiveSource(false);
     setPrefillWarning(null);
@@ -687,7 +726,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
         liveSource?: boolean;
         liveLookupWarning?: string;
       }>(
-        `/api/3e/prefill?q=${encodeURIComponent(threeEQuery)}`,
+        `/api/3e/prefill?q=${encodeURIComponent(effectiveQuery)}`,
         data.activeUser.id
       );
       if (!res.ok) {
@@ -1190,27 +1229,56 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                 </div>
               )}
 
-              {(data.threeECatalog?.clients?.length || data.threeECatalog?.matters?.length) ? (
+              {(requestType === 'new_matter_existing_client' || data.threeECatalog?.clients?.length || data.threeECatalog?.matters?.length) ? (
                 <div className="p-3 bg-slate-50/80 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Link Existing Elite 3E Client or Matter (auto-fills Client, Office, Practice &amp; Partner)
+                      {requestType === 'new_matter_existing_client'
+                        ? 'Search Existing Client by Name (auto-fills Client, Office, Practice & Partner)'
+                        : 'Link Existing Elite 3E Client or Matter (auto-fills Client, Office, Practice & Partner)'}
                     </label>
-                    {(threeEClientNumber || threeEMatterNumber) && (
-                      <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400">
-                        {threeEClientNumber ? `Client #${threeEClientNumber}` : ''}
-                        {threeEClientNumber && threeEMatterNumber ? ' · ' : ''}
-                        {threeEMatterNumber ? `Matter #${threeEMatterNumber}` : ''}
+                    {(clientNameEn || threeEClientNumber || threeEMatterNumber) && (
+                      <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        {clientNameEn ? `${clientNameEn}` : ''}
+                        {clientNameEn && threeEClientNumber ? ' · ' : ''}
+                        {threeEClientNumber ? <span className="font-mono">#{threeEClientNumber}</span> : null}
+                        {threeEMatterNumber ? <span className="font-mono"> · Matter #{threeEMatterNumber}</span> : null}
                       </span>
                     )}
                   </div>
-                  <input
-                    type="text"
-                    value={matterLookupQuery}
-                    onChange={(e) => setMatterLookupQuery(e.target.value)}
-                    placeholder="Search synced 3E Client #, Client Name, or Matter #..."
-                    className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md"
-                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={matterLookupQuery}
+                      onChange={(e) => setMatterLookupQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && matterLookupQuery.trim().length >= 2) {
+                          e.preventDefault();
+                          setThreeEQuery(matterLookupQuery.trim());
+                          void handleThreeEPrefill(matterLookupQuery.trim());
+                        }
+                      }}
+                      placeholder={
+                        requestType === 'new_matter_existing_client'
+                          ? 'Type client name to search & fetch data...'
+                          : 'Search Client Name, Client #, or Matter #...'
+                      }
+                      className="flex-1 min-w-[220px] px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md"
+                    />
+                    <button
+                      type="button"
+                      disabled={matterLookupQuery.trim().length < 2}
+                      onClick={() => {
+                        const q = matterLookupQuery.trim();
+                        setThreeEQuery(q);
+                        void handleThreeEPrefill(q);
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] disabled:opacity-50 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                      <span>Fetch by Name</span>
+                    </button>
+                  </div>
                   {(quickLookupMatches.matters.length > 0 || quickLookupMatches.clients.length > 0) && (
                     <div className="flex flex-wrap gap-1.5 pt-1">
                       {quickLookupMatches.clients.map((c) => (
@@ -1223,12 +1291,14 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                             if (c.nameAr) setClientNameAr(c.nameAr);
                             if (!title) setTitle(`${c.nameEn} - ${practice} Mandate`);
                             setMatterLookupQuery('');
+                            setPrefillResults([]);
                           }}
                           className="px-2.5 py-1 text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded hover:border-[#1E3A5F]"
                         >
-                          <span className="font-mono text-[#1E3A5F] dark:text-sky-400">Cli {c.clientNumber}</span>
-                          <span className="mx-1 text-slate-400">·</span>
-                          <span>{c.nameEn}</span>
+                          <span className="font-medium text-slate-900 dark:text-slate-100">{c.nameEn}</span>
+                          {c.clientNumber && (
+                            <span className="ml-1.5 font-mono text-[10px] text-slate-500">#{c.clientNumber}</span>
+                          )}
                         </button>
                       ))}
                       {quickLookupMatches.matters.map((m) => (
@@ -1246,6 +1316,32 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                           <span>{m.title}</span>
                         </button>
                       ))}
+                    </div>
+                  )}
+                  {prefillResults.length > 0 && (
+                    <div className="pt-1 space-y-1.5">
+                      <div className="text-[11px] text-slate-500">
+                        Matches fetched by client name ({prefillLiveSource ? 'Live 3E + Directory' : 'Directory / Synced Catalog'}):
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {prefillResults.map((p) => (
+                          <button
+                            key={`s1-${p.id}`}
+                            type="button"
+                            onClick={() => {
+                              applyPrefillParty(p);
+                              if (!title) setTitle(`${p.nameEn} - ${practice} Mandate`);
+                              setMatterLookupQuery('');
+                            }}
+                            className="px-2.5 py-1 text-[11px] bg-white dark:bg-slate-900 border border-[#1E3A5F]/40 dark:border-sky-700 rounded hover:border-[#1E3A5F]"
+                          >
+                            <span className="font-medium text-slate-900 dark:text-slate-100">{p.nameEn}</span>
+                            {p.threeEPartyId && (
+                              <span className="ml-1.5 font-mono text-[10px] text-slate-500">#{p.threeEPartyId}</span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1377,16 +1473,26 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                     type="text"
                     value={threeEQuery}
                     onChange={(e) => setThreeEQuery(e.target.value)}
-                    placeholder="Lookup 3E Party ID or Name..."
-                    className="px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md w-52"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && threeEQuery.trim().length >= 2) {
+                        e.preventDefault();
+                        void handleThreeEPrefill();
+                      }
+                    }}
+                    placeholder={
+                      requestType === 'new_matter_existing_client'
+                        ? 'Search Client Name...'
+                        : 'Lookup Client Name...'
+                    }
+                    className="px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md w-56"
                   />
                   <button
                     type="button"
-                    onClick={handleThreeEPrefill}
+                    onClick={() => void handleThreeEPrefill()}
                     className="px-3 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1"
                   >
                     <Search className="w-3.5 h-3.5" />
-                    <span>3E Prefill</span>
+                    <span>{requestType === 'new_matter_existing_client' ? 'Fetch Client' : '3E Prefill'}</span>
                   </button>
                 </div>
               </div>
@@ -1746,6 +1852,35 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                       {simulation ? ` · ${simulation.visibleFieldKeys.length} visible` : ''}
                     </span>
                   </div>
+                  {step3SectionTabs.length > 1 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pb-1 border-b border-slate-200 dark:border-slate-800 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setActiveStep3Section(null)}
+                        className={`px-2.5 py-1 rounded-md transition-colors ${
+                          activeStep3Section === null
+                            ? 'bg-[#1E3A5F] text-white font-medium'
+                            : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        All Sections ({step3SectionTabs.length})
+                      </button>
+                      {step3SectionTabs.map((sec, idx) => (
+                        <button
+                          key={sec.sectionKey}
+                          type="button"
+                          onClick={() => setActiveStep3Section(sec.sectionKey)}
+                          className={`px-2.5 py-1 rounded-md transition-colors ${
+                            activeStep3Section === sec.sectionKey
+                              ? 'bg-[#1E3A5F] text-white font-medium'
+                              : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {idx + 1}. {sec.sectionTitle} ({sec.count})
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <ControlPlaneFieldsRenderer
                     version={activeCategorySchema.version}
                     fieldDefinitions={activeCategorySchema.fieldDefinitions}
@@ -1755,6 +1890,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                     showArabicFields={showArabicFields}
                     proposedUpdates={proposedFieldUpdates}
                     onChangeProposed={updateProposedField}
+                    activeSectionKey={activeStep3Section}
                     skipFieldKeys={coreIntakeSkipKeys}
                     catalogContext={{
                       partners: partners.map((p) => ({ id: p.id, name: p.name })),

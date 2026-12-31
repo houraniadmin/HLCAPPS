@@ -7,6 +7,7 @@ import type {
   NbiFieldDefinition,
 } from '../../types/nbiControlPlane';
 import {
+  type ControlPlaneCatalogContext,
   ControlPlaneFieldsRenderer,
   groupVersionFieldsBySection,
 } from '../nbi-intake/ControlPlaneFieldsRenderer';
@@ -18,6 +19,7 @@ interface DraftIntakePreviewModalProps {
   draft: NbiCategoryVersion;
   fieldDefinitions: NbiFieldDefinition[];
   initialShowArabic: boolean;
+  catalogContext?: ControlPlaneCatalogContext;
   onClose: () => void;
 }
 
@@ -28,6 +30,7 @@ export function DraftIntakePreviewModal({
   draft,
   fieldDefinitions,
   initialShowArabic,
+  catalogContext,
   onClose,
 }: DraftIntakePreviewModalProps) {
   const [clientType, setClientType] = useState('individual');
@@ -311,6 +314,7 @@ export function DraftIntakePreviewModal({
             showArabicFields={showArabic}
             adminHints={adminHints}
             activeSectionKey={activeSectionKey}
+            catalogContext={catalogContext}
           />
 
           {evaluation && evaluation.evaluatedRulesLog.length > 0 && (

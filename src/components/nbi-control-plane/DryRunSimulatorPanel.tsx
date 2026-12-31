@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { AlertTriangle, CheckCircle2, Play, ShieldAlert } from 'lucide-react';
 import { apiRequest } from '../../lib/api';
-import type { NbiEvaluationResult } from '../../types/nbiControlPlane';
+import type { NbiCategoryVersion, NbiEvaluationResult } from '../../types/nbiControlPlane';
 import type { SimulateVersionResponse } from './types';
 
 interface DryRunSimulatorPanelProps {
@@ -9,13 +9,92 @@ interface DryRunSimulatorPanelProps {
   versionId: string;
   versionLabel: string;
   categoryCode: string;
+  /** When provided, evaluates the live in-memory draft (including unsaved edits) via /simulate-draft. */
+  draftVersion?: NbiCategoryVersion;
+  hasStagedChanges?: boolean;
 }
+
+interface SimulatorPreset {
+  id: string;
+  label: string;
+  values: {
+    clientType: string;
+    jurisdiction: string;
+    riskBand: 'Low' | 'Medium' | 'High';
+    urgencyFlag: boolean;
+    escrowFlag: boolean;
+    kycExpired: boolean;
+    trustBalance: string;
+    openAlert: boolean;
+  };
+}
+
+const PRESETS: SimulatorPreset[] = [
+  {
+    id: 'ind_difc_low',
+    label: 'Individual · DIFC · Low',
+    values: {
+      clientType: 'individual',
+      jurisdiction: 'DIFC',
+      riskBand: 'Low',
+      urgencyFlag: false,
+      escrowFlag: false,
+      kycExpired: false,
+      trustBalance: '0',
+      openAlert: false,
+    },
+  },
+  {
+    id: 'corp_high_edd',
+    label: 'Company · High Risk / EDD',
+    values: {
+      clientType: 'private_company',
+      jurisdiction: 'onshore',
+      riskBand: 'High',
+      urgencyFlag: false,
+      escrowFlag: true,
+      kycExpired: false,
+      trustBalance: '0',
+      openAlert: false,
+    },
+  },
+  {
+    id: 'urgent_opening',
+    label: 'Urgent Opening',
+    values: {
+      clientType: 'private_company',
+      jurisdiction: 'ADGM',
+      riskBand: 'Medium',
+      urgencyFlag: true,
+      escrowFlag: false,
+      kycExpired: false,
+      trustBalance: '0',
+      openAlert: false,
+    },
+  },
+  {
+    id: 'expired_kyc_alert',
+    label: 'Expired KYC + Alert',
+    values: {
+      clientType: 'trust_foundation_layered',
+      jurisdiction: 'other',
+      riskBand: 'High',
+      urgencyFlag: false,
+      escrowFlag: false,
+      kycExpired: true,
+      trustBalance: '250000',
+      openAlert: true,
+    },
+  },
+];
 
 export function DryRunSimulatorPanel({
   userId,
   versionId,
   versionLabel,
   categoryCode,
+  draftVersion,
+  hasStagedChanges = false,
 }: DryRunSimulatorPanelProps) {
   const [clientType, setClientType] = useState('private_company');
   const [jurisdiction, setJurisdiction] = useState('onshore');
@@ -31,44 +110,79 @@ export function DryRunSimulatorPanel({
   const [trustBalance, setTrustBalance] = useState('0');
   const [openAlert, setOpenAlert] = useState(false);
 
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<NbiEvaluationResult | null>(null);
 
-  async function runSimulation() {
+  async function executeSimulation(overrides?: Partial<{
+    clientType: string;
+    jurisdiction: string;
+    riskBand: 'Low' | 'Medium' | 'High';
+    urgencyFlag: boolean;
+    escrowFlag: boolean;
+    kycExpired: boolean;
+    trustBalance: string;
+    openAlert: boolean;
+  }>) {
     setBusy(true);
     setError(null);
+    const cType = overrides?.clientType ?? clientType;
+    const jur = overrides?.jurisdiction ?? jurisdiction;
+    const rBand = overrides?.riskBand ?? riskBand;
+    const urgent = overrides?.urgencyFlag ?? urgencyFlag;
+    const escrow = overrides?.escrowFlag ?? escrowFlag;
+    const expired = overrides?.kycExpired ?? kycExpired;
+    const trust = Number(overrides?.trustBalance ?? trustBalance) || 0;
+    const alert = overrides?.openAlert ?? openAlert;
+
+    const payloadBody = {
+      form: {
+        client_type: cType,
+        jurisdiction: jur,
+        urgency_flag: urgent,
+        is_urgent: urgent,
+        handles_escrow_or_client_funds: escrow,
+        new_party_role: newPartyRole,
+        change_type: changeType,
+        kyc_review_cycle: kycCycle,
+        existing_matter_number: 'M-2026-1001',
+        trust_balance_aed: trust,
+        legal_hold_active: legalHoldActive,
+        request_type: categoryCode,
+      },
+      threeE: {
+        riskBand: rBand,
+        kycExpired: expired,
+        trustBalance: trust,
+      },
+      context: {
+        riskBand: rBand,
+        hasOpenMonitoringAlert: alert,
+      },
+    };
+
     try {
-      const res = await apiRequest<SimulateVersionResponse>(
-        `/api/nbi-control-plane/versions/${encodeURIComponent(versionId)}/simulate`,
-        userId,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            form: {
-              client_type: clientType,
-              jurisdiction,
-              urgency_flag: urgencyFlag,
-              handles_escrow_or_client_funds: escrowFlag,
-              new_party_role: newPartyRole,
-              change_type: changeType,
-              kyc_review_cycle: kycCycle,
-              existing_matter_number: 'M-2026-1001',
-              trust_balance_aed: Number(trustBalance) || 0,
-              legal_hold_active: legalHoldActive,
-            },
-            threeE: {
-              riskBand,
-              kycExpired,
-              trustBalance: Number(trustBalance) || 0,
-            },
-            context: {
-              riskBand,
-              hasOpenMonitoringAlert: openAlert,
-            },
-          }),
-        }
-      );
+      const res = draftVersion
+        ? await apiRequest<{ ok: boolean; evaluation: NbiEvaluationResult }>(
+            '/api/nbi-control-plane/simulate-draft',
+            userId,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                version: draftVersion,
+                ...payloadBody,
+              }),
+            }
+          )
+        : await apiRequest<SimulateVersionResponse>(
+            `/api/nbi-control-plane/versions/${encodeURIComponent(versionId)}/simulate`,
+            userId,
+            {
+              method: 'POST',
+              body: JSON.stringify(payloadBody),
+            }
+          );
       setResult(res.evaluation);
     } catch (err) {
       setError((err as Error).message);
@@ -77,21 +191,49 @@ export function DryRunSimulatorPanel({
     }
   }
 
+  function applyPreset(preset: SimulatorPreset) {
+    setActivePresetId(preset.id);
+    setClientType(preset.values.clientType);
+    setJurisdiction(preset.values.jurisdiction);
+    setRiskBand(preset.values.riskBand);
+    setUrgencyFlag(preset.values.urgencyFlag);
+    setEscrowFlag(preset.values.escrowFlag);
+    setKycExpired(preset.values.kycExpired);
+    setTrustBalance(preset.values.trustBalance);
+    setOpenAlert(preset.values.openAlert);
+    void executeSimulation(preset.values);
+  }
+
   return (
     <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Dry-Run Rule Simulator
-          </h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Dry-Run Rule Simulator
+            </h3>
+            <span
+              className={`text-[11px] font-medium px-2 py-0.5 rounded border ${
+                draftVersion && hasStagedChanges
+                  ? 'border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-sky-800 dark:text-sky-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {draftVersion && hasStagedChanges
+                ? 'Testing unsaved edits'
+                : `Testing ${versionLabel}`}
+            </span>
+          </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            Test {versionLabel} against sample intake inputs and Elite 3E client flags without creating a request.
+            {draftVersion
+              ? 'Evaluates your live staged edits instantly without saving or creating a request.'
+              : `Test ${versionLabel} against sample intake inputs and Elite 3E client flags without creating a request.`}
           </p>
         </div>
         <button
           type="button"
           disabled={busy}
-          onClick={runSimulation}
+          onClick={() => void executeSimulation()}
           className="px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] disabled:opacity-50 flex items-center gap-1.5 whitespace-nowrap shrink-0"
         >
           <Play className="w-3.5 h-3.5" />
@@ -99,12 +241,35 @@ export function DryRunSimulatorPanel({
         </button>
       </div>
 
+      {/* One-click scenario presets */}
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <span className="text-[11px] font-medium text-slate-500">Quick scenarios:</span>
+        {PRESETS.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            disabled={busy}
+            onClick={() => applyPreset(preset)}
+            className={`px-2.5 py-1 text-[11px] rounded border transition-colors whitespace-nowrap ${
+              activePresetId === preset.id
+                ? 'border-[#1E3A5F] bg-[#1E3A5F]/10 text-[#1E3A5F] dark:border-sky-500 dark:bg-sky-950/40 dark:text-sky-300 font-medium'
+                : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            {preset.label}
+          </button>
+        ))}
+      </div>
+
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs pt-2 border-t border-slate-200 dark:border-slate-800">
         <label className="space-y-1">
           <span className="text-slate-500 font-medium">3E Risk Band</span>
           <select
             value={riskBand}
-            onChange={(e) => setRiskBand(e.target.value as 'Low' | 'Medium' | 'High')}
+            onChange={(e) => {
+              setActivePresetId(null);
+              setRiskBand(e.target.value as 'Low' | 'Medium' | 'High');
+            }}
             className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
           >
             <option value="Low">Low</option>
@@ -116,7 +281,10 @@ export function DryRunSimulatorPanel({
           <span className="text-slate-500 font-medium">Client Type</span>
           <select
             value={clientType}
-            onChange={(e) => setClientType(e.target.value)}
+            onChange={(e) => {
+              setActivePresetId(null);
+              setClientType(e.target.value);
+            }}
             className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
           >
             <option value="individual">Individual</option>
@@ -130,7 +298,10 @@ export function DryRunSimulatorPanel({
           <span className="text-slate-500 font-medium">Jurisdiction</span>
           <select
             value={jurisdiction}
-            onChange={(e) => setJurisdiction(e.target.value)}
+            onChange={(e) => {
+              setActivePresetId(null);
+              setJurisdiction(e.target.value);
+            }}
             className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
           >
             <option value="onshore">UAE Onshore</option>
@@ -146,7 +317,10 @@ export function DryRunSimulatorPanel({
             type="number"
             min={0}
             value={trustBalance}
-            onChange={(e) => setTrustBalance(e.target.value)}
+            onChange={(e) => {
+              setActivePresetId(null);
+              setTrustBalance(e.target.value);
+            }}
             className="w-full px-2.5 py-1.5 font-mono tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
           />
         </label>
@@ -200,24 +374,56 @@ export function DryRunSimulatorPanel({
 
       <div className="flex flex-wrap gap-5 text-xs text-slate-700 dark:text-slate-300">
         <label className="flex items-center gap-2 cursor-pointer">
-          <input type="checkbox" checked={urgencyFlag} onChange={(e) => setUrgencyFlag(e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={urgencyFlag}
+            onChange={(e) => {
+              setActivePresetId(null);
+              setUrgencyFlag(e.target.checked);
+            }}
+          />
           <span>Urgent opening</span>
         </label>
         <label className="flex items-center gap-2 cursor-pointer">
-          <input type="checkbox" checked={escrowFlag} onChange={(e) => setEscrowFlag(e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={escrowFlag}
+            onChange={(e) => {
+              setActivePresetId(null);
+              setEscrowFlag(e.target.checked);
+            }}
+          />
           <span>Handles escrow / client funds</span>
         </label>
         <label className="flex items-center gap-2 cursor-pointer">
-          <input type="checkbox" checked={kycExpired} onChange={(e) => setKycExpired(e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={kycExpired}
+            onChange={(e) => {
+              setActivePresetId(null);
+              setKycExpired(e.target.checked);
+            }}
+          />
           <span>3E KYC expired</span>
         </label>
         <label className="flex items-center gap-2 cursor-pointer">
-          <input type="checkbox" checked={openAlert} onChange={(e) => setOpenAlert(e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={openAlert}
+            onChange={(e) => {
+              setActivePresetId(null);
+              setOpenAlert(e.target.checked);
+            }}
+          />
           <span>Open monitoring alert</span>
         </label>
         {categoryCode === 'matter_closure' && (
           <label className="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={legalHoldActive} onChange={(e) => setLegalHoldActive(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={legalHoldActive}
+              onChange={(e) => setLegalHoldActive(e.target.checked)}
+            />
             <span>Legal Hold active</span>
           </label>
         )}

@@ -22,6 +22,7 @@ export interface CategoriesListResponse {
   ok: boolean;
   canManage: boolean;
   showArabicFields: boolean;
+  makerCheckerRequired?: boolean;
   categories: CategorySummaryItem[];
   updatedAt: string;
   storageMode?: 'postgres' | 'local_preview';
@@ -33,6 +34,7 @@ export interface CategoryDetailResponse {
   ok: boolean;
   canManage: boolean;
   showArabicFields: boolean;
+  makerCheckerRequired?: boolean;
   category: NbiIntakeCategory & { inFlightCount: number };
   versions: NbiCategoryVersion[];
   permissions: NbiCategoryPermission[];
@@ -71,10 +73,10 @@ export const ROLE_DISPLAY_LABELS: Record<string, string> = {
   fee_earner: 'Fee Earner',
   executive_assistant: 'Executive Assistant',
   responsible_partner: 'Responsible Partner',
-  conflicts_analyst: 'Conflicts Analyst',
-  conflicts_counsel: 'Conflicts Counsel',
-  kyc_analyst: 'KYC Analyst',
-  compliance_mlro: 'Compliance / MLRO',
+  conflicts_analyst: 'Compliance (Conflicts Analyst)',
+  conflicts_counsel: 'Compliance (Conflicts Counsel)',
+  kyc_analyst: 'Compliance (KYC Analyst)',
+  compliance_mlro: 'Compliance / MLRO (STR Isolated)',
   finance: 'Finance',
   general_counsel: 'General Counsel',
   management_committee: 'Management Committee',

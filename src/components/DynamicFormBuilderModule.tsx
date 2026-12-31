@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowRight,
   CheckCircle2,
   Clock,
   Eye,
@@ -31,8 +32,8 @@ import type {
 import { CategoryRegistryDashboard } from './nbi-control-plane/CategoryRegistryDashboard';
 import { ControlPlaneEditorTabs, type EditorTabId } from './nbi-control-plane/ControlPlaneEditorTabs';
 import { DraftIntakePreviewModal } from './nbi-control-plane/DraftIntakePreviewModal';
-import { DryRunSimulatorPanel } from './nbi-control-plane/DryRunSimulatorPanel';
 import { Elite3EFieldBrowserModal } from './nbi-control-plane/Elite3EFieldBrowserModal';
+import { computeReadinessSummary, TestAndPublishTab } from './nbi-control-plane/TestAndPublishTab';
 import {
   formatCategoryStatusLabel,
   formatVersionStatusLabel,
@@ -67,12 +68,13 @@ const ALL_JURISDICTIONS: Array<[Jurisdiction, string]> = [
 ];
 
 const EDITOR_TABS: Array<[EditorTabId, string]> = [
-  ['fields', 'Data Structure & Fields'],
-  ['rules', 'Conditions & Rules'],
-  ['gates', 'Workflow Gates & SLAs'],
-  ['approvals', 'Approvals & Governance'],
-  ['mappings', 'Integration Column Mapper'],
-  ['permissions', 'Access & Role Controls'],
+  ['fields', '1. Fields'],
+  ['rules', '2. Rules'],
+  ['gates', '3. Gates'],
+  ['approvals', '4. Approvals'],
+  ['mappings', '5. 3E Mapping'],
+  ['permissions', '6. Roles'],
+  ['test', '7. Test & Publish'],
 ];
 
 export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilderModuleProps) {
@@ -83,6 +85,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
   const [categories, setCategories] = useState<CategorySummaryItem[]>([]);
   const [cpCanManage, setCpCanManage] = useState(false);
   const [cpShowArabic, setCpShowArabic] = useState(true);
+  const [cpMakerCheckerRequired, setCpMakerCheckerRequired] = useState(false);
   const [cpLoading, setCpLoading] = useState(false);
   const [cpStorageMode, setCpStorageMode] = useState<'postgres' | 'local_preview' | null>(null);
   const [cpMigrationFile, setCpMigrationFile] = useState<string>('0031_nbi_control_plane.sql');
@@ -101,6 +104,8 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
   const [cpBusy, setCpBusy] = useState(false);
   const [showRejectModal, setShowRejectModal] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
+  const [showDeleteDraftModal, setShowDeleteDraftModal] = useState(false);
+  const [deleteDraftReason, setDeleteDraftReason] = useState('');
   const [show3EBrowser, setShow3EBrowser] = useState(false);
   const [showDraftPreview, setShowDraftPreview] = useState(false);
 
@@ -114,6 +119,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
       setCategories(res.categories);
       setCpCanManage(res.canManage);
       setCpShowArabic(res.showArabicFields);
+      setCpMakerCheckerRequired(Boolean(res.makerCheckerRequired));
       setCpStorageMode(res.storageMode ?? 'local_preview');
       if (res.migrationFile) setCpMigrationFile(res.migrationFile);
     } catch (err) {
@@ -136,6 +142,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
         setDetail(res);
         setCpCanManage(res.canManage);
         setCpShowArabic(res.showArabicFields);
+        setCpMakerCheckerRequired(Boolean(res.makerCheckerRequired));
         setPermCopy(structuredClone(res.permissions));
 
         const chosen =
@@ -223,6 +230,135 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
       .catch(() => setUnmappedCols([]));
   }
 
+  async function saveStagedVersion(mode: 'save' | 'submit' | 'publish') {
+    if (!detail || !draftCopy) return;
+    setCpBusy(true);
+    setFeedback(null);
+    try {
+      const wasPublishedOrHistorical = draftCopy.status !== 'draft';
+      const sourceLabel = draftCopy.versionLabel;
+      let targetVersionId = draftCopy.id;
+      let targetLabel = draftCopy.versionLabel;
+
+      if (wasPublishedOrHistorical) {
+        const openPending = detail.versions.find((v) => v.status === 'pending_approval');
+        if (openPending) {
+          setFeedback({
+            type: 'error',
+            msg: `Version ${openPending.versionLabel} is currently pending approval. Review or return it to draft before saving new edits.`,
+          });
+          return;
+        }
+        const openDraft = detail.versions.find((v) => v.status === 'draft');
+        if (openDraft && openDraft.id !== draftCopy.id) {
+          setFeedback({
+            type: 'error',
+            msg: `Draft ${openDraft.versionLabel} is already open for this category. Switch to ${openDraft.versionLabel} to continue editing or submit it first.`,
+          });
+          return;
+        }
+
+        const cloned = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
+          `/api/nbi-control-plane/categories/${encodeURIComponent(detail.category.id)}/versions/draft`,
+          data.activeUser.id,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              sourceVersionId: draftCopy.id,
+              notes:
+                draftCopy.notes && draftCopy.notes !== detail.versions.find((v) => v.id === draftCopy.id)?.notes
+                  ? draftCopy.notes
+                  : `Draft created from ${draftCopy.versionLabel}`,
+            }),
+          }
+        );
+        targetVersionId = cloned.version.id;
+        targetLabel = cloned.version.versionLabel;
+      }
+
+      const payloadFields = wasPublishedOrHistorical
+        ? draftCopy.fields.map((f) => ({ ...f, id: '', categoryVersionId: targetVersionId }))
+        : draftCopy.fields;
+      const payloadRules = wasPublishedOrHistorical
+        ? draftCopy.rules.map((r) => ({ ...r, id: '', categoryVersionId: targetVersionId }))
+        : draftCopy.rules;
+      const payloadGates = wasPublishedOrHistorical
+        ? draftCopy.gates.map((g) => ({ ...g, id: '', categoryVersionId: targetVersionId }))
+        : draftCopy.gates;
+      const payloadApprovals = wasPublishedOrHistorical
+        ? draftCopy.approvals.map((a) => ({ ...a, id: '', categoryVersionId: targetVersionId }))
+        : draftCopy.approvals;
+      const payloadMappings = wasPublishedOrHistorical
+        ? draftCopy.mappings.map((m) => ({ ...m, id: '', categoryVersionId: targetVersionId }))
+        : draftCopy.mappings;
+
+      const saved = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
+        `/api/nbi-control-plane/versions/${encodeURIComponent(targetVersionId)}`,
+        data.activeUser.id,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            notes: draftCopy.notes,
+            fields: payloadFields,
+            rules: payloadRules,
+            gates: payloadGates,
+            approvals: payloadApprovals,
+            mappings: payloadMappings,
+          }),
+        }
+      );
+
+      if (mode === 'publish') {
+        const submitted = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
+          `/api/nbi-control-plane/versions/${encodeURIComponent(saved.version.id)}/submit`,
+          data.activeUser.id,
+          { method: 'POST' }
+        );
+        const published = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
+          `/api/nbi-control-plane/versions/${encodeURIComponent(submitted.version.id)}/approve-publish`,
+          data.activeUser.id,
+          { method: 'POST' }
+        );
+        setDraftCopy(structuredClone(published.version));
+        await loadCategoryDetail(published.version.categoryId, published.version.id);
+        setFeedback({
+          type: 'success',
+          msg: wasPublishedOrHistorical
+            ? `Published new version ${published.version.versionLabel}. Previous version ${sourceLabel} is retired for new requests while in-flight requests remain pinned.`
+            : `Published ${published.version.versionLabel}. New requests immediately use this version.`,
+        });
+        onRefresh();
+      } else if (mode === 'submit') {
+        const submitted = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
+          `/api/nbi-control-plane/versions/${encodeURIComponent(saved.version.id)}/submit`,
+          data.activeUser.id,
+          { method: 'POST' }
+        );
+        setDraftCopy(structuredClone(submitted.version));
+        await loadCategoryDetail(submitted.version.categoryId, submitted.version.id);
+        setFeedback({
+          type: 'success',
+          msg: wasPublishedOrHistorical
+            ? `Saved your edits into new version ${submitted.version.versionLabel} and submitted it for Maker-Checker approval. Live ${sourceLabel} remains unchanged until published.`
+            : `Submitted ${submitted.version.versionLabel} for independent Maker-Checker approval.`,
+        });
+      } else {
+        setDraftCopy(structuredClone(saved.version));
+        await loadCategoryDetail(saved.version.categoryId, saved.version.id);
+        setFeedback({
+          type: 'success',
+          msg: wasPublishedOrHistorical
+            ? `Saved your edits as new draft ${targetLabel}. Live ${sourceLabel} remains unchanged until ${targetLabel} is published.`
+            : `Saved draft ${saved.version.versionLabel}.`,
+        });
+      }
+    } catch (err) {
+      setFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setCpBusy(false);
+    }
+  }
+
   async function handleCloneDraft() {
     if (!detail) return;
     setCpBusy(true);
@@ -251,70 +387,19 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
   }
 
   async function handleSaveDraft() {
-    if (!draftCopy) return;
-    setCpBusy(true);
-    setFeedback(null);
-    try {
-      const res = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
-        `/api/nbi-control-plane/versions/${encodeURIComponent(draftCopy.id)}`,
-        data.activeUser.id,
-        {
-          method: 'PUT',
-          body: JSON.stringify({
-            notes: draftCopy.notes,
-            fields: draftCopy.fields,
-            rules: draftCopy.rules,
-            gates: draftCopy.gates,
-            approvals: draftCopy.approvals,
-            mappings: draftCopy.mappings,
-          }),
-        }
-      );
-      setDraftCopy(structuredClone(res.version));
-      await loadCategoryDetail(res.version.categoryId, res.version.id);
-      setFeedback({ type: 'success', msg: `Saved draft ${res.version.versionLabel}.` });
-    } catch (err) {
-      setFeedback({ type: 'error', msg: (err as Error).message });
-    } finally {
-      setCpBusy(false);
-    }
+    await saveStagedVersion('save');
   }
 
   async function handleSubmitDraft() {
-    if (!draftCopy) return;
-    setCpBusy(true);
-    setFeedback(null);
-    try {
-      // Save latest unsaved edits first
-      await apiRequest(
-        `/api/nbi-control-plane/versions/${encodeURIComponent(draftCopy.id)}`,
-        data.activeUser.id,
-        {
-          method: 'PUT',
-          body: JSON.stringify({
-            notes: draftCopy.notes,
-            fields: draftCopy.fields,
-            rules: draftCopy.rules,
-            gates: draftCopy.gates,
-            approvals: draftCopy.approvals,
-            mappings: draftCopy.mappings,
-          }),
-        }
-      );
-      const res = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
-        `/api/nbi-control-plane/versions/${encodeURIComponent(draftCopy.id)}/submit`,
-        data.activeUser.id,
-        { method: 'POST' }
-      );
-      await loadCategoryDetail(res.version.categoryId, res.version.id);
-      setFeedback({
-        type: 'success',
-        msg: `Submitted ${res.version.versionLabel} for independent Maker-Checker approval.`,
-      });
-    } catch (err) {
-      setFeedback({ type: 'error', msg: (err as Error).message });
-    } finally {
-      setCpBusy(false);
+    await saveStagedVersion(cpMakerCheckerRequired ? 'submit' : 'publish');
+  }
+
+  function handleDiscardStagedEdits() {
+    if (!detail || !draftCopy) return;
+    const orig = detail.versions.find((v) => v.id === draftCopy.id);
+    if (orig) {
+      setDraftCopy(structuredClone(orig));
+      setFeedback({ type: 'success', msg: `Discarded unsaved edits and reverted view to ${orig.versionLabel}.` });
     }
   }
 
@@ -396,8 +481,128 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
     }
   }
 
-  const isDraftEditable = Boolean(cpCanManage && draftCopy?.status === 'draft');
+  async function handleDeleteDraftVersion() {
+    if (!detail || !draftCopy) return;
+    if (deleteDraftReason.trim().length < 5) {
+      setFeedback({ type: 'error', msg: 'Provide an audit reason of at least 5 characters.' });
+      return;
+    }
+    setCpBusy(true);
+    setFeedback(null);
+    try {
+      const deletedLabel = draftCopy.versionLabel;
+      const catId = detail.category.id;
+      await apiRequest(
+        `/api/nbi-control-plane/versions/${encodeURIComponent(draftCopy.id)}`,
+        data.activeUser.id,
+        {
+          method: 'DELETE',
+          body: JSON.stringify({ reason: deleteDraftReason.trim() }),
+        }
+      );
+      setShowDeleteDraftModal(false);
+      setDeleteDraftReason('');
+      setFeedback({ type: 'success', msg: `Deleted draft version ${deletedLabel}.` });
+      await loadCategories();
+      await loadCategoryDetail(catId);
+    } catch (err) {
+      setFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setCpBusy(false);
+    }
+  }
+
+  async function handleActivateCategory(reason: string) {
+    if (!detail) return;
+    setFeedback(null);
+    try {
+      await apiRequest(
+        `/api/nbi-control-plane/categories/${encodeURIComponent(detail.category.id)}/status`,
+        data.activeUser.id,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ status: 'active', reason }),
+        }
+      );
+      setFeedback({
+        type: 'success',
+        msg: `Activated "${detail.category.name}". New intake requests can now use the published version.`,
+      });
+      await loadCategories();
+      await loadCategoryDetail(detail.category.id, selectedVerId ?? undefined);
+    } catch (err) {
+      setFeedback({ type: 'error', msg: (err as Error).message });
+    }
+  }
+
+  const baseVersion = detail && draftCopy ? detail.versions.find((v) => v.id === draftCopy.id) ?? null : null;
+  const existingDraftVersion =
+    detail && draftCopy
+      ? detail.versions.find((v) => v.status === 'draft' && v.id !== draftCopy.id) ?? null
+      : null;
+  const existingPendingVersion =
+    detail && draftCopy
+      ? detail.versions.find((v) => v.status === 'pending_approval' && v.id !== draftCopy.id) ?? null
+      : null;
+  const isEditingFromPublished = Boolean(
+    draftCopy && draftCopy.status !== 'draft' && draftCopy.status !== 'pending_approval'
+  );
+  const nextVersionNum = detail
+    ? Math.max(0, ...detail.versions.map((v) => v.versionNumber)) + 1
+    : 2;
+  const nextVersionLabel = `v${nextVersionNum}.0`;
+  const hasStagedChanges = Boolean(
+    baseVersion &&
+      draftCopy &&
+      JSON.stringify({
+        notes: draftCopy.notes,
+        fields: draftCopy.fields,
+        rules: draftCopy.rules,
+        gates: draftCopy.gates,
+        approvals: draftCopy.approvals,
+        mappings: draftCopy.mappings,
+      }) !==
+        JSON.stringify({
+          notes: baseVersion.notes,
+          fields: baseVersion.fields,
+          rules: baseVersion.rules,
+          gates: baseVersion.gates,
+          approvals: baseVersion.approvals,
+          mappings: baseVersion.mappings,
+        })
+  );
+  const isDraftEditable = Boolean(
+    cpCanManage &&
+      draftCopy &&
+      draftCopy.status !== 'pending_approval' &&
+      !(isEditingFromPublished && (existingPendingVersion || existingDraftVersion))
+  );
   const isSameMaker = Boolean(draftCopy && draftCopy.draftedBy === data.activeUser.id);
+  const readinessSummary =
+    detail && draftCopy
+      ? computeReadinessSummary({
+          draft: draftCopy,
+          fieldDefinitions: detail.fieldDefinitions,
+          unmappedRequired: unmappedCols,
+          permissions: permCopy,
+          categoryStatus: detail.category.status,
+        })
+      : { checks: [], warningCount: 0, blockerCount: 0 };
+  const liveUnmappedCount = draftCopy
+    ? unmappedCols.filter(
+        (c) =>
+          !draftCopy.mappings.some(
+            (m) =>
+              m.systemName === 'elite_3e' &&
+              m.direction !== 'inbound_prefill' &&
+              m.objectName.toLowerCase() === c.objectName.toLowerCase() &&
+              m.columnName.toLowerCase() === c.columnName.toLowerCase()
+          )
+      ).length
+    : 0;
+  const activeTabIndex = EDITOR_TABS.findIndex(([id]) => id === editorTab);
+  const prevTab = activeTabIndex > 0 ? EDITOR_TABS[activeTabIndex - 1] : null;
+  const nextTab = activeTabIndex >= 0 && activeTabIndex < EDITOR_TABS.length - 1 ? EDITOR_TABS[activeTabIndex + 1] : null;
 
   // ==================== Legacy Form & Global SLAs State (Preserved) ====================
   const activeForm = data.formConfigs.find((f) => f.status === 'published') ?? data.formConfigs[0];
@@ -539,7 +744,9 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
             NBI Control Plane
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Backend-driven intake categories, Maker-Checker versioning, declarative workflow rules, and live Elite 3E column mapping.
+            {cpMakerCheckerRequired
+              ? 'Backend-driven intake categories, Maker-Checker versioning, declarative rules, and Elite 3E mapping.'
+              : 'Configure intake categories step-by-step (1-7), test unsaved drafts live, and publish new versions.'}
           </p>
         </div>
 
@@ -604,6 +811,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
           categories={categories}
           canManage={cpCanManage}
           loading={cpLoading}
+          makerCheckerRequired={cpMakerCheckerRequired}
           onRefresh={() => void loadCategories()}
           onOpenCategory={openCategory}
           onFeedback={setFeedback}
@@ -661,19 +869,52 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                   <span>Preview Form</span>
                 </button>
 
-                {cpCanManage && draftCopy.status !== 'draft' && draftCopy.status !== 'pending_approval' && (
+                {cpCanManage &&
+                  isEditingFromPublished &&
+                  !hasStagedChanges &&
+                  !existingDraftVersion &&
+                  !existingPendingVersion && (
+                    <button
+                      type="button"
+                      disabled={cpBusy}
+                      onClick={handleCloneDraft}
+                      className="px-3.5 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <GitBranch className="w-3.5 h-3.5" />
+                      <span>Clone to {nextVersionLabel}</span>
+                    </button>
+                  )}
+
+                {cpCanManage &&
+                  draftCopy.status === 'draft' &&
+                  draftCopy.id !== detail.category.activeVersionId && (
+                    <button
+                      type="button"
+                      disabled={cpBusy}
+                      onClick={() => {
+                        setDeleteDraftReason('');
+                        setShowDeleteDraftModal(true);
+                      }}
+                      title={`Delete draft ${draftCopy.versionLabel}`}
+                      className="px-3 py-2 text-xs font-medium border border-red-200 dark:border-red-900 bg-white dark:bg-slate-900 text-red-700 dark:text-red-300 rounded-md hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete Draft</span>
+                    </button>
+                  )}
+
+                {isDraftEditable && hasStagedChanges && (
                   <button
                     type="button"
                     disabled={cpBusy}
-                    onClick={handleCloneDraft}
-                    className="px-3.5 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    onClick={handleDiscardStagedEdits}
+                    className="px-3 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
                   >
-                    <GitBranch className="w-3.5 h-3.5" />
-                    <span>Clone to Draft</span>
+                    Discard
                   </button>
                 )}
 
-                {isDraftEditable && (
+                {isDraftEditable && (!isEditingFromPublished || hasStagedChanges) && (
                   <>
                     <button
                       type="button"
@@ -682,7 +923,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                       className="px-3.5 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                     >
                       <Save className="w-3.5 h-3.5" />
-                      <span>Save Draft</span>
+                      <span>{isEditingFromPublished ? `Save as ${nextVersionLabel} Draft` : 'Save Draft'}</span>
                     </button>
                     <button
                       type="button"
@@ -690,8 +931,16 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                       onClick={handleSubmitDraft}
                       className="px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                     >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>Submit for Approval</span>
+                      {cpMakerCheckerRequired ? <Send className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                      <span>
+                        {cpMakerCheckerRequired
+                          ? isEditingFromPublished
+                            ? `Submit ${nextVersionLabel} for Approval`
+                            : 'Submit for Approval'
+                          : isEditingFromPublished
+                            ? `Publish ${nextVersionLabel}`
+                            : 'Publish Version'}
+                      </span>
                     </button>
                   </>
                 )}
@@ -708,9 +957,9 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                     </button>
                     <button
                       type="button"
-                      disabled={cpBusy || isSameMaker}
+                      disabled={cpBusy || (cpMakerCheckerRequired && isSameMaker)}
                       title={
-                        isSameMaker
+                        cpMakerCheckerRequired && isSameMaker
                           ? 'Maker-Checker rule: a different administrator must approve and publish this draft.'
                           : 'Approve and publish this version'
                       }
@@ -718,14 +967,62 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                       className="px-4 py-2 text-xs font-medium bg-emerald-700 text-white rounded-md hover:bg-emerald-800 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Approve & Publish</span>
+                      <span>{cpMakerCheckerRequired ? 'Approve & Publish' : 'Publish Version'}</span>
                     </button>
                   </>
                 )}
               </div>
             </div>
 
-            {draftCopy.status === 'pending_approval' && isSameMaker && (
+            {cpCanManage && isEditingFromPublished && existingPendingVersion && (
+              <div className="p-2.5 rounded-md border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Version <span className="font-mono font-semibold">{existingPendingVersion.versionLabel}</span> is currently pending approval. Publish or return it to draft before editing from {draftCopy.versionLabel}.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleSelectVersion(existingPendingVersion.id)}
+                  className="px-2.5 py-1 text-[11px] font-medium bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 rounded hover:bg-amber-100/60"
+                >
+                  Open {existingPendingVersion.versionLabel}
+                </button>
+              </div>
+            )}
+
+            {cpCanManage && isEditingFromPublished && !existingPendingVersion && existingDraftVersion && (
+              <div className="p-2.5 rounded-md border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Draft <span className="font-mono font-semibold">{existingDraftVersion.versionLabel}</span> is already open. Switch to it to edit and publish changes without overwriting live {draftCopy.versionLabel}.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleSelectVersion(existingDraftVersion.id)}
+                  className="px-2.5 py-1 text-[11px] font-medium bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 rounded hover:bg-amber-100/60"
+                >
+                  Switch to {existingDraftVersion.versionLabel}
+                </button>
+              </div>
+            )}
+
+            {cpCanManage && isEditingFromPublished && !existingPendingVersion && !existingDraftVersion && (
+              <div
+                className={`p-2.5 rounded-md border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                  hasStagedChanges
+                    ? 'border-[#1E3A5F]/30 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30 text-[#1E3A5F] dark:text-sky-200'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/50 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <span>
+                  {hasStagedChanges
+                    ? cpMakerCheckerRequired
+                      ? `Unpublished edits staged from ${draftCopy.versionLabel}. Live ${draftCopy.versionLabel} is unchanged — save or submit to create ${nextVersionLabel} for Maker-Checker approval.`
+                      : `Unpublished edits staged from ${draftCopy.versionLabel}. Live ${draftCopy.versionLabel} is unchanged — save as draft or click Publish ${nextVersionLabel} to make it live.`
+                    : `Editing enabled on live ${draftCopy.versionLabel}. Changes stay staged until you save or publish them as new version ${nextVersionLabel} (live ${draftCopy.versionLabel} is never modified in place).`}
+                </span>
+              </div>
+            )}
+
+            {cpMakerCheckerRequired && draftCopy.status === 'pending_approval' && isSameMaker && (
               <div className="p-2.5 rounded-md border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300">
                 Maker-Checker control active: you drafted this version ({draftCopy.draftedByName}). An independent administrator must click Approve & Publish.
               </div>
@@ -761,70 +1058,157 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
             </div>
           </div>
 
-          {/* 6-Tab Editor Bar */}
+          {/* 7-Step Guided Editor Bar */}
           <div className="border-b border-slate-200 dark:border-slate-800 overflow-x-auto">
-            <nav className="flex items-center gap-1 min-w-max" aria-label="Control plane editor tabs">
-              {EDITOR_TABS.map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setEditorTab(id)}
-                  className={`px-3.5 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                    editorTab === id
-                      ? 'border-[#1E3A5F] text-[#1E3A5F] dark:border-sky-400 dark:text-sky-400'
-                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
+            <nav className="flex items-center gap-1 min-w-max" aria-label="Control plane editor steps">
+              {EDITOR_TABS.map(([id, label]) => {
+                let badge: string | null = null;
+                let badgeTone = 'text-slate-500 bg-slate-100 dark:bg-slate-800 dark:text-slate-400';
+                if (id === 'fields') badge = String(draftCopy.fields.length);
+                else if (id === 'rules') badge = String(draftCopy.rules.length);
+                else if (id === 'gates') badge = String(draftCopy.gates.filter((g) => g.isEnabled).length);
+                else if (id === 'approvals') badge = String(draftCopy.approvals.filter((a) => a.isActive).length);
+                else if (id === 'mappings') {
+                  if (liveUnmappedCount > 0) {
+                    badge = `${liveUnmappedCount}!`;
+                    badgeTone = 'text-amber-800 bg-amber-100 dark:bg-amber-950/60 dark:text-amber-300';
+                  } else {
+                    badge = String(draftCopy.mappings.length);
+                  }
+                } else if (id === 'permissions') {
+                  badge = String(permCopy.filter((p) => p.canInitiate).length);
+                } else if (id === 'test') {
+                  if (readinessSummary.blockerCount > 0) {
+                    badge = `${readinessSummary.blockerCount}!`;
+                    badgeTone = 'text-red-700 bg-red-100 dark:bg-red-950/60 dark:text-red-300';
+                  } else if (readinessSummary.warningCount > 0) {
+                    badge = `${readinessSummary.warningCount}`;
+                    badgeTone = 'text-amber-800 bg-amber-100 dark:bg-amber-950/60 dark:text-amber-300';
+                  } else {
+                    badge = 'OK';
+                    badgeTone = 'text-emerald-700 bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300';
+                  }
+                }
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setEditorTab(id)}
+                    className={`px-3.5 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+                      editorTab === id
+                        ? 'border-[#1E3A5F] text-[#1E3A5F] dark:border-sky-400 dark:text-sky-400'
+                        : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    <span>{label}</span>
+                    {badge && (
+                      <span className={`px-1.5 py-0.5 text-[10px] font-mono rounded ${badgeTone}`}>
+                        {badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </nav>
           </div>
 
-          <ControlPlaneEditorTabs
-            userId={data.activeUser.id}
-            activeTab={editorTab}
-            categoryId={detail.category.id}
-            categoryCode={detail.category.code}
-            draft={draftCopy}
-            isEditable={isDraftEditable}
-            canManage={cpCanManage}
-            showArabicFields={cpShowArabic}
-            fieldDefinitions={detail.fieldDefinitions}
-            externalColumns={detail.externalColumns}
-            unmappedRequired={unmappedCols}
-            permissions={permCopy}
-            compareFields={compareFields}
-            onDraftChange={(updater) => setDraftCopy((prev) => (prev ? updater(prev) : prev))}
-            onPermissionsChange={setPermCopy}
-            onFieldCatalogCreated={(field: NbiFieldDefinition) =>
-              setDetail((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      fieldDefinitions: [
-                        ...prev.fieldDefinitions.filter((f) => f.id !== field.id),
-                        field,
-                      ],
-                    }
-                  : prev
-              )
-            }
-            onExternalColumnsSynced={(cols) =>
-              setDetail((prev) => (prev ? { ...prev, externalColumns: cols } : prev))
-            }
-            onSavePermissions={() => void handleSavePermissions()}
-            onOpen3EBrowser={() => setShow3EBrowser(true)}
-            onOpenDraftPreview={() => setShowDraftPreview(true)}
-            onFeedback={setFeedback}
-          />
+          {editorTab === 'test' ? (
+            <TestAndPublishTab
+              userId={data.activeUser.id}
+              categoryCode={detail.category.code}
+              categoryName={detail.category.name}
+              categoryStatus={detail.category.status}
+              draft={draftCopy}
+              baseVersion={baseVersion}
+              fieldDefinitions={detail.fieldDefinitions}
+              unmappedRequired={unmappedCols}
+              permissions={permCopy}
+              canManage={cpCanManage}
+              isDraftEditable={isDraftEditable}
+              isEditingFromPublished={isEditingFromPublished}
+              hasStagedChanges={hasStagedChanges}
+              nextVersionLabel={nextVersionLabel}
+              makerCheckerRequired={cpMakerCheckerRequired}
+              isSameMaker={isSameMaker}
+              busy={cpBusy}
+              onJumpToTab={setEditorTab}
+              onOpenDraftPreview={() => setShowDraftPreview(true)}
+              onSaveDraft={() => void handleSaveDraft()}
+              onSubmitOrPublish={() => void handleSubmitDraft()}
+              onApprovePublish={() => void handleApprovePublish()}
+              onOpenRejectModal={() => setShowRejectModal(true)}
+              onActivateCategory={handleActivateCategory}
+            />
+          ) : (
+            <ControlPlaneEditorTabs
+              userId={data.activeUser.id}
+              activeTab={editorTab}
+              categoryId={detail.category.id}
+              categoryCode={detail.category.code}
+              draft={draftCopy}
+              isEditable={isDraftEditable}
+              canManage={cpCanManage}
+              showArabicFields={cpShowArabic}
+              fieldDefinitions={detail.fieldDefinitions}
+              externalColumns={detail.externalColumns}
+              unmappedRequired={unmappedCols}
+              permissions={permCopy}
+              compareFields={compareFields}
+              onDraftChange={(updater) => setDraftCopy((prev) => (prev ? updater(prev) : prev))}
+              onPermissionsChange={setPermCopy}
+              onFieldCatalogCreated={(field: NbiFieldDefinition) =>
+                setDetail((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        fieldDefinitions: [
+                          ...prev.fieldDefinitions.filter((f) => f.id !== field.id),
+                          field,
+                        ],
+                      }
+                    : prev
+                )
+              }
+              onExternalColumnsSynced={(cols) =>
+                setDetail((prev) => (prev ? { ...prev, externalColumns: cols } : prev))
+              }
+              onSavePermissions={() => void handleSavePermissions()}
+              onOpen3EBrowser={() => setShow3EBrowser(true)}
+              onOpenDraftPreview={() => setShowDraftPreview(true)}
+              onFeedback={setFeedback}
+            />
+          )}
 
-          <DryRunSimulatorPanel
-            userId={data.activeUser.id}
-            versionId={draftCopy.id}
-            versionLabel={draftCopy.versionLabel}
-            categoryCode={detail.category.code}
-          />
+          {/* Guided Back / Next Step Footer */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+            <div>
+              {prevTab && (
+                <button
+                  type="button"
+                  onClick={() => setEditorTab(prevTab[0])}
+                  className="px-3.5 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Back: {prevTab[1]}</span>
+                </button>
+              )}
+            </div>
+            <div className="text-[11px] text-slate-500">
+              Step {activeTabIndex + 1} of {EDITOR_TABS.length}
+            </div>
+            <div>
+              {nextTab && (
+                <button
+                  type="button"
+                  onClick={() => setEditorTab(nextTab[0])}
+                  className="px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] inline-flex items-center gap-1.5"
+                >
+                  <span>Next: {nextTab[1]}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
 
           {show3EBrowser && (
             <Elite3EFieldBrowserModal
@@ -876,6 +1260,19 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
               draft={draftCopy}
               fieldDefinitions={detail.fieldDefinitions}
               initialShowArabic={cpShowArabic}
+              catalogContext={{
+                partners: data.personas
+                  .filter((u) => userHasAnyRole(u, ['responsible_partner', 'general_counsel']))
+                  .map((u) => ({ id: u.id, name: u.name })),
+                offices: (data.threeECatalog?.offices ?? []).map((o) => ({
+                  code: o.officeCode || o.officeName,
+                  name: o.officeName || o.officeCode,
+                })),
+                practices: (data.threeECatalog?.practices ?? []).map((pr) => ({
+                  code: pr.practiceCode || pr.practiceName,
+                  name: pr.practiceName || pr.practiceCode,
+                })),
+              }}
               onClose={() => setShowDraftPreview(false)}
             />
           )}
@@ -926,6 +1323,59 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                 className="px-4 py-2 text-xs font-medium bg-red-700 text-white rounded-md hover:bg-red-800 disabled:opacity-50"
               >
                 Return to Draft
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Draft Version Modal */}
+      {showDeleteDraftModal && draftCopy && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Delete Draft Version
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowDeleteDraftModal(false)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              Permanently delete unused draft <span className="font-mono font-semibold">{draftCopy.versionLabel}</span>. Published versions and running requests are unaffected. This action is audit-logged.
+            </p>
+            <label className="block space-y-1 text-xs">
+              <span className="font-medium text-slate-700 dark:text-slate-300">
+                Audit reason (required, min 5 characters)
+              </span>
+              <textarea
+                rows={3}
+                value={deleteDraftReason}
+                onChange={(e) => setDeleteDraftReason(e.target.value)}
+                placeholder="Explain why this draft version is being deleted..."
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+              />
+            </label>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowDeleteDraftModal(false)}
+                className="px-4 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={cpBusy || deleteDraftReason.trim().length < 5}
+                onClick={() => void handleDeleteDraftVersion()}
+                className="px-4 py-2 text-xs font-medium bg-red-700 text-white rounded-md hover:bg-red-800 disabled:opacity-50"
+              >
+                {cpBusy ? 'Deleting...' : 'Delete Draft'}
               </button>
             </div>
           </div>

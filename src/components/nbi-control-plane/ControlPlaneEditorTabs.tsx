@@ -1,15 +1,17 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
   Database,
   Eye,
+  Pencil,
   Plus,
   RefreshCw,
   Save,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { apiRequest } from '../../lib/api';
 import type { GateId, RiskBand, Role } from '../../types/domain';
@@ -31,7 +33,7 @@ import type {
 } from '../../types/nbiControlPlane';
 import { ROLE_DISPLAY_LABELS } from './types';
 
-export type EditorTabId = 'fields' | 'rules' | 'gates' | 'approvals' | 'mappings' | 'permissions';
+export type EditorTabId = 'fields' | 'rules' | 'gates' | 'approvals' | 'mappings' | 'permissions' | 'test';
 
 interface ControlPlaneEditorTabsProps {
   userId: string;
@@ -100,6 +102,52 @@ const ALL_FIELD_TYPES: NbiFieldType[] = [
   'checkbox', 'toggle', 'email', 'phone', 'url', 'file', 'party_picker',
   'partner_picker', 'office_picker', 'practice_picker', 'client_picker', 'json',
 ];
+
+const FIELD_TYPE_LABELS: Partial<Record<NbiFieldType, string>> = {
+  select: 'select (Dropdown)',
+  multiselect: 'multiselect (Multi-Select)',
+  partner_picker: 'partner_picker (Live 3E Partners)',
+  office_picker: 'office_picker (Live 3E Offices)',
+  practice_picker: 'practice_picker (Live 3E Practices)',
+  client_picker: 'client_picker (Live 3E Client Search)',
+  party_picker: 'party_picker (Parties Directory)',
+};
+
+interface DatasetSummary {
+  key: string;
+  label: string;
+  source: string;
+  suggestedFieldType: NbiFieldType;
+  count: number;
+}
+
+function parseOptionsText(raw: string): Array<{ value: string; label: string }> {
+  const entries = raw
+    .split(/\r?\n|,/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const out: Array<{ value: string; label: string }> = [];
+  for (const item of entries) {
+    const colonIdx = item.indexOf(':');
+    const value =
+      colonIdx > 0
+        ? item.slice(0, colonIdx).trim()
+        : item.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || item;
+    const label = colonIdx > 0 ? item.slice(colonIdx + 1).trim() || value : item;
+    if (!value || seen.has(value.toLowerCase())) continue;
+    seen.add(value.toLowerCase());
+    out.push({ value, label });
+  }
+  return out;
+}
+
+function formatOptionsText(options?: Array<{ value: string; label: string }>): string {
+  if (!options || options.length === 0) return '';
+  return options
+    .map((o) => (o.label && o.label !== o.value ? `${o.value}: ${o.label}` : o.value))
+    .join('\n');
+}
 
 const STANDARD_CONDITION_FIELDS: Array<{ key: string; label: string; source: 'form' | 'threeE' | 'context' }> = [
   { key: 'client_type', label: 'Client Type (individual / private_company / listed / trust / government)', source: 'form' },
@@ -206,6 +254,8 @@ export function ControlPlaneEditorTabs({
   // Add existing field picker
   const [pickFieldKey, setPickFieldKey] = useState('');
   const [pickSectionTitle, setPickSectionTitle] = useState('General Details');
+  const [stepFilter, setStepFilter] = useState<'all' | 'step1' | 'step2' | 'step3' | 'step4'>('all');
+  const [subTabFilter, setSubTabFilter] = useState<string | null>(null);
   const [showCompareMatrix, setShowCompareMatrix] = useState(
     categoryCode === 'new_client' || categoryCode === 'new_matter_existing_client'
   );
@@ -215,8 +265,65 @@ export function ControlPlaneEditorTabs({
   const [newFieldLabel, setNewFieldLabel] = useState('');
   const [newFieldLabelAr, setNewFieldLabelAr] = useState('');
   const [newFieldType, setNewFieldType] = useState<NbiFieldType>('text');
+  const [newFieldDatasetKey, setNewFieldDatasetKey] = useState('');
+  const [newFieldOptionsText, setNewFieldOptionsText] = useState('');
   const [newFieldPii, setNewFieldPii] = useState(false);
   const [newFieldArabic, setNewFieldArabic] = useState(false);
+
+  // Live 3E & API datasets catalog + Edit Field modal
+  const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
+  const [loadingDataset, setLoadingDataset] = useState(false);
+  const [editingFieldDef, setEditingFieldDef] = useState<NbiFieldDefinition | null>(null);
+  const [editDefType, setEditDefType] = useState<NbiFieldType>('text');
+  const [editDefLabel, setEditDefLabel] = useState('');
+  const [editDefDatasetKey, setEditDefDatasetKey] = useState('');
+  const [editDefOptionsText, setEditDefOptionsText] = useState('');
+  const [savingDef, setSavingDef] = useState(false);
+
+  useEffect(() => {
+    if (activeTab !== 'fields' || datasets.length > 0) return;
+    apiRequest<{ ok: boolean; datasets: DatasetSummary[] }>('/api/nbi-control-plane/datasets', userId)
+      .then((res) => setDatasets(res.datasets ?? []))
+      .catch(() => {});
+  }, [activeTab, userId, datasets.length]);
+
+  async function loadDatasetInto(datasetKey: string, mode: 'new' | 'edit') {
+    if (!datasetKey) return;
+    setLoadingDataset(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        label: string;
+        suggestedFieldType: NbiFieldType;
+        options: Array<{ value: string; label: string }>;
+      }>(`/api/nbi-control-plane/datasets/${encodeURIComponent(datasetKey)}/options`, userId);
+      const formatted = formatOptionsText(res.options);
+      if (mode === 'new') {
+        setNewFieldDatasetKey(datasetKey);
+        setNewFieldOptionsText(formatted);
+        if (newFieldType === 'text' || newFieldType === 'select' || newFieldType === 'multiselect') {
+          if (res.suggestedFieldType === 'partner_picker' || res.suggestedFieldType === 'office_picker' || res.suggestedFieldType === 'practice_picker') {
+            setNewFieldType(res.suggestedFieldType);
+          } else {
+            setNewFieldType('select');
+          }
+        }
+      } else {
+        setEditDefDatasetKey(datasetKey);
+        setEditDefOptionsText(formatted);
+        if (res.suggestedFieldType === 'partner_picker' || res.suggestedFieldType === 'office_picker' || res.suggestedFieldType === 'practice_picker') {
+          setEditDefType(res.suggestedFieldType);
+        } else if (editDefType !== 'multiselect') {
+          setEditDefType('select');
+        }
+      }
+      onFeedback({ type: 'success', msg: `Loaded ${res.options.length} option(s) from ${res.label}.` });
+    } catch (err) {
+      onFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setLoadingDataset(false);
+    }
+  }
 
   // New rule quick-add
   const [newRuleName, setNewRuleName] = useState('');
@@ -317,6 +424,14 @@ export function ControlPlaneEditorTabs({
       onFeedback({ type: 'error', msg: 'Enter both field key and English label.' });
       return;
     }
+    const parsedOpts =
+      newFieldType === 'select' ||
+      newFieldType === 'multiselect' ||
+      newFieldType === 'partner_picker' ||
+      newFieldType === 'office_picker' ||
+      newFieldType === 'practice_picker'
+        ? parseOptionsText(newFieldOptionsText)
+        : [];
     try {
       const res = await apiRequest<{ ok: boolean; field: NbiFieldDefinition }>(
         '/api/nbi-control-plane/fields',
@@ -328,6 +443,8 @@ export function ControlPlaneEditorTabs({
             labelEn: newFieldLabel.trim(),
             labelAr: newFieldLabelAr.trim() || undefined,
             fieldType: newFieldType,
+            options: parsedOpts,
+            sourceHint: newFieldDatasetKey ? `dataset:${newFieldDatasetKey}` : undefined,
             isSensitivePii: newFieldPii,
             isArabicField: newFieldArabic,
           }),
@@ -337,11 +454,75 @@ export function ControlPlaneEditorTabs({
       setNewFieldKey('');
       setNewFieldLabel('');
       setNewFieldLabelAr('');
+      setNewFieldDatasetKey('');
+      setNewFieldOptionsText('');
       setNewFieldPii(false);
       setNewFieldArabic(false);
-      onFeedback({ type: 'success', msg: `Added master field "${res.field.fieldKey}" to the catalog.` });
+      onFeedback({
+        type: 'success',
+        msg:
+          parsedOpts.length > 0
+            ? `Added "${res.field.fieldKey}" (${res.field.fieldType}) with ${parsedOpts.length} dropdown option(s) to the catalog.`
+            : `Added master field "${res.field.fieldKey}" to the catalog.`,
+      });
     } catch (err) {
       onFeedback({ type: 'error', msg: (err as Error).message });
+    }
+  }
+
+  function openEditFieldDefModal(def: NbiFieldDefinition) {
+    setEditingFieldDef(def);
+    setEditDefLabel(def.labelEn);
+    setEditDefType(def.fieldType);
+    const hint = def.sourceHint?.startsWith('dataset:') ? def.sourceHint.slice('dataset:'.length) : '';
+    setEditDefDatasetKey(hint);
+    setEditDefOptionsText(formatOptionsText(def.options));
+  }
+
+  async function handleSaveEditedFieldDef() {
+    if (!editingFieldDef) return;
+    setSavingDef(true);
+    try {
+      const parsedOpts =
+        editDefType === 'select' ||
+        editDefType === 'multiselect' ||
+        editDefType === 'partner_picker' ||
+        editDefType === 'office_picker' ||
+        editDefType === 'practice_picker'
+          ? parseOptionsText(editDefOptionsText)
+          : [];
+      const res = await apiRequest<{ ok: boolean; field: NbiFieldDefinition }>(
+        '/api/nbi-control-plane/fields',
+        userId,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            fieldKey: editingFieldDef.fieldKey,
+            labelEn: editDefLabel.trim() || editingFieldDef.labelEn,
+            labelAr: editingFieldDef.labelAr,
+            fieldType: editDefType,
+            options: parsedOpts,
+            validation: editingFieldDef.validation,
+            placeholder: editingFieldDef.placeholder,
+            helpText: editingFieldDef.helpText,
+            isSensitivePii: editingFieldDef.isSensitivePii,
+            isArabicField: editingFieldDef.isArabicField,
+            sourceHint: editDefDatasetKey ? `dataset:${editDefDatasetKey}` : editingFieldDef.sourceHint,
+            defaultThreeEColumn: editingFieldDef.defaultThreeEColumn,
+            isActive: editingFieldDef.isActive,
+          }),
+        }
+      );
+      onFieldCatalogCreated(res.field);
+      setEditingFieldDef(null);
+      onFeedback({
+        type: 'success',
+        msg: `Updated "${res.field.fieldKey}" (${res.field.fieldType}${parsedOpts.length ? `, ${parsedOpts.length} option(s)` : ''}).`,
+      });
+    } catch (err) {
+      onFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setSavingDef(false);
     }
   }
 
@@ -608,10 +789,68 @@ export function ControlPlaneEditorTabs({
   // RENDER
   // =======================================================================
 
+  const STEP_1_KEYS = new Set([
+    'office',
+    'practice_area',
+    'responsible_partner_id',
+    'jurisdiction',
+    'matter_title',
+    'scope_summary',
+    'estimated_value_aed',
+  ]);
+  const STEP_2_KEYS = new Set([
+    'client_lookup',
+    'existing_matter_number',
+    'client_name_en',
+    'client_name_ar',
+    'client_type',
+  ]);
+  const STEP_4_CLOSURE_KEYS = new Set([
+    'trust_balance_aed',
+    'unbilled_wip_aed',
+    'overdue_ar_aed',
+    'retention_years',
+    'finance_signoff_confirmed',
+    'legal_hold_active',
+  ]);
+
+  function getWizardStep(fieldKey: string): 'step1' | 'step2' | 'step3' | 'step4' {
+    if (STEP_1_KEYS.has(fieldKey)) return 'step1';
+    if (STEP_2_KEYS.has(fieldKey)) return 'step2';
+    if (categoryCode === 'matter_closure' && STEP_4_CLOSURE_KEYS.has(fieldKey)) return 'step4';
+    return 'step3';
+  }
+
   if (activeTab === 'fields') {
     const allMatrixKeys = compareFields
       ? Array.from(new Set([...compareFields.newClientKeys, ...compareFields.existingClientKeys])).sort()
       : [];
+
+    const stepCounts = { step1: 0, step2: 0, step3: 0, step4: 0 };
+    const step3SubTabCounts = new Map<string, { title: string; count: number }>();
+    for (const fc of orderedFields) {
+      const ws = getWizardStep(fc.fieldKey);
+      stepCounts[ws] += 1;
+      if (ws === 'step3') {
+        const key = fc.sectionKey || fc.sectionTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'general';
+        const cur = step3SubTabCounts.get(key);
+        if (cur) cur.count += 1;
+        else step3SubTabCounts.set(key, { title: fc.sectionTitle || 'General Details', count: 1 });
+      }
+    }
+    const step3SubTabs = Array.from(step3SubTabCounts.entries());
+
+    const filteredFields = orderedFields.filter((fc) => {
+      const ws = getWizardStep(fc.fieldKey);
+      if (stepFilter !== 'all' && ws !== stepFilter) return false;
+      if (subTabFilter && ws === 'step3') {
+        const key = fc.sectionKey || fc.sectionTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'general';
+        if (key !== subTabFilter) return false;
+      } else if (subTabFilter && stepFilter === 'step3') {
+        return false;
+      }
+      return true;
+    });
 
     return (
       <div className="space-y-5">
@@ -642,12 +881,6 @@ export function ControlPlaneEditorTabs({
             )}
           </div>
         </div>
-
-        {!showArabicFields && (
-          <div className="p-3 rounded-md border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300">
-            Arabic fields are currently hidden firmwide by Compliance Settings (show_arabic_fields = off).
-          </div>
-        )}
 
         {compareFields && (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
@@ -705,6 +938,107 @@ export function ControlPlaneEditorTabs({
           </div>
         )}
 
+        {/* 4-Step Intake Wizard Map */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                New Intake Wizard Step Map
+              </h4>
+              <p className="text-[11px] text-slate-500">
+                Click any step to inspect the fields mapped to that intake tab. All custom &amp; 3E fields render in Step 3 grouped by their Section / Sub-Tab.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setStepFilter('all');
+                setSubTabFilter(null);
+              }}
+              className={`px-2.5 py-1 text-[11px] font-medium rounded-md border ${
+                stepFilter === 'all' && !subTabFilter
+                  ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              All Fields ({orderedFields.length})
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            {(
+              [
+                ['step1', '1. Scope & Jurisdiction', 'Core fields', stepCounts.step1],
+                ['step2', '2. Client & Parties', 'Core fields', stepCounts.step2],
+                ['step3', '3. Dynamic Fields & AML', `${step3SubTabs.length} sub-tab(s)`, stepCounts.step3],
+                ['step4', '4. Review & Submit', categoryCode === 'matter_closure' ? 'Closure checks' : 'Summary & G0', stepCounts.step4],
+              ] as const
+            ).map(([key, title, subtitle, count]) => {
+              const active = stepFilter === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setStepFilter(key);
+                    setSubTabFilter(null);
+                  }}
+                  className={`text-left p-2.5 rounded-md border transition-colors ${
+                    active
+                      ? 'border-[#1E3A5F] bg-sky-50/70 dark:border-sky-500 dark:bg-sky-950/40'
+                      : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">{title}</span>
+                    <span className="text-xs font-mono font-semibold tabular-nums text-[#1E3A5F] dark:text-sky-400">
+                      {count}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">{subtitle}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          {(stepFilter === 'all' || stepFilter === 'step3') && step3SubTabs.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px]">
+              <span className="text-slate-500 mr-1">Step 3 sub-tabs:</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setStepFilter('step3');
+                  setSubTabFilter(null);
+                }}
+                className={`px-2 py-0.5 rounded border ${
+                  stepFilter === 'step3' && !subTabFilter
+                    ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                All Step 3 ({stepCounts.step3})
+              </button>
+              {step3SubTabs.map(([sKey, info]) => (
+                <button
+                  key={sKey}
+                  type="button"
+                  onClick={() => {
+                    setStepFilter('step3');
+                    setSubTabFilter(sKey);
+                  }}
+                  className={`px-2 py-0.5 rounded border ${
+                    subTabFilter === sKey
+                      ? 'border-[#1E3A5F] bg-[#1E3A5F] text-white'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {info.title} ({info.count})
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
@@ -712,7 +1046,8 @@ export function ControlPlaneEditorTabs({
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-slate-500">
                   {isEditable && <th className="py-2.5 px-2 font-medium text-center w-14">Order</th>}
                   <th className="py-2.5 px-4 font-medium">Field, Label &amp; 3E Mapping</th>
-                  <th className="py-2.5 px-3 font-medium">Section</th>
+                  <th className="py-2.5 px-3 font-medium whitespace-nowrap">Wizard Tab</th>
+                  <th className="py-2.5 px-3 font-medium">Section / Sub-Tab</th>
                   <th className="py-2.5 px-2 font-medium text-center">Visible</th>
                   <th className="py-2.5 px-2 font-medium text-center">Mandatory</th>
                   <th className="py-2.5 px-2 font-medium text-center">3E Synced</th>
@@ -721,10 +1056,27 @@ export function ControlPlaneEditorTabs({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {orderedFields.map((f, rowIdx) => {
+                {filteredFields.length === 0 && (
+                  <tr>
+                    <td colSpan={isEditable ? 9 : 7} className="py-6 px-4 text-center text-xs text-slate-500">
+                      No fields mapped to this wizard step yet. Use &ldquo;Browse All 3E Fields&rdquo; or &ldquo;Add Field&rdquo; below to map fields to Step 3.
+                    </td>
+                  </tr>
+                )}
+                {filteredFields.map((f) => {
+                  const fullIdx = orderedFields.findIndex((row) => row.id === f.id);
                   const def = fieldDefByKey.get(f.fieldKey);
                   const hiddenBySetting = Boolean(def?.isArabicField && !showArabicFields);
                   const mappedCols = mapped3EByFieldKey.get(f.fieldKey) ?? [];
+                  const ws = getWizardStep(f.fieldKey);
+                  const wsMeta =
+                    ws === 'step1'
+                      ? { label: 'Step 1 · Scope', cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300' }
+                      : ws === 'step2'
+                        ? { label: 'Step 2 · Client', cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300' }
+                        : ws === 'step4'
+                          ? { label: 'Step 4 · Review', cls: 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300' }
+                          : { label: 'Step 3 · Dynamic', cls: 'bg-sky-50 text-[#1E3A5F] dark:bg-sky-950/40 dark:text-sky-300' };
                   return (
                     <tr
                       key={f.id}
@@ -735,7 +1087,7 @@ export function ControlPlaneEditorTabs({
                           <div className="inline-flex flex-col gap-0.5">
                             <button
                               type="button"
-                              disabled={rowIdx === 0}
+                              disabled={fullIdx <= 0}
                               onClick={() => moveField(f.id, -1)}
                               className="p-0.5 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-25"
                               aria-label={`Move ${f.fieldKey} up`}
@@ -744,7 +1096,7 @@ export function ControlPlaneEditorTabs({
                             </button>
                             <button
                               type="button"
-                              disabled={rowIdx === orderedFields.length - 1}
+                              disabled={fullIdx < 0 || fullIdx >= orderedFields.length - 1}
                               onClick={() => moveField(f.id, 1)}
                               className="p-0.5 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-25"
                               aria-label={`Move ${f.fieldKey} down`}
@@ -771,6 +1123,27 @@ export function ControlPlaneEditorTabs({
                           <span>{f.fieldKey}</span>
                           <span aria-hidden="true">·</span>
                           <span>{def?.fieldType ?? 'text'}</span>
+                          {def?.options && def.options.length > 0 && (
+                            <span className="font-sans text-[10px] text-emerald-700 dark:text-emerald-400">
+                              {def.options.length} opts
+                            </span>
+                          )}
+                          {def?.sourceHint?.startsWith('dataset:') && (
+                            <span className="font-sans text-[10px] text-indigo-700 dark:text-indigo-400">
+                              3E/API set
+                            </span>
+                          )}
+                          {isEditable && def && (
+                            <button
+                              type="button"
+                              onClick={() => openEditFieldDefModal(def)}
+                              title="Edit field type, 3E dataset source, or dropdown options"
+                              className="inline-flex items-center gap-0.5 font-sans text-[10px] text-[#1E3A5F] dark:text-sky-400 hover:underline"
+                            >
+                              <Pencil className="w-2.5 h-2.5" />
+                              <span>Edit options</span>
+                            </button>
+                          )}
                           {def?.isSensitivePii && (
                             <span className="font-sans text-[10px] font-medium text-amber-700 dark:text-amber-400">
                               PII
@@ -787,6 +1160,11 @@ export function ControlPlaneEditorTabs({
                             </span>
                           )}
                         </div>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <span className={`inline-block px-2 py-0.5 rounded text-[11px] font-medium ${wsMeta.cls}`}>
+                          {wsMeta.label}
+                        </span>
                       </td>
                       <td className="py-2.5 px-3">
                         <input
@@ -939,10 +1317,57 @@ export function ControlPlaneEditorTabs({
                   className="px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
                 >
                   {ALL_FIELD_TYPES.map((ft) => (
-                    <option key={ft} value={ft}>{ft}</option>
+                    <option key={ft} value={ft}>
+                      {FIELD_TYPE_LABELS[ft] ?? ft}
+                    </option>
                   ))}
                 </select>
               </div>
+              {(newFieldType === 'select' ||
+                newFieldType === 'multiselect' ||
+                newFieldType === 'partner_picker' ||
+                newFieldType === 'office_picker' ||
+                newFieldType === 'practice_picker') && (
+                <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      Dropdown Dataset Source (3E / API or Custom)
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={newFieldDatasetKey}
+                        onChange={(e) => setNewFieldDatasetKey(e.target.value)}
+                        className="px-2 py-1 text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                      >
+                        <option value="">Custom list (type below)</option>
+                        {datasets.map((ds) => (
+                          <option key={ds.key} value={ds.key}>
+                            {ds.label} ({ds.count})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!newFieldDatasetKey || loadingDataset}
+                        onClick={() => void loadDatasetInto(newFieldDatasetKey, 'new')}
+                        className="px-2.5 py-1 text-[11px] font-medium bg-[#1E3A5F] text-white rounded hover:bg-[#162b47] disabled:opacity-40 whitespace-nowrap"
+                      >
+                        {loadingDataset ? 'Loading...' : 'Load Options'}
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={newFieldOptionsText}
+                    onChange={(e) => setNewFieldOptionsText(e.target.value)}
+                    placeholder={'One option per line or comma-separated\ne.g. DIFC: DIFC (DFSA)\nADGM: ADGM (FSRA)'}
+                    className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                  />
+                  <div className="text-[10px] text-slate-500">
+                    Tip: Built-in 3E pickers (<span className="font-mono">partner_picker</span>, <span className="font-mono">office_picker</span>, <span className="font-mono">practice_picker</span>) always pull live synced records in the New Request form.
+                  </div>
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-4">
                   <label className="flex items-center gap-1.5">
@@ -960,6 +1385,115 @@ export function ControlPlaneEditorTabs({
                   className="px-3.5 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800"
                 >
                   Save to Catalog
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {editingFieldDef && (
+          <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+            <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4 shadow-xl">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Edit Dropdown &amp; Dataset Source
+                  </h3>
+                  <p className="text-[11px] font-mono text-slate-500">{editingFieldDef.fieldKey}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingFieldDef(null)}
+                  className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  aria-label="Close modal"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-3 text-xs">
+                <label className="block space-y-1">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">English label</span>
+                  <input
+                    type="text"
+                    value={editDefLabel}
+                    onChange={(e) => setEditDefLabel(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">Field type</span>
+                  <select
+                    value={editDefType}
+                    onChange={(e) => setEditDefType(e.target.value as NbiFieldType)}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                  >
+                    {ALL_FIELD_TYPES.map((ft) => (
+                      <option key={ft} value={ft}>
+                        {FIELD_TYPE_LABELS[ft] ?? ft}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {(editDefType === 'select' ||
+                  editDefType === 'multiselect' ||
+                  editDefType === 'partner_picker' ||
+                  editDefType === 'office_picker' ||
+                  editDefType === 'practice_picker') && (
+                  <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-slate-700 dark:text-slate-300">Pull from 3E / API dataset</span>
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={editDefDatasetKey}
+                          onChange={(e) => setEditDefDatasetKey(e.target.value)}
+                          className="px-2 py-1 text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                        >
+                          <option value="">Custom list</option>
+                          {datasets.map((ds) => (
+                            <option key={ds.key} value={ds.key}>
+                              {ds.label} ({ds.count})
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!editDefDatasetKey || loadingDataset}
+                          onClick={() => void loadDatasetInto(editDefDatasetKey, 'edit')}
+                          className="px-2.5 py-1 text-[11px] font-medium bg-[#1E3A5F] text-white rounded hover:bg-[#162b47] disabled:opacity-40 whitespace-nowrap"
+                        >
+                          {loadingDataset ? 'Loading...' : 'Sync Options'}
+                        </button>
+                      </div>
+                    </div>
+                    <textarea
+                      rows={5}
+                      value={editDefOptionsText}
+                      onChange={(e) => setEditDefOptionsText(e.target.value)}
+                      placeholder={'One option per line (optional value: Label format)\ne.g. DIFC: DIFC (DFSA)\nADGM: ADGM (FSRA)'}
+                      className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingFieldDef(null)}
+                  className="px-4 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={savingDef}
+                  onClick={() => void handleSaveEditedFieldDef()}
+                  className="px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] disabled:opacity-50"
+                >
+                  {savingDef ? 'Saving...' : 'Save Field'}
                 </button>
               </div>
             </div>
@@ -1897,7 +2431,7 @@ export function ControlPlaneEditorTabs({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-xs text-slate-500">
-          Role-level initiation, visibility, drafting, approval, and configuration permissions for this category (including Executive Assistant).
+          Role-level initiation, visibility, drafting, approval, and configuration permissions for this category (including Executive Assistant). <span className="font-medium text-slate-700 dark:text-slate-300">Saves independently from draft version changes.</span>
         </p>
         {canManage && (
           <button

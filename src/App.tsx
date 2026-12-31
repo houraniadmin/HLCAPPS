@@ -20,6 +20,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getUserRoles } from './lib/roles';
 import {
   computeEffectiveAccess,
+  FUNCTION_PERMISSIONS,
   PAGE_KEYS,
   PAGE_PERMISSIONS,
   type PagePermissionKey,
@@ -108,6 +109,7 @@ export default function App() {
   const [sessionEmail, setSessionEmail] = useState<string | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [ssoError, setSsoError] = useState<string | null>(null);
+  const [showAccessDetails, setShowAccessDetails] = useState(false);
 
   useEffect(() => {
     if (darkMode) {
@@ -287,6 +289,27 @@ export default function App() {
     return allItems.filter(([id]) => effectiveAccess.pages[id]);
   }, [effectiveAccess]);
 
+  const userRolesList = useMemo(
+    () => (data?.activeUser ? getUserRoles(data.activeUser) : []),
+    [data]
+  );
+
+  const grantedPagesList = useMemo(
+    () =>
+      effectiveAccess
+        ? PAGE_PERMISSIONS.filter((p) => effectiveAccess.pages[p.key]).map((p) => p.label)
+        : [],
+    [effectiveAccess]
+  );
+
+  const grantedFunctionsList = useMemo(
+    () =>
+      effectiveAccess
+        ? FUNCTION_PERMISSIONS.filter((f) => effectiveAccess.functions[f.key]).map((f) => f.label)
+        : [],
+    [effectiveAccess]
+  );
+
   useEffect(() => {
     if (!data || !effectiveAccess) return;
     if (!effectiveAccess.pages[section]) {
@@ -423,26 +446,67 @@ export default function App() {
               </div>
             )}
 
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-0.5 pt-1">
-              <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                {data.activeUser.name}
-              </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-1 pt-1">
               {data.ssoRequired && (
                 <div className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
                   M365 SSO Verified
                 </div>
               )}
               <div>
-                {getUserRoles(data.activeUser).length > 1 ? 'Roles: ' : 'Role: '}
-                <span className="font-mono text-slate-700 dark:text-slate-300">
-                  {getUserRoles(data.activeUser).join(', ')}
+                {userRolesList.length > 1 ? 'Roles: ' : 'Role: '}
+                <span className="font-mono text-slate-700 dark:text-slate-300 break-words">
+                  {userRolesList.join(', ')}
                 </span>
               </div>
-              <div>Office: {data.activeUser.office}</div>
-              <div>Practice: {data.activeUser.practice}</div>
-              <div>Dept: {data.activeUser.department}</div>
-              <div className="font-mono text-[10px] truncate">Entra: {data.activeUser.entraObjectId}</div>
-              <div>MFA Verified: {data.activeUser.mfaVerified ? 'Yes' : 'No'}</div>
+              <div>
+                Office: <span className="text-slate-700 dark:text-slate-300">{data.activeUser.office}</span>
+              </div>
+              <div className="pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowAccessDetails((v) => !v)}
+                  className="w-full flex items-center justify-between text-left text-[11px] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100"
+                >
+                  <span>
+                    Access: {grantedPagesList.length} pages · {grantedFunctionsList.length} perms
+                  </span>
+                  <span className="text-[10px] font-mono text-sky-700 dark:text-sky-400">
+                    {showAccessDetails ? 'Hide' : 'View'}
+                  </span>
+                </button>
+                {showAccessDetails && (
+                  <div className="mt-1.5 max-h-44 overflow-y-auto rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2 space-y-2 text-[10px]">
+                    <div>
+                      <div className="font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-0.5">
+                        Roles ({userRolesList.length})
+                      </div>
+                      <div className="font-mono text-slate-700 dark:text-slate-300 break-words">
+                        {userRolesList.join(', ') || 'None'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-0.5">
+                        Pages ({grantedPagesList.length})
+                      </div>
+                      <ul className="space-y-0.5 text-slate-700 dark:text-slate-300">
+                        {grantedPagesList.map((label) => (
+                          <li key={label}>{label}</li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div>
+                      <div className="font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-0.5">
+                        Permissions ({grantedFunctionsList.length})
+                      </div>
+                      <ul className="space-y-0.5 text-slate-700 dark:text-slate-300">
+                        {grantedFunctionsList.map((label) => (
+                          <li key={label}>{label}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                )}
+              </div>
               {data.ssoRequired && (
                 <button
                   type="button"
