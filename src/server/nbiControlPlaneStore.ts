@@ -24,7 +24,8 @@ import {
   writeEncryptedTextFileAtomic,
 } from './cryptoVault.ts';
 import { isPostgresOnlyMode } from './db.ts';
-import { inspectListingTable } from './elite3eListingStore.ts';
+import { getListingMeta, inspectListingTable, loadListingFromDb } from './elite3eListingStore.ts';
+import { loadLocalElite3ECatalog } from './elite3eLocalStore.ts';
 import { loadLocalElite3EOfficesSnapshot } from './elite3eOfficeStore.ts';
 import { loadLocalElite3EPracticesSnapshot } from './elite3ePracticeStore.ts';
 import { loadLocalElite3EPartnersSnapshot } from './elite3ePartnerStore.ts';
@@ -330,7 +331,7 @@ export function discoverExternalSystemColumns(): ExternalSystemColumn[] {
     });
   };
 
-  // Discover live Elite 3E listing columns from elite3eListingStore
+  // 1. Discover live Elite 3E listing columns from elite3eListingStore (Clients / Persons / Organizations)
   for (const table of ['clients', 'persons', 'organizations'] as const) {
     try {
       const inspected = inspectListingTable({ table, page: 1, pageSize: 1 });
@@ -344,42 +345,234 @@ export function discoverExternalSystemColumns(): ExternalSystemColumn[] {
           dataType: c.dataType,
           isMandatory: ['DisplayName', 'Number', 'ClientIndex', 'EntIndex'].includes(c.columnName),
           isReadOnly: ['ClientIndex', 'EntIndex', 'TimeStamp', 'Number'].includes(c.columnName),
-          description: c.mappedTo ? `Elite 3E live field mapped to ${c.mappedTo}` : `Elite 3E ${objectName} column`,
+          description: c.mappedTo
+            ? `Live synced · ${objectName} field mapped to ${c.mappedTo}`
+            : `Live synced · Elite 3E ${objectName} column`,
           mappedHint: c.mappedTo ?? undefined,
           sampleValues: c.sampleValues.slice(0, 3),
         });
       }
     } catch {
-      // Listing store may be empty on first cold start
+      // Listing store may be empty on cold start
     }
   }
 
-  // Always include canonical Elite 3E Client/Matter/Financial/Reference columns
+  // 2. Discover live keys from local Elite 3E catalog snapshot (matters, clients, parties, timekeepers, arBilling)
+  try {
+    const localCat = loadLocalElite3ECatalog();
+    if (localCat?.catalog) {
+      const domains: Array<[string, Array<Record<string, unknown>>]> = [
+        ['Clients', (localCat.catalog.clients ?? []) as unknown as Array<Record<string, unknown>>],
+        ['Matters', (localCat.catalog.matters ?? []) as unknown as Array<Record<string, unknown>>],
+        ['Persons', (localCat.catalog.parties ?? []) as unknown as Array<Record<string, unknown>>],
+        ['Timekeepers', (localCat.catalog.timekeepers ?? []) as unknown as Array<Record<string, unknown>>],
+        ['Financials', (localCat.catalog.arBilling ?? []) as unknown as Array<Record<string, unknown>>],
+      ];
+      for (const [objName, rows] of domains) {
+        if (!Array.isArray(rows) || rows.length === 0) continue;
+        const sampleKeys = new Map<string, { type: string; samples: Set<string> }>();
+        for (const r of rows.slice(0, 40)) {
+          if (!r || typeof r !== 'object') continue;
+          for (const [rk, rv] of Object.entries(r)) {
+            if (rk === 'raw' || rk === 'rawJson') continue;
+            if (!sampleKeys.has(rk)) sampleKeys.set(rk, { type: 'string', samples: new Set() });
+            const entry = sampleKeys.get(rk)!;
+            if (rv !== null && rv !== undefined && rv !== '') {
+              entry.type =
+                typeof rv === 'number'
+                  ? 'number'
+                  : typeof rv === 'boolean'
+                    ? 'boolean'
+                    : typeof rv === 'string' && /^\d{4}-\d{2}-\d{2}/.test(rv)
+                      ? 'date'
+                      : 'string';
+              if (entry.samples.size < 3 && (typeof rv === 'string' || typeof rv === 'number')) {
+                entry.samples.add(String(rv).slice(0, 40));
+              }
+            }
+          }
+        }
+        for (const [rk, meta] of sampleKeys.entries()) {
+          push({
+            systemName: 'elite_3e',
+            objectName: objName,
+            columnName: rk,
+            dataType: meta.type,
+            isMandatory: false,
+            isReadOnly: false,
+            description: `Live synced · Cached Elite 3E ${objName} attribute`,
+            sampleValues: [...meta.samples],
+          });
+        }
+      }
+    }
+  } catch {
+    // Local catalog may not be synced yet
+  }
+
+  // 3. Comprehensive Canonical Elite 3E Schema Catalog across all core objects
   const officeCount = loadLocalElite3EOfficesSnapshot().offices.length;
   const practiceCount = loadLocalElite3EPracticesSnapshot().practices.length;
   const partnerCount = loadLocalElite3EPartnersSnapshot().partners.length;
 
   const canonical3E: Array<[string, string, string, boolean, boolean, string, string?]> = [
-    ['Clients', 'ClientIndex', 'number', true, true, 'Unique Elite 3E client key', 'client_lookup'],
+    // Clients
+    ['Clients', 'ClientIndex', 'number', true, true, 'Unique Elite 3E client internal key', 'client_lookup'],
     ['Clients', 'Number', 'string', true, true, 'Formatted Elite 3E client number', 'client_lookup'],
     ['Clients', 'DisplayName', 'string', true, false, 'Legal client display name', 'client_name_en'],
-    ['Clients', 'OpenTkprRel.DisplayName', 'string', true, false, 'Opening / responsible partner', 'responsible_partner_id'],
-    ['Clients', 'CliStatusType', 'string', false, true, 'Client status code', 'current_snapshot_summary'],
+    ['Clients', 'AltNumber', 'string', false, false, 'Legacy or alternate client reference number'],
+    ['Clients', 'SortString', 'string', false, false, 'Client alphabetical sort name'],
+    ['Clients', 'Entity', 'number', false, true, 'Linked master Entity index'],
+    ['Clients', 'CliType', 'string', true, false, 'Client type (Individual / Corporate / Government / Trust)', 'client_type'],
+    ['Clients', 'CliStatusType', 'string', false, true, 'Client status code (Active / Inactive / Hold / Closed)', 'current_snapshot_summary'],
+    ['Clients', 'OpenDate', 'date', false, true, 'Date client was opened in Elite 3E'],
+    ['Clients', 'CloseDate', 'date', false, false, 'Date client was closed'],
+    ['Clients', 'OpenTkpr', 'string', true, false, `Opening partner (${partnerCount} synced)`, 'responsible_partner_id'],
+    ['Clients', 'OpenTkprRel.DisplayName', 'string', true, false, 'Opening / responsible partner display name', 'responsible_partner_id'],
+    ['Clients', 'BillTkpr', 'string', false, false, 'Billing partner'],
+    ['Clients', 'SpvTkpr', 'string', false, false, 'Supervising partner'],
+    ['Clients', 'Office', 'string', true, false, `Primary client office (${officeCount} synced)`, 'office'],
+    ['Clients', 'Currency', 'string', true, false, 'Default client billing currency', 'currency'],
+    ['Clients', 'CreditLimit', 'number', false, false, 'Approved client credit limit'],
+    ['Clients', 'TaxArea', 'string', false, false, 'Client tax / VAT jurisdiction'],
+    ['Clients', 'InvoiceSite', 'string', false, false, 'Primary billing address site'],
+    ['Clients', 'StmtSite', 'string', false, false, 'Statement delivery address site'],
+    ['Clients', 'ReferralSource', 'string', false, false, 'Originating referral source'],
+    ['Clients', 'Narrative', 'string', false, false, 'Internal client narrative / notes'],
+    ['Clients', 'IsPayor', 'boolean', false, false, 'Indicates whether client acts as payor'],
+    ['Clients', 'ConflictStatus', 'string', false, true, 'Latest conflicts clearance status'],
+    ['Clients', 'KYCExpiryDate_CCC', 'date', false, false, 'Client KYC / CDD renewal expiry date'],
+    ['Clients', 'ArabicName_CCC', 'string', false, false, 'Official Arabic client legal name', 'client_name_ar'],
+    ['Clients', 'Industry_CCC', 'string', false, false, 'Client industry / business sector'],
+    ['Clients', 'GroupParent_CCC', 'string', false, false, 'Ultimate parent / corporate group name'],
+
+    // Matters
+    ['Matters', 'MattIndex', 'number', true, true, 'Unique Elite 3E matter internal key'],
     ['Matters', 'Number', 'string', true, true, 'Assigned matter number', 'existing_matter_number'],
     ['Matters', 'DisplayName', 'string', true, false, 'Matter title in Elite 3E', 'matter_title'],
+    ['Matters', 'AltNumber', 'string', false, false, 'Legacy or client-side matter reference'],
+    ['Matters', 'Description', 'string', true, false, 'Detailed matter description / scope of work', 'scope_summary'],
+    ['Matters', 'Client', 'number', true, true, 'Linked Elite 3E client index'],
+    ['Matters', 'ClientNumber', 'string', true, true, 'Formatted parent client number', 'client_lookup'],
+    ['Matters', 'OpenDate', 'date', false, true, 'Matter opening date'],
+    ['Matters', 'CloseDate', 'date', false, false, 'Matter close date', 'prior_closure_date'],
+    ['Matters', 'MattStatus', 'string', false, true, 'Matter status code (Open / Closed / Hold / Inactive)'],
+    ['Matters', 'MattType', 'string', false, false, 'Matter type / engagement classification'],
+    ['Matters', 'MattCategory', 'string', false, false, 'Matter category / billing arrangement'],
     ['Matters', 'Office', 'string', true, false, `Billing office (${officeCount} synced)`, 'office'],
+    ['Matters', 'Department', 'string', false, false, 'Firm department code'],
+    ['Matters', 'Section', 'string', false, false, 'Sub-practice section code'],
     ['Matters', 'PracGroup', 'string', true, false, `Practice group (${practiceCount} synced)`, 'practice_area'],
     ['Matters', 'OpenTkpr', 'string', true, false, `Responsible partner (${partnerCount} synced)`, 'responsible_partner_id'],
+    ['Matters', 'BillTkpr', 'string', false, false, 'Billing timekeeper'],
+    ['Matters', 'SpvTkpr', 'string', false, false, 'Supervising partner'],
+    ['Matters', 'RspTkpr', 'string', false, false, 'Originating / relationship partner'],
     ['Matters', 'Currency', 'string', true, false, 'Matter billing currency', 'currency'],
-    ['Matters', 'CloseDate', 'date', false, false, 'Matter close date', 'prior_closure_date'],
-    ['Matters', 'TrustBalance', 'number', false, true, 'Live client trust account balance (AED)', 'trust_balance_aed'],
-    ['Matters', 'UnbilledWIP', 'number', false, true, 'Live unbilled WIP amount (AED)', 'unbilled_wip_aed'],
-    ['Matters', 'OverdueAR', 'number', false, true, 'Live overdue AR balance (AED)', 'overdue_ar_aed'],
-    ['Persons', 'SSNumber', 'string', false, false, 'Emirates ID / Passport number', 'emirates_id'],
-    ['Persons', 'ID_PassportExpDt_CCC', 'date', false, false, 'Individual ID / Passport expiry', 'trade_license_expiry'],
-    ['Organizations', 'TradeLicCRExpDt_CCC', 'date', false, false, 'Trade licence / CR expiry', 'trade_license_expiry'],
-    ['Organizations', 'DUNSNumber', 'string', false, false, 'Trade licence / registration ref', 'regulator_license_ref'],
+    ['Matters', 'BillingInstruc', 'string', false, false, 'Special billing / OCG instructions'],
+    ['Matters', 'IsProBono', 'boolean', false, false, 'Pro bono matter flag'],
+    ['Matters', 'IsFeeCap', 'boolean', false, false, 'Fee cap / fixed-fee indicator'],
+    ['Matters', 'FeeCapAmount', 'number', false, false, 'Approved fee cap or retainer amount'],
+    ['Matters', 'EstimatedValue', 'number', false, false, 'Estimated matter / fee value (AED)', 'estimated_value_aed'],
+    ['Matters', 'TimeTaxCode', 'string', false, false, 'VAT / tax code applied to time entries'],
+    ['Matters', 'CostTaxCode', 'string', false, false, 'VAT / tax code applied to disbursements'],
+    ['Matters', 'BillSite', 'string', false, false, 'Matter billing address site'],
+    ['Matters', 'Language', 'string', false, false, 'Billing / invoice language (EN / AR)'],
+    ['Matters', 'ConflictCheckDate', 'date', false, true, 'Last cleared conflicts check date'],
+    ['Matters', 'EngagementLetterDt', 'date', false, false, 'Executed engagement letter date'],
+    ['Matters', 'Jurisdiction_CCC', 'string', false, false, 'Governing jurisdiction (DIFC / ADGM / Onshore / KSA)', 'jurisdiction'],
+    ['Matters', 'SourceOfFunds_CCC', 'string', false, false, 'AML source of funds declaration'],
+    ['Matters', 'SourceOfWealth_CCC', 'string', false, false, 'AML source of wealth declaration'],
+    ['Matters', 'MatterRiskBand_CCC', 'string', false, true, 'Calculated AML risk band (Low / Medium / High)'],
+    ['Matters', 'Narrative', 'string', false, false, 'Internal matter narrative / notes'],
+
+    // Persons (Individuals)
+    ['Persons', 'EntIndex', 'number', true, true, 'Unique Elite 3E entity index for individual'],
+    ['Persons', 'DisplayName', 'string', true, false, 'Individual full legal name', 'client_name_en'],
+    ['Persons', 'FirstName', 'string', false, false, 'Individual given / first name'],
+    ['Persons', 'MiddleName', 'string', false, false, 'Individual middle name'],
+    ['Persons', 'LastName', 'string', false, false, 'Individual surname / family name'],
+    ['Persons', 'Prefix', 'string', false, false, 'Salutation / title (Mr, Ms, Dr, HE)'],
+    ['Persons', 'BirthDate', 'date', false, false, 'Date of birth (KYC mandatory for individuals)'],
+    ['Persons', 'PlaceOfBirth_CCC', 'string', false, false, 'Country / city of birth'],
+    ['Persons', 'Nationality_CCC', 'string', false, false, 'Primary nationality / citizenship'],
+    ['Persons', 'ResidenceCountry_CCC', 'string', false, false, 'Country of current residence'],
+    ['Persons', 'Occupation_CCC', 'string', false, false, 'Occupation / principal employment'],
+    ['Persons', 'SSNumber', 'string', false, false, 'Emirates ID / National ID / Passport number', 'emirates_id'],
+    ['Persons', 'ID_PassportExpDt_CCC', 'date', false, false, 'Individual ID / Passport expiry date', 'trade_license_expiry'],
+    ['Persons', 'TaxID', 'string', false, false, 'Personal tax identification number'],
+    ['Persons', 'ClientPEP_CCC', 'boolean', false, false, 'Politically Exposed Person (PEP) flag'],
+    ['Persons', 'EmailAddr', 'string', false, false, 'Primary individual email address'],
+    ['Persons', 'PhoneNumber', 'string', false, false, 'Primary individual phone / mobile'],
+    ['Persons', 'ArabicName_CCC', 'string', false, false, 'Individual full name in Arabic', 'client_name_ar'],
+    ['Persons', 'RiskScore_CCC', 'number', false, true, 'AML individual risk score'],
+
+    // Organizations (Companies / Trusts / Government)
+    ['Organizations', 'EntIndex', 'number', true, true, 'Unique Elite 3E entity index for organization'],
+    ['Organizations', 'DisplayName', 'string', true, false, 'Registered legal entity name', 'client_name_en'],
+    ['Organizations', 'AltName', 'string', false, false, 'Trading name / former name / alias'],
+    ['Organizations', 'ArabicName_CCC', 'string', false, false, 'Registered legal entity name in Arabic', 'client_name_ar'],
+    ['Organizations', 'OrganizationType', 'string', false, false, 'Entity classification (LLC, PJSC, Trust, Gov)'],
+    ['Organizations', 'LegalForm_CCC', 'string', false, false, 'Legal form / corporate vehicle type'],
+    ['Organizations', 'DunBNumber', 'string', false, false, 'Trade licence / commercial registration (CR) number', 'regulator_license_ref'],
+    ['Organizations', 'IssuingAuthority_CCC', 'string', false, false, 'Licensing / free-zone authority (DED, DIFC, ADGM)'],
+    ['Organizations', 'IncorporationDate_CCC', 'date', false, false, 'Date of incorporation / establishment'],
+    ['Organizations', 'TradeLicCRExpDt_CCC', 'date', false, false, 'Trade licence / CR expiry date', 'trade_license_expiry'],
+    ['Organizations', 'TaxID', 'string', false, false, 'Tax Registration Number (TRN / VAT ID)'],
+    ['Organizations', 'CountryOfIncorp_CCC', 'string', false, false, 'Country of incorporation'],
+    ['Organizations', 'Industry_CCC', 'string', false, false, 'Primary industry / business activity'],
+    ['Organizations', 'ParentEntity_CCC', 'string', false, false, 'Immediate or ultimate parent company'],
+    ['Organizations', 'AuthSignatory_CCC', 'string', false, false, 'Authorized signatory full name'],
+    ['Organizations', 'UBOVerified_CCC', 'boolean', false, false, 'UBO (25%+) verification complete flag'],
+    ['Organizations', 'Website', 'string', false, false, 'Official company website URL'],
+    ['Organizations', 'RiskScore_CCC', 'number', false, true, 'AML organization risk score'],
+
+    // Sites & Addresses
+    ['Sites', 'SiteIndex', 'number', false, true, 'Unique address site internal index'],
+    ['Sites', 'Description', 'string', false, false, 'Address label (Registered / Billing / Branch)'],
+    ['Sites', 'Street', 'string', false, false, 'Registered / billing street address'],
+    ['Sites', 'City', 'string', false, false, 'City / Emirate'],
+    ['Sites', 'State', 'string', false, false, 'State / Province / Free Zone'],
+    ['Sites', 'ZipCode', 'string', false, false, 'Postal / PO Box code'],
+    ['Sites', 'Country', 'string', false, false, 'Country ISO code'],
+    ['Sites', 'EmailAddr', 'string', false, false, 'Billing contact email address'],
+    ['Sites', 'Phone', 'string', false, false, 'Office / billing telephone'],
+    ['Sites', 'IsBilling', 'boolean', false, false, 'Default billing address indicator'],
+    ['Sites', 'IsRegistered', 'boolean', false, false, 'Registered legal address indicator'],
+
+    // Financials (AR / WIP / Trust)
+    ['Financials', 'TrustBalance', 'number', false, true, 'Live client trust account balance (AED)', 'trust_balance_aed'],
+    ['Financials', 'UnbilledWIP', 'number', false, true, 'Live unbilled WIP amount (AED)', 'unbilled_wip_aed'],
+    ['Financials', 'UnbilledHours', 'number', false, true, 'Total unbilled time hours'],
+    ['Financials', 'OverdueAR', 'number', false, true, 'Live overdue AR balance (AED)', 'overdue_ar_aed'],
+    ['Financials', 'CurrentAR', 'number', false, true, 'Current (0-30 days) AR balance (AED)'],
+    ['Financials', 'AR30Plus', 'number', false, true, 'Aged AR 31-60 days (AED)'],
+    ['Financials', 'AR60Plus', 'number', false, true, 'Aged AR 61-90 days (AED)'],
+    ['Financials', 'AR90Plus', 'number', false, true, 'Aged AR 90+ days (AED)'],
+    ['Financials', 'TotalBilledYTD', 'number', false, true, 'Total billed amount year-to-date (AED)'],
+    ['Financials', 'TotalCollectedYTD', 'number', false, true, 'Total collections year-to-date (AED)'],
+    ['Financials', 'CreditHold', 'boolean', false, true, 'Active Elite 3E credit hold status'],
+    ['Financials', 'LastInvoiceDate', 'date', false, true, 'Most recent posted invoice date'],
+
+    // Timekeepers / Partners
+    ['Timekeepers', 'TkprIndex', 'number', false, true, 'Unique Elite 3E timekeeper key'],
+    ['Timekeepers', 'Number', 'string', false, true, 'Timekeeper code / number'],
+    ['Timekeepers', 'DisplayName', 'string', false, true, 'Timekeeper full display name'],
+    ['Timekeepers', 'EmailAddr', 'string', false, true, 'Timekeeper firm email address'],
+    ['Timekeepers', 'Title', 'string', false, true, 'Role / title (Partner, Counsel, Associate)'],
+    ['Timekeepers', 'Office', 'string', false, true, 'Assigned home office code'],
+    ['Timekeepers', 'PracticeGroup', 'string', false, true, 'Assigned practice group'],
+    ['Timekeepers', 'IsPartner', 'boolean', false, true, 'Partner-level indicator'],
+
+    // Offices & Practice Groups
+    ['Offices', 'OfficeCode', 'string', true, true, 'Elite 3E office code (DXB, AUH, RUH, etc.)', 'office'],
+    ['Offices', 'OfficeName', 'string', false, true, 'Office full display name'],
+    ['Offices', 'Jurisdiction', 'string', false, true, 'Governing office jurisdiction'],
+    ['Offices', 'Currency', 'string', false, true, 'Office base currency'],
+    ['PracticeGroups', 'PracticeCode', 'string', true, true, 'Elite 3E practice group code', 'practice_area'],
+    ['PracticeGroups', 'PracticeName', 'string', false, true, 'Practice group display name'],
+    ['PracticeGroups', 'AmlDefaultInScope', 'boolean', false, true, 'Default AML in-scope classification'],
   ];
+
   for (const [obj, col, dt, mand, ro, desc, hint] of canonical3E) {
     push({
       systemName: 'elite_3e',
@@ -394,7 +587,7 @@ export function discoverExternalSystemColumns(): ExternalSystemColumn[] {
     });
   }
 
-  // Canonical Bridger, SharePoint (NBI-Arc), iManage, NEXL columns
+  // 4. Canonical Bridger, SharePoint (NBI-Arc), iManage (Paused), NEXL columns
   const extras: Array<[NbiExternalSystem, string, string, string, boolean, boolean, string, string?]> = [
     ['bridger', 'EntitySearch', 'FullName', 'string', true, false, 'Screened legal/individual name', 'client_name_en'],
     ['bridger', 'EntitySearch', 'EntityType', 'string', true, false, 'Individual or Business', 'client_type'],
@@ -404,10 +597,10 @@ export function discoverExternalSystemColumns(): ExternalSystemColumn[] {
     ['sharepoint', 'NBI-Arc', 'ClientNumber', 'string', true, true, '3E client number subfolder', 'client_lookup'],
     ['sharepoint', 'NBI-Arc', 'KYCFolderPath', 'string', true, false, '/{nbi_archive_code}/{client_no}/KYC/{YYYY}/', 'nbi_archive_code'],
     ['sharepoint', 'NBI-Arc', 'DocumentExpiryDate', 'date', false, false, 'Document expiry metadata', 'trade_license_expiry'],
-    ['imanage', 'Workspace', 'WorkspaceName', 'string', true, false, 'Provisioned iManage workspace name', 'matter_title'],
-    ['imanage', 'Workspace', 'ClientId', 'string', true, false, 'Linked 3E client ID', 'client_lookup'],
-    ['imanage', 'Workspace', 'MatterId', 'string', true, false, 'Linked 3E matter ID', 'existing_matter_number'],
-    ['imanage', 'Workspace', 'EthicalWallGroup', 'string', false, false, 'Deny-list ethical wall security group', 'adverse_parties'],
+    ['imanage', 'Workspace', 'WorkspaceName', 'string', true, false, 'Provisioned iManage workspace name (paused)', 'matter_title'],
+    ['imanage', 'Workspace', 'ClientId', 'string', true, false, 'Linked 3E client ID (paused)', 'client_lookup'],
+    ['imanage', 'Workspace', 'MatterId', 'string', true, false, 'Linked 3E matter ID (paused)', 'existing_matter_number'],
+    ['imanage', 'Workspace', 'EthicalWallGroup', 'string', false, false, 'Deny-list ethical wall security group (paused)', 'adverse_parties'],
     ['nexl', 'Opportunity', 'CompanyName', 'string', false, true, 'Originating NEXL CRM company', 'client_name_en'],
     ['nexl', 'Opportunity', 'RelationshipPartner', 'string', false, true, 'Originating partner in NEXL', 'responsible_partner_id'],
   ];
@@ -2534,10 +2727,33 @@ export async function upsertMasterFieldDefinition(
   return def;
 }
 
+export async function batchUpsertMasterFieldDefinitions(
+  pool: Pool | null,
+  params: {
+    fields: Array<Omit<NbiFieldDefinition, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }>;
+    actor: { id: string; name: string; role: Role; practice?: string };
+  }
+): Promise<NbiFieldDefinition[]> {
+  const results: NbiFieldDefinition[] = [];
+  for (const field of params.fields) {
+    const saved = await upsertMasterFieldDefinition(pool, { field, actor: params.actor });
+    results.push(saved);
+  }
+  return results;
+}
+
 export async function syncExternalSystemColumns(
   pool: Pool | null,
   actor: { id: string; name: string; role: Role; practice?: string }
-): Promise<{ syncedCount: number; columns: ExternalSystemColumn[] }> {
+): Promise<{ syncedCount: number; liveListingAvailable: boolean; columns: ExternalSystemColumn[] }> {
+  if (pool && !getListingMeta().hasData) {
+    try {
+      await loadListingFromDb(pool);
+    } catch {
+      // Proceed with canonical + cached schema
+    }
+  }
+  const liveListingAvailable = getListingMeta().hasData;
   const discovered = discoverExternalSystemColumns();
   const snap = getNbiControlPlaneSnapshot();
 
@@ -2580,7 +2796,7 @@ export async function syncExternalSystemColumns(
 
   snap.externalColumns = discovered;
   commitCache(snap);
-  return { syncedCount: discovered.length, columns: discovered };
+  return { syncedCount: discovered.length, liveListingAvailable, columns: discovered };
 }
 
 export function findUnmappedRequiredColumns(versionId: string): ExternalSystemColumn[] {

@@ -22,9 +22,14 @@ import {
   SyncedFieldLockToggle,
 } from './nbi-intake/CategoryGuidedPanel';
 import {
+  computeMissingMandatoryControlPlaneFields,
+  ControlPlaneFieldsRenderer,
+} from './nbi-intake/ControlPlaneFieldsRenderer';
+import {
   DynamicGatePreviewRail,
   type LiveGatePreviewResult,
 } from './nbi-intake/DynamicGatePreviewRail';
+import type { NbiCategoryVersion, NbiFieldDefinition } from '../types/nbiControlPlane';
 import {
   DynamicFormSectionConfig,
   Jurisdiction,
@@ -232,6 +237,10 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
   >({});
   const [simulation, setSimulation] = useState<LiveGatePreviewResult | null>(null);
   const [simLoading, setSimLoading] = useState(false);
+  const [activeCategorySchema, setActiveCategorySchema] = useState<{
+    version: NbiCategoryVersion;
+    fieldDefinitions: NbiFieldDefinition[];
+  } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -314,6 +323,30 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
   ]);
 
   useEffect(() => {
+    if (!activeLauncherCat?.id) {
+      setActiveCategorySchema(null);
+      return;
+    }
+    let active = true;
+    apiRequest<{
+      ok: boolean;
+      version: NbiCategoryVersion;
+      fieldDefinitions: NbiFieldDefinition[];
+    }>(`/api/nbi-control-plane/launcher/${encodeURIComponent(activeLauncherCat.id)}/schema`, data.activeUser.id)
+      .then((res) => {
+        if (!active) return;
+        setActiveCategorySchema({ version: res.version, fieldDefinitions: res.fieldDefinitions });
+      })
+      .catch(() => {
+        if (!active) return;
+        setActiveCategorySchema(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeLauncherCat?.id, data.activeUser.id]);
+
+  useEffect(() => {
     if (!activeLauncherCat?.activeVersionId) {
       setSimulation(null);
       return;
@@ -321,7 +354,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
     let active = true;
     const timer = window.setTimeout(() => {
       setSimLoading(true);
-      apiRequest<{ ok: boolean; simulation: LiveGatePreviewResult }>(
+      apiRequest<{ ok: boolean; evaluation?: LiveGatePreviewResult; simulation?: LiveGatePreviewResult }>(
         `/api/nbi-control-plane/versions/${activeLauncherCat.activeVersionId}/simulate`,
         data.activeUser.id,
         {
@@ -333,6 +366,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
               jurisdiction,
               client_type: clientType,
               is_urgent: urgentOpeningRequested,
+              urgency_flag: urgentOpeningRequested,
               urgency_reason: urgentOpeningReason,
               handles_escrow_or_client_funds:
                 Boolean(dynamicValues.handles_escrow_or_client_funds) ||
@@ -356,7 +390,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
       )
         .then((res) => {
           if (!active) return;
-          setSimulation(res.simulation ?? null);
+          setSimulation(res.evaluation ?? res.simulation ?? null);
         })
         .catch(() => {
           if (!active) return;
@@ -409,6 +443,45 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
     () => data.personas.filter((p) => p.active !== false && userHasRole(p, 'responsible_partner')),
     [data.personas]
   );
+
+  // Fields already rendered natively in Step 1 / Step 2 / Guided Panels to avoid duplicates
+  const coreIntakeSkipKeys = useMemo(() => {
+    const keys = new Set<string>([
+      'client_lookup',
+      'existing_matter_number',
+      'office',
+      'practice_area',
+      'responsible_partner_id',
+      'client_name_en',
+      'client_name_ar',
+      'client_type',
+      'jurisdiction',
+      'matter_title',
+      'scope_summary',
+      'estimated_value_aed',
+    ]);
+    if (requestType === 'matter_closure') {
+      keys.add('trust_balance_aed');
+      keys.add('unbilled_wip_aed');
+      keys.add('overdue_ar_aed');
+      keys.add('retention_years');
+      keys.add('finance_signoff_confirmed');
+      keys.add('legal_hold_active');
+    }
+    return keys;
+  }, [requestType]);
+
+  const missingControlPlaneFields = useMemo(() => {
+    if (!activeCategorySchema) return [];
+    return computeMissingMandatoryControlPlaneFields({
+      version: activeCategorySchema.version,
+      fieldDefinitions: activeCategorySchema.fieldDefinitions,
+      values: dynamicValues,
+      evaluation: simulation,
+      showArabicFields,
+      skipFieldKeys: coreIntakeSkipKeys,
+    });
+  }, [activeCategorySchema, dynamicValues, simulation, showArabicFields, coreIntakeSkipKeys]);
   const threeEPractices = useMemo(() => {
     const fallback = ['Corporate M&A', 'Disputes & Arbitration', 'Banking & Finance', 'Real Estate'];
     const synced = data.threeECatalog?.practices ?? [];
@@ -781,6 +854,12 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
       setError('Urgent Opening requests require a documented urgency rationale.');
       return;
     }
+    if (submitNow && missingControlPlaneFields.length > 0) {
+      setError(
+        `Required NBI Control Plane fields missing: ${missingControlPlaneFields.map((f) => f.label).join(', ')}. Complete them in Step 3 or save as Draft.`
+      );
+      return;
+    }
     setSubmitting(true);
     try {
       const submissionKey =
@@ -863,7 +942,8 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
   const g0Ready =
     Boolean(clientNameEn.trim() || selectedPartyId) &&
     Boolean(adverseNameEn.trim() || adverseConfirmedNone) &&
-    Boolean(duplicateCheckDoneAt);
+    Boolean(duplicateCheckDoneAt) &&
+    missingControlPlaneFields.length === 0;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
@@ -1651,9 +1731,46 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
             </div>
           )}
 
-          {/* STEP 3: Conditional Form Sections (DB-Driven) & AML Inputs */}
+          {/* STEP 3: Control Plane Dynamic Fields + Conditional Form Sections & AML Inputs */}
           {step === 3 && (
             <div className="space-y-5">
+              {/* Live Control Plane designed sections & fields */}
+              {activeCategorySchema && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      Category Fields ({activeCategorySchema.version.versionLabel} · Designed in NBI Control Plane)
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      Client type: <span className="font-mono">{clientType}</span>
+                      {simulation ? ` · ${simulation.visibleFieldKeys.length} visible` : ''}
+                    </span>
+                  </div>
+                  <ControlPlaneFieldsRenderer
+                    version={activeCategorySchema.version}
+                    fieldDefinitions={activeCategorySchema.fieldDefinitions}
+                    values={dynamicValues}
+                    onChangeValue={updateDynamicValue}
+                    evaluation={simulation}
+                    showArabicFields={showArabicFields}
+                    proposedUpdates={proposedFieldUpdates}
+                    onChangeProposed={updateProposedField}
+                    skipFieldKeys={coreIntakeSkipKeys}
+                    catalogContext={{
+                      partners: partners.map((p) => ({ id: p.id, name: p.name })),
+                      offices: (data.threeECatalog?.offices ?? []).map((o) => ({
+                        code: o.officeCode || o.officeName,
+                        name: o.officeName || o.officeCode,
+                      })),
+                      practices: (data.threeECatalog?.practices ?? []).map((pr) => ({
+                        code: pr.practiceCode || pr.practiceName,
+                        name: pr.practiceName || pr.practiceCode,
+                      })),
+                    }}
+                  />
+                </div>
+              )}
+
               {/* Dynamically rendered sections from active FormConfigVersion */}
               {visibleDynamicSections.length > 0 && (
                 <div className="space-y-3">
@@ -1876,6 +1993,22 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                       </span>
                     </span>
                   </div>
+                  {activeCategorySchema && (
+                    <div
+                      className={`flex items-center gap-2 md:col-span-2 ${
+                        missingControlPlaneFields.length === 0
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-red-600'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {missingControlPlaneFields.length === 0
+                          ? 'All required NBI Control Plane fields completed'
+                          : `Missing required fields: ${missingControlPlaneFields.map((f) => f.label).join(', ')}`}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 

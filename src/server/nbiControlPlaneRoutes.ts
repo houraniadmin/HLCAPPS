@@ -7,10 +7,12 @@ import { getCachedAccessMatrix } from './accessMatrixStore.ts';
 import { getActiveDbPool } from './db.ts';
 import {
   approveAndPublishVersion,
+  batchUpsertMasterFieldDefinitions,
   buildCategoryPayloadForRequest,
   canUserRolesInitiateCategory,
   createCustomCategory,
   createDraftVersionFromExisting,
+  discoverExternalSystemColumns,
   findUnmappedRequiredColumns,
   getNbiControlPlaneSnapshot,
   getNbiControlPlaneStorageStatus,
@@ -23,6 +25,7 @@ import {
   upsertMasterFieldDefinition,
 } from './nbiControlPlaneStore.ts';
 import { evaluateCategoryVersion } from './nbiRuleEngine.ts';
+import type { ExternalSystemColumn, NbiCategoryVersion } from '../types/nbiControlPlane.ts';
 
 export interface NbiControlPlaneRouteDeps {
   state: {
@@ -59,6 +62,21 @@ function resolveHttpErrorStatus(err: unknown): number {
   if (msg.includes('maker-checker') || msg.includes('cannot approve')) return 403;
   if (msg.includes('already exists') || msg.includes('only draft') || msg.includes('only pending')) return 409;
   return 400;
+}
+
+function mergeExternalColumns(stored: ExternalSystemColumn[]): ExternalSystemColumn[] {
+  const discovered = discoverExternalSystemColumns();
+  const byKey = new Map<string, ExternalSystemColumn>();
+  for (const col of stored) {
+    byKey.set(`${col.systemName}:${col.objectName}:${col.columnName}`.toLowerCase(), col);
+  }
+  for (const col of discovered) {
+    const key = `${col.systemName}:${col.objectName}:${col.columnName}`.toLowerCase();
+    if (!byKey.has(key)) {
+      byKey.set(key, col);
+    }
+  }
+  return Array.from(byKey.values());
 }
 
 function computeInFlightCounts(requests: IntakeRequest[]): Map<string, number> {
@@ -110,6 +128,49 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
       });
 
     res.json({ ok: true, showArabicFields, categories: items });
+  });
+
+  // 1b. Active category form schema for dynamic NewRequestModal rendering
+  app.get('/api/nbi-control-plane/launcher/:id/schema', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!actor || actor.role === 'none') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const roles = getUserRoles(actor);
+    const snap = getNbiControlPlaneSnapshot();
+    const cat = snap.categories.find((c) => c.id === req.params.id || c.code === req.params.id);
+    if (!cat) return res.status(404).json({ error: 'Intake category not found.' });
+
+    const isAdmin = isControlPlaneAdmin(actor);
+    const canAccess =
+      isAdmin ||
+      (cat.status === 'active' &&
+        snap.permissions.some(
+          (p) => p.categoryId === cat.id && roles.includes(p.role) && (p.canInitiate || p.canView)
+        ));
+    if (!canAccess) {
+      return res.status(403).json({ error: 'Access denied to this intake category schema.' });
+    }
+
+    const version =
+      snap.versions.find((v) => v.id === cat.activeVersionId) ??
+      snap.versions.find((v) => v.categoryId === cat.id && v.status === 'published') ??
+      snap.versions.find((v) => v.categoryId === cat.id);
+    if (!version) return res.status(404).json({ error: 'No active schema version found.' });
+
+    res.json({
+      ok: true,
+      showArabicFields: state.complianceSettings?.showArabicFields !== false,
+      category: {
+        id: cat.id,
+        code: cat.code,
+        name: cat.name,
+        description: cat.description,
+        status: cat.status,
+      },
+      version,
+      fieldDefinitions: snap.fieldDefinitions,
+    });
   });
 
   // 2. Full admin category registry dashboard (with live in-flight request counts)
@@ -191,7 +252,7 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
       versions,
       permissions,
       fieldDefinitions: snap.fieldDefinitions,
-      externalColumns: snap.externalColumns,
+      externalColumns: mergeExternalColumns(snap.externalColumns),
     });
   });
 
@@ -502,6 +563,56 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     }
   });
 
+  app.post('/api/nbi-control-plane/fields/batch', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may manage master fields.' });
+    }
+    const body = (req.body ?? {}) as { fields?: Array<Record<string, unknown>> };
+    if (!Array.isArray(body.fields) || body.fields.length === 0) {
+      return res.status(400).json({ error: 'fields array is required.' });
+    }
+    if (body.fields.length > 50) {
+      return res.status(400).json({ error: 'Maximum 50 fields per batch.' });
+    }
+    const valid = body.fields
+      .filter((f) => f && f.fieldKey && f.labelEn && f.fieldType)
+      .map((f) => ({
+        fieldKey: String(f.fieldKey),
+        labelEn: String(f.labelEn),
+        labelAr: f.labelAr ? String(f.labelAr) : undefined,
+        fieldType: f.fieldType as never,
+        options: Array.isArray(f.options) ? (f.options as never[]) : [],
+        validation: f.validation && typeof f.validation === 'object' ? (f.validation as never) : {},
+        placeholder: f.placeholder ? String(f.placeholder) : undefined,
+        helpText: f.helpText ? String(f.helpText) : undefined,
+        isSensitivePii: Boolean(f.isSensitivePii),
+        isArabicField: Boolean(f.isArabicField),
+        sourceHint: f.sourceHint ? String(f.sourceHint) : undefined,
+        defaultThreeEColumn: f.defaultThreeEColumn ? String(f.defaultThreeEColumn) : undefined,
+        isActive: f.isActive !== false,
+      }));
+    if (valid.length === 0) {
+      return res.status(400).json({ error: 'Each field requires fieldKey, labelEn, and fieldType.' });
+    }
+    try {
+      const saved = await batchUpsertMasterFieldDefinitions(getActiveDbPool(), {
+        fields: valid,
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_MASTER_FIELDS_BATCH_SAVED',
+        objectType: 'NbiFieldDefinition',
+        objectId: 'BATCH',
+        afterValue: `savedCount=${saved.length} keys=${saved.map((x) => x.fieldKey).slice(0, 12).join(',')}`,
+        reason: 'Batch-added Elite 3E fields to NBI master field catalog',
+      });
+      res.json({ ok: true, fields: saved });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
   // 14. External system columns registry & live sync
   app.get('/api/nbi-control-plane/external-columns', (req: Request, res: Response) => {
     const actor = getActiveUser(req);
@@ -510,9 +621,10 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     }
     const systemFilter = typeof req.query.system === 'string' ? req.query.system.trim().toLowerCase() : '';
     const snap = getNbiControlPlaneSnapshot();
+    const merged = mergeExternalColumns(snap.externalColumns);
     const columns = systemFilter
-      ? snap.externalColumns.filter((c) => c.systemName === systemFilter)
-      : snap.externalColumns;
+      ? merged.filter((c) => c.systemName === systemFilter)
+      : merged;
     res.json({ ok: true, columns });
   });
 
@@ -579,6 +691,65 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     });
 
     res.json({ ok: true, versionId: version.id, versionLabel: version.versionLabel, evaluation: result });
+  });
+
+  // 16b. Live Draft Preview Simulator (evaluates unsaved in-memory draft without DB writes)
+  app.post('/api/nbi-control-plane/simulate-draft', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!actor || actor.role === 'none') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may preview unsaved drafts.' });
+    }
+    const snap = getNbiControlPlaneSnapshot();
+    const body = (req.body ?? {}) as {
+      version?: Partial<NbiCategoryVersion>;
+      form?: Record<string, unknown>;
+      threeE?: Record<string, unknown>;
+      context?: Record<string, unknown>;
+    };
+    const rawVer = body.version;
+    if (!rawVer || typeof rawVer !== 'object') {
+      return res.status(400).json({ error: 'version object is required.' });
+    }
+
+    const previewVersion: NbiCategoryVersion = {
+      id: typeof rawVer.id === 'string' ? rawVer.id : 'draft-preview',
+      categoryId: typeof rawVer.categoryId === 'string' ? rawVer.categoryId : 'preview',
+      versionNumber: typeof rawVer.versionNumber === 'number' ? rawVer.versionNumber : 0,
+      versionLabel: typeof rawVer.versionLabel === 'string' ? rawVer.versionLabel : 'Draft Preview',
+      workflowVersion: typeof rawVer.workflowVersion === 'string' ? rawVer.workflowVersion : 'wf-v2.2',
+      status: 'draft',
+      notes: typeof rawVer.notes === 'string' ? rawVer.notes : '',
+      draftedBy: actor.id,
+      draftedByName: actor.name,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      fields: Array.isArray(rawVer.fields) ? rawVer.fields : [],
+      rules: Array.isArray(rawVer.rules) ? rawVer.rules : [],
+      gates: Array.isArray(rawVer.gates) ? rawVer.gates : [],
+      approvals: Array.isArray(rawVer.approvals) ? rawVer.approvals : [],
+      mappings: Array.isArray(rawVer.mappings) ? rawVer.mappings : [],
+    };
+
+    const showArabicOverride =
+      typeof body.context?.showArabicFields === 'boolean'
+        ? body.context.showArabicFields
+        : state.complianceSettings?.showArabicFields !== false;
+
+    const result = evaluateCategoryVersion(previewVersion, snap.fieldDefinitions, {
+      form: body.form && typeof body.form === 'object' ? body.form : {},
+      threeE: body.threeE && typeof body.threeE === 'object' ? body.threeE : {},
+      context: {
+        ...(body.context && typeof body.context === 'object' ? body.context : {}),
+        showArabicFields: showArabicOverride,
+        userRole: actor.role,
+        userRoles: getUserRoles(actor),
+      },
+    });
+
+    res.json({ ok: true, versionId: previewVersion.id, versionLabel: previewVersion.versionLabel, evaluation: result });
   });
 
   // 17. Preview mapped outbound payload for a version & external system (ready for G7 Phase D)

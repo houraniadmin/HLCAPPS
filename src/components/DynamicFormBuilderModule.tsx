@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Clock,
+  Eye,
   FileCode2,
   GitBranch,
   Plus,
@@ -29,7 +30,9 @@ import type {
 } from '../types/nbiControlPlane';
 import { CategoryRegistryDashboard } from './nbi-control-plane/CategoryRegistryDashboard';
 import { ControlPlaneEditorTabs, type EditorTabId } from './nbi-control-plane/ControlPlaneEditorTabs';
+import { DraftIntakePreviewModal } from './nbi-control-plane/DraftIntakePreviewModal';
 import { DryRunSimulatorPanel } from './nbi-control-plane/DryRunSimulatorPanel';
+import { Elite3EFieldBrowserModal } from './nbi-control-plane/Elite3EFieldBrowserModal';
 import {
   formatCategoryStatusLabel,
   formatVersionStatusLabel,
@@ -98,6 +101,8 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
   const [cpBusy, setCpBusy] = useState(false);
   const [showRejectModal, setShowRejectModal] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
+  const [show3EBrowser, setShow3EBrowser] = useState(false);
+  const [showDraftPreview, setShowDraftPreview] = useState(false);
 
   const loadCategories = useCallback(async () => {
     setCpLoading(true);
@@ -647,6 +652,15 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                   ))}
                 </select>
 
+                <button
+                  type="button"
+                  onClick={() => setShowDraftPreview(true)}
+                  className="px-3.5 py-2 text-xs font-medium border border-[#1E3A5F] text-[#1E3A5F] dark:border-sky-500 dark:text-sky-400 bg-white dark:bg-slate-900 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Preview Form</span>
+                </button>
+
                 {cpCanManage && draftCopy.status !== 'draft' && draftCopy.status !== 'pending_approval' && (
                   <button
                     type="button"
@@ -800,6 +814,8 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
               setDetail((prev) => (prev ? { ...prev, externalColumns: cols } : prev))
             }
             onSavePermissions={() => void handleSavePermissions()}
+            onOpen3EBrowser={() => setShow3EBrowser(true)}
+            onOpenDraftPreview={() => setShowDraftPreview(true)}
             onFeedback={setFeedback}
           />
 
@@ -809,6 +825,60 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
             versionLabel={draftCopy.versionLabel}
             categoryCode={detail.category.code}
           />
+
+          {show3EBrowser && (
+            <Elite3EFieldBrowserModal
+              userId={data.activeUser.id}
+              versionId={draftCopy.id}
+              externalColumns={detail.externalColumns}
+              existingFieldKeys={new Set(draftCopy.fields.map((f) => f.fieldKey))}
+              existingSections={Array.from(new Set(draftCopy.fields.map((f) => f.sectionTitle))).filter(Boolean)}
+              onClose={() => setShow3EBrowser(false)}
+              onExternalColumnsSynced={(cols) =>
+                setDetail((prev) => (prev ? { ...prev, externalColumns: cols } : prev))
+              }
+              onFieldsAdded={({ newDefinitions, newCategoryFields, newMappings }) => {
+                setDetail((prev) => {
+                  if (!prev) return prev;
+                  const byId = new Map(prev.fieldDefinitions.map((f) => [f.id, f]));
+                  for (const d of newDefinitions) byId.set(d.id, d);
+                  return { ...prev, fieldDefinitions: Array.from(byId.values()) };
+                });
+                setDraftCopy((prev) => {
+                  if (!prev) return prev;
+                  const existingMapKeys = new Set(
+                    prev.mappings.map((m) => `${m.fieldKey}:${m.systemName}:${m.objectName}:${m.columnName}`.toLowerCase())
+                  );
+                  const dedupedMappings = newMappings.filter(
+                    (m) => !existingMapKeys.has(`${m.fieldKey}:${m.systemName}:${m.objectName}:${m.columnName}`.toLowerCase())
+                  );
+                  const baseOrder = prev.fields.length * 10;
+                  const orderedNewFields = newCategoryFields.map((nf, i) => ({
+                    ...nf,
+                    displayOrder: baseOrder + (i + 1) * 10,
+                  }));
+                  return {
+                    ...prev,
+                    fields: [...prev.fields, ...orderedNewFields],
+                    mappings: [...prev.mappings, ...dedupedMappings],
+                  };
+                });
+              }}
+              onFeedback={setFeedback}
+            />
+          )}
+
+          {showDraftPreview && (
+            <DraftIntakePreviewModal
+              userId={data.activeUser.id}
+              categoryName={detail.category.name}
+              categoryCode={detail.category.code}
+              draft={draftCopy}
+              fieldDefinitions={detail.fieldDefinitions}
+              initialShowArabic={cpShowArabic}
+              onClose={() => setShowDraftPreview(false)}
+            />
+          )}
         </div>
       )}
 

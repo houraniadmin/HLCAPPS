@@ -1,5 +1,16 @@
 import { useMemo, useState } from 'react';
-import { AlertTriangle, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  Database,
+  Eye,
+  Plus,
+  RefreshCw,
+  Save,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
 import { apiRequest } from '../../lib/api';
 import type { GateId, RiskBand, Role } from '../../types/domain';
 import type {
@@ -44,6 +55,8 @@ interface ControlPlaneEditorTabsProps {
   onFieldCatalogCreated: (field: NbiFieldDefinition) => void;
   onExternalColumnsSynced: (columns: ExternalSystemColumn[]) => void;
   onSavePermissions: () => void;
+  onOpen3EBrowser?: () => void;
+  onOpenDraftPreview?: () => void;
   onFeedback: (fb: { type: 'success' | 'error'; msg: string } | null) => void;
 }
 
@@ -88,6 +101,80 @@ const ALL_FIELD_TYPES: NbiFieldType[] = [
   'partner_picker', 'office_picker', 'practice_picker', 'client_picker', 'json',
 ];
 
+const STANDARD_CONDITION_FIELDS: Array<{ key: string; label: string; source: 'form' | 'threeE' | 'context' }> = [
+  { key: 'client_type', label: 'Client Type (individual / private_company / listed / trust / government)', source: 'form' },
+  { key: 'jurisdiction', label: 'Jurisdiction (DIFC / ADGM / onshore / KSA / other)', source: 'form' },
+  { key: 'urgency_flag', label: 'Urgent Opening Requested', source: 'form' },
+  { key: 'handles_escrow_or_client_funds', label: 'Handles Escrow / Client Funds', source: 'form' },
+  { key: 'new_party_role', label: 'Added Party Role', source: 'form' },
+  { key: 'change_type', label: 'Scope / Ownership Change Type', source: 'form' },
+  { key: 'kyc_review_cycle', label: 'KYC Review Cycle', source: 'form' },
+  { key: 'riskBand', label: '3E Risk Band (Low / Medium / High)', source: 'threeE' },
+  { key: 'kycExpired', label: '3E KYC Expired', source: 'threeE' },
+  { key: 'trustBalance', label: '3E Trust Balance (AED)', source: 'threeE' },
+  { key: 'hasOpenMonitoringAlert', label: 'Open Monitoring Alert', source: 'context' },
+];
+
+const VALUE_SUGGESTIONS: Record<string, Array<{ value: string; label: string }>> = {
+  client_type: [
+    { value: 'individual', label: 'Individual (Person)' },
+    { value: 'private_company', label: 'Private Company (Organization)' },
+    { value: 'listed', label: 'Listed Entity (Organization)' },
+    { value: 'trust_foundation_layered', label: 'Trust / Foundation' },
+    { value: 'government', label: 'Government Entity' },
+  ],
+  jurisdiction: [
+    { value: 'DIFC', label: 'DIFC' },
+    { value: 'ADGM', label: 'ADGM' },
+    { value: 'onshore', label: 'UAE Onshore' },
+    { value: 'KSA', label: 'KSA' },
+    { value: 'other', label: 'Foreign / Other' },
+  ],
+  riskBand: [
+    { value: 'Low', label: 'Low' },
+    { value: 'Medium', label: 'Medium' },
+    { value: 'High', label: 'High' },
+  ],
+  new_party_role: [
+    { value: 'adverse', label: 'Adverse Party' },
+    { value: 'witness', label: 'Witness' },
+    { value: 'co_client', label: 'Co-Client' },
+    { value: 'beneficial_owner', label: 'Beneficial Owner (UBO)' },
+  ],
+};
+
+function looksLikeIndividualField(key: string): boolean {
+  const k = key.toLowerCase();
+  return (
+    k.includes('person_') ||
+    k.includes('emirates') ||
+    k.includes('passport') ||
+    k.includes('birth') ||
+    k.includes('dob') ||
+    k.includes('nationality') ||
+    k.includes('occupation') ||
+    k.includes('residence') ||
+    k.includes('pep')
+  );
+}
+
+function looksLikeOrganizationField(key: string): boolean {
+  const k = key.toLowerCase();
+  return (
+    k.includes('org_') ||
+    k.includes('trade_lic') ||
+    k.includes('license') ||
+    k.includes('incorporat') ||
+    k.includes('legal_form') ||
+    k.includes('trn') ||
+    k.includes('ubo') ||
+    k.includes('signatory') ||
+    k.includes('parent') ||
+    k.includes('duns') ||
+    k.includes('issuing_authority')
+  );
+}
+
 export function ControlPlaneEditorTabs({
   userId,
   activeTab,
@@ -106,6 +193,8 @@ export function ControlPlaneEditorTabs({
   onFieldCatalogCreated,
   onExternalColumnsSynced,
   onSavePermissions,
+  onOpen3EBrowser,
+  onOpenDraftPreview,
   onFeedback,
 }: ControlPlaneEditorTabsProps) {
   const fieldDefByKey = useMemo(() => {
@@ -154,11 +243,44 @@ export function ControlPlaneEditorTabs({
   );
 
   // ---------------------------- Tab 1: Fields ----------------------------
+  const mapped3EByFieldKey = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const m of draft.mappings) {
+      if (m.systemName !== 'elite_3e') continue;
+      const list = map.get(m.fieldKey) ?? [];
+      list.push(`${m.objectName}.${m.columnName}`);
+      map.set(m.fieldKey, list);
+    }
+    return map;
+  }, [draft.mappings]);
+
+  const orderedFields = useMemo(
+    () => [...draft.fields].sort((a, b) => a.displayOrder - b.displayOrder),
+    [draft.fields]
+  );
+
   function updateFieldRow(id: string, patch: Partial<NbiCategoryFieldConfig>) {
     onDraftChange((prev) => ({
       ...prev,
       fields: prev.fields.map((f) => (f.id === id ? { ...f, ...patch } : f)),
     }));
+  }
+
+  function moveField(id: string, dir: -1 | 1) {
+    onDraftChange((prev) => {
+      const sorted = [...prev.fields].sort((a, b) => a.displayOrder - b.displayOrder);
+      const idx = sorted.findIndex((f) => f.id === id);
+      const swapIdx = idx + dir;
+      if (idx < 0 || swapIdx < 0 || swapIdx >= sorted.length) return prev;
+      const copy = [...sorted];
+      const temp = copy[idx];
+      copy[idx] = copy[swapIdx];
+      copy[swapIdx] = temp;
+      return {
+        ...prev,
+        fields: copy.map((f, i) => ({ ...f, displayOrder: (i + 1) * 10 })),
+      };
+    });
   }
 
   function addExistingField() {
@@ -256,6 +378,116 @@ export function ControlPlaneEditorTabs({
       ...prev,
       rules: prev.rules.map((r) => (r.id === id ? { ...r, ...patch } : r)),
     }));
+  }
+
+  function toggleRuleTargetField(rule: NbiCategoryRule, fieldKey: string) {
+    const existing = rule.actions.fieldKeys ?? [];
+    const next = existing.includes(fieldKey)
+      ? existing.filter((k) => k !== fieldKey)
+      : [...existing, fieldKey];
+    updateRule(rule.id, {
+      actions: {
+        ...rule.actions,
+        fieldKeys: next,
+      },
+    });
+  }
+
+  function addClientTypePreset(preset: 'show_individual' | 'hide_org_for_individual' | 'show_org' | 'hide_ind_for_org' | 'high_risk_edd') {
+    const ts = Date.now().toString(36).slice(-4);
+    const indKeys = orderedFields.map((f) => f.fieldKey).filter(looksLikeIndividualField);
+    const orgKeys = orderedFields.map((f) => f.fieldKey).filter(looksLikeOrganizationField);
+
+    let rule: NbiCategoryRule;
+    if (preset === 'show_individual') {
+      rule = {
+        id: `cr-tmp-${ts}-si`,
+        categoryVersionId: draft.id,
+        ruleKey: `client_type_individual_show_${ts}`,
+        name: 'Individual client -> Show person / KYC fields',
+        description: 'Shows and requires individual-specific fields when Client Type is Individual.',
+        ruleType: 'field_visibility',
+        priority: 10,
+        conditions: { all: [{ source: 'form', field: 'client_type', operator: 'eq', value: 'individual' }] },
+        actions: { fieldKeys: indKeys, visible: true, mandatory: true },
+        isActive: true,
+      };
+    } else if (preset === 'hide_org_for_individual') {
+      rule = {
+        id: `cr-tmp-${ts}-ho`,
+        categoryVersionId: draft.id,
+        ruleKey: `client_type_individual_hide_org_${ts}`,
+        name: 'Individual client -> Hide organization fields',
+        description: 'Hides company/entity fields when Client Type is Individual.',
+        ruleType: 'field_visibility',
+        priority: 15,
+        conditions: { all: [{ source: 'form', field: 'client_type', operator: 'eq', value: 'individual' }] },
+        actions: { fieldKeys: orgKeys, visible: false, mandatory: false },
+        isActive: true,
+      };
+    } else if (preset === 'show_org') {
+      rule = {
+        id: `cr-tmp-${ts}-so`,
+        categoryVersionId: draft.id,
+        ruleKey: `client_type_org_show_${ts}`,
+        name: 'Organization client -> Show entity / licence fields',
+        description: 'Shows organization fields when Client Type is Private Company, Listed, Trust, or Government.',
+        ruleType: 'field_visibility',
+        priority: 20,
+        conditions: {
+          all: [
+            {
+              source: 'form',
+              field: 'client_type',
+              operator: 'in',
+              value: ['private_company', 'listed', 'trust_foundation_layered', 'government'],
+            },
+          ],
+        },
+        actions: { fieldKeys: orgKeys, visible: true, mandatory: true },
+        isActive: true,
+      };
+    } else if (preset === 'hide_ind_for_org') {
+      rule = {
+        id: `cr-tmp-${ts}-hi`,
+        categoryVersionId: draft.id,
+        ruleKey: `client_type_org_hide_ind_${ts}`,
+        name: 'Organization client -> Hide individual fields',
+        description: 'Hides person-only fields when Client Type is an organization.',
+        ruleType: 'field_visibility',
+        priority: 25,
+        conditions: {
+          all: [
+            {
+              source: 'form',
+              field: 'client_type',
+              operator: 'in',
+              value: ['private_company', 'listed', 'trust_foundation_layered', 'government'],
+            },
+          ],
+        },
+        actions: { fieldKeys: indKeys, visible: false, mandatory: false },
+        isActive: true,
+      };
+    } else {
+      rule = {
+        id: `cr-tmp-${ts}-edd`,
+        categoryVersionId: draft.id,
+        ruleKey: `high_risk_edd_${ts}`,
+        name: 'High risk -> Trigger EDD & SoF/SoW',
+        description: 'Triggers Enhanced Due Diligence and Source of Funds/Wealth when 3E risk band is High.',
+        ruleType: 'edd_trigger',
+        priority: 30,
+        conditions: { all: [{ source: 'threeE', field: 'riskBand', operator: 'eq', value: 'High' }] },
+        actions: { triggerEdd: true, requireSofSow: true, highlightGates: ['G3', 'G4'] },
+        isActive: true,
+      };
+    }
+    onDraftChange((prev) => ({ ...prev, rules: [...prev.rules, rule] }));
+    onFeedback({
+      type: 'success',
+      msg: `Added template rule "${rule.name}". Check/adjust the target fields below, then click Save Draft.`,
+    });
   }
 
   // ---------------------------- Tab 3: Gates -----------------------------
@@ -383,6 +615,34 @@ export function ControlPlaneEditorTabs({
 
     return (
       <div className="space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
+          <div className="text-xs text-slate-600 dark:text-slate-300">
+            Design which fields appear on the intake flow, reorder them, mark 3E-synced locks, or pull additional columns directly from Elite 3E.
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {isEditable && onOpen3EBrowser && (
+              <button
+                type="button"
+                onClick={onOpen3EBrowser}
+                className="px-3.5 py-2 text-xs font-medium border border-[#1E3A5F] text-[#1E3A5F] dark:border-sky-500 dark:text-sky-400 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>Browse All 3E Fields</span>
+              </button>
+            )}
+            {onOpenDraftPreview && (
+              <button
+                type="button"
+                onClick={onOpenDraftPreview}
+                className="px-3.5 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] inline-flex items-center gap-1.5"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Preview Draft Form</span>
+              </button>
+            )}
+          </div>
+        </div>
+
         {!showArabicFields && (
           <div className="p-3 rounded-md border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300">
             Arabic fields are currently hidden firmwide by Compliance Settings (show_arabic_fields = off).
@@ -450,7 +710,8 @@ export function ControlPlaneEditorTabs({
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-slate-500">
-                  <th className="py-2.5 px-4 font-medium">Field & Key</th>
+                  {isEditable && <th className="py-2.5 px-2 font-medium text-center w-14">Order</th>}
+                  <th className="py-2.5 px-4 font-medium">Field, Label &amp; 3E Mapping</th>
                   <th className="py-2.5 px-3 font-medium">Section</th>
                   <th className="py-2.5 px-2 font-medium text-center">Visible</th>
                   <th className="py-2.5 px-2 font-medium text-center">Mandatory</th>
@@ -460,37 +721,77 @@ export function ControlPlaneEditorTabs({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {draft.fields.map((f) => {
+                {orderedFields.map((f, rowIdx) => {
                   const def = fieldDefByKey.get(f.fieldKey);
                   const hiddenBySetting = Boolean(def?.isArabicField && !showArabicFields);
+                  const mappedCols = mapped3EByFieldKey.get(f.fieldKey) ?? [];
                   return (
                     <tr
                       key={f.id}
                       className={hiddenBySetting ? 'opacity-50' : undefined}
                     >
-                      <td className="py-2.5 px-4">
-                        <div className="font-medium text-slate-900 dark:text-slate-100">
-                          {f.overrideLabelEn || def?.labelEn || f.fieldKey}
+                      {isEditable && (
+                        <td className="py-2.5 px-2 text-center">
+                          <div className="inline-flex flex-col gap-0.5">
+                            <button
+                              type="button"
+                              disabled={rowIdx === 0}
+                              onClick={() => moveField(f.id, -1)}
+                              className="p-0.5 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-25"
+                              aria-label={`Move ${f.fieldKey} up`}
+                            >
+                              <ArrowUp className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={rowIdx === orderedFields.length - 1}
+                              onClick={() => moveField(f.id, 1)}
+                              className="p-0.5 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-25"
+                              aria-label={`Move ${f.fieldKey} down`}
+                            >
+                              <ArrowDown className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </td>
+                      )}
+                      <td className="py-2.5 px-4 space-y-1">
+                        {isEditable ? (
+                          <input
+                            type="text"
+                            value={f.overrideLabelEn ?? def?.labelEn ?? f.fieldKey}
+                            onChange={(e) => updateFieldRow(f.id, { overrideLabelEn: e.target.value })}
+                            className="w-full max-w-xs px-1.5 py-0.5 font-medium text-slate-900 dark:text-slate-100 bg-transparent border border-transparent hover:border-slate-200 dark:hover:border-slate-700 focus:border-[#1E3A5F] focus:bg-white dark:focus:bg-slate-950 rounded focus:outline-none"
+                          />
+                        ) : (
+                          <div className="font-medium text-slate-900 dark:text-slate-100">
+                            {f.overrideLabelEn || def?.labelEn || f.fieldKey}
+                          </div>
+                        )}
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 font-mono">
+                          <span>{f.fieldKey}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{def?.fieldType ?? 'text'}</span>
                           {def?.isSensitivePii && (
-                            <span className="ml-2 text-[11px] font-normal text-amber-700 dark:text-amber-400">
-                              Sensitive PII
+                            <span className="font-sans text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                              PII
                             </span>
                           )}
                           {def?.isArabicField && (
-                            <span className="ml-2 text-[11px] font-normal text-slate-500">
+                            <span className="font-sans text-[10px] text-slate-500">
                               Arabic
                             </span>
                           )}
-                        </div>
-                        <div className="text-[11px] text-slate-500 font-mono">
-                          {f.fieldKey}
-                          <span aria-hidden="true"> · </span>
-                          {def?.fieldType ?? 'text'}
+                          {mappedCols.length > 0 && (
+                            <span className="font-mono text-[10px] text-sky-700 dark:text-sky-400">
+                              3E: {mappedCols.join(', ')}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-2.5 px-3">
                         <input
                           type="text"
+                          list="nbi-cp-section-suggestions"
                           disabled={!isEditable}
                           value={f.sectionTitle}
                           onChange={(e) =>
@@ -556,6 +857,15 @@ export function ControlPlaneEditorTabs({
                 })}
               </tbody>
             </table>
+            <datalist id="nbi-cp-section-suggestions">
+              <option value="Client Identity" />
+              <option value="Individual / KYC Details" />
+              <option value="Organization / Entity Details" />
+              <option value="Matter Scope & Engagement" />
+              <option value="Addresses & Billing" />
+              <option value="Financials & Trust" />
+              <option value="Governance & Risk" />
+            </datalist>
           </div>
         </div>
 
@@ -660,17 +970,133 @@ export function ControlPlaneEditorTabs({
   }
 
   if (activeTab === 'rules') {
+    const conditionFieldOptions = [
+      ...STANDARD_CONDITION_FIELDS.map((c) => ({ key: c.key, label: c.label })),
+      ...orderedFields
+        .filter((f) => !STANDARD_CONDITION_FIELDS.some((c) => c.key === f.fieldKey))
+        .map((f) => ({
+          key: f.fieldKey,
+          label: `${f.overrideLabelEn || fieldDefByKey.get(f.fieldKey)?.labelEn || f.fieldKey} (${f.fieldKey})`,
+        })),
+    ];
+
     return (
       <div className="space-y-4">
+        {/* Rule Quick-Start Templates */}
+        <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-[#1E3A5F] dark:text-sky-400" />
+                <span>Conditional Field &amp; Workflow Rules</span>
+              </div>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                To show different fields for <strong>Individual</strong> vs <strong>Organization</strong>, set the default fields in Data Structure, then add Show/Hide rules below and pick target fields directly.
+              </p>
+            </div>
+            {onOpenDraftPreview && (
+              <button
+                type="button"
+                onClick={onOpenDraftPreview}
+                className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] inline-flex items-center gap-1.5"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Test Rules in Draft Preview</span>
+              </button>
+            )}
+          </div>
+
+          {isEditable && (
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
+              <span className="text-slate-500 font-medium">Quick templates:</span>
+              <button
+                type="button"
+                onClick={() => addClientTypePreset('show_individual')}
+                className="px-2.5 py-1 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                + Individual: Show Person Fields
+              </button>
+              <button
+                type="button"
+                onClick={() => addClientTypePreset('hide_org_for_individual')}
+                className="px-2.5 py-1 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                + Individual: Hide Org Fields
+              </button>
+              <button
+                type="button"
+                onClick={() => addClientTypePreset('show_org')}
+                className="px-2.5 py-1 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                + Organization: Show Entity Fields
+              </button>
+              <button
+                type="button"
+                onClick={() => addClientTypePreset('hide_ind_for_org')}
+                className="px-2.5 py-1 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                + Organization: Hide Person Fields
+              </button>
+              <button
+                type="button"
+                onClick={() => addClientTypePreset('high_risk_edd')}
+                className="px-2.5 py-1 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                + High Risk: Trigger EDD
+              </button>
+            </div>
+          )}
+        </div>
+
         <div className="divide-y divide-slate-200 dark:divide-slate-800 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
           {draft.rules.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
-              No conditional rules configured on this version yet.
+              No conditional rules configured on this version yet. Click a quick template above or add a custom rule below.
             </div>
           ) : (
             draft.rules.map((rule) => {
               const firstLeaf = rule.conditions.all?.[0] ?? rule.conditions.any?.[0];
               const isLeaf = firstLeaf && 'field' in firstLeaf;
+              const condField = isLeaf ? firstLeaf.field : '';
+              const valueSuggestions = VALUE_SUGGESTIONS[condField] ?? [];
+              const targetKeys = rule.actions.fieldKeys ?? [];
+              const showFieldAction =
+                rule.ruleType === 'field_visibility' ||
+                rule.ruleType === 'field_mandatory' ||
+                targetKeys.length > 0;
+
+              const visMode =
+                rule.actions.visible === true
+                  ? 'show'
+                  : rule.actions.visible === false
+                    ? 'hide'
+                    : 'unchanged';
+              const reqMode =
+                rule.actions.mandatory === true
+                  ? 'require'
+                  : rule.actions.mandatory === false
+                    ? 'optional'
+                    : 'unchanged';
+
+              const condSummary = isLeaf
+                ? `When ${firstLeaf.field} ${firstLeaf.operator} ${
+                    Array.isArray(firstLeaf.value)
+                      ? `[${firstLeaf.value.join(', ')}]`
+                      : ['is_true', 'is_false', 'exists', 'not_exists'].includes(firstLeaf.operator)
+                        ? ''
+                        : `"${String(firstLeaf.value ?? '')}"`
+                  }`
+                : 'Always applies';
+
+              const actParts: string[] = [];
+              if (visMode === 'show' && targetKeys.length > 0) actParts.push(`Show ${targetKeys.length} field(s)`);
+              if (visMode === 'hide' && targetKeys.length > 0) actParts.push(`Hide ${targetKeys.length} field(s)`);
+              if (reqMode === 'require' && targetKeys.length > 0) actParts.push(`Require ${targetKeys.length} field(s)`);
+              if (reqMode === 'optional' && targetKeys.length > 0) actParts.push(`Optional ${targetKeys.length} field(s)`);
+              if (rule.actions.skipGates?.length) actParts.push(`Skip ${rule.actions.skipGates.join(', ')}`);
+              if (rule.actions.triggerEdd) actParts.push('Trigger EDD');
+              if (rule.actions.hardBlock) actParts.push('Hard Block');
+
               return (
                 <div key={rule.id} className="p-4 space-y-3 text-xs">
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -681,13 +1107,16 @@ export function ControlPlaneEditorTabs({
                           disabled={!isEditable}
                           value={rule.name}
                           onChange={(e) => updateRule(rule.id, { name: e.target.value })}
-                          className="font-semibold text-slate-900 dark:text-slate-100 bg-transparent border-b border-transparent focus:border-slate-300 dark:focus:border-slate-600 focus:outline-none min-w-[240px]"
+                          className="font-semibold text-slate-900 dark:text-slate-100 bg-transparent border-b border-transparent focus:border-slate-300 dark:focus:border-slate-600 focus:outline-none min-w-[260px]"
                         />
                         <span className="text-[11px] text-slate-500 font-mono">
                           {rule.ruleType}
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-500">{rule.description}</p>
+                      <p className="text-[11px] text-sky-800 dark:text-sky-400">
+                        {condSummary}
+                        {actParts.length > 0 ? ` -> ${actParts.join(' · ')}` : ''}
+                      </p>
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
                       <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
@@ -734,9 +1163,9 @@ export function ControlPlaneEditorTabs({
                       value={isLeaf ? firstLeaf.source : 'form'}
                       onChange={(e) => {
                         const nextSrc = e.target.value as 'form' | 'threeE' | 'context';
-                        const curField = isLeaf ? firstLeaf.field : 'urgency_flag';
-                        const curOp = isLeaf ? firstLeaf.operator : 'is_true';
-                        const curVal = isLeaf ? firstLeaf.value : undefined;
+                        const curField = isLeaf ? firstLeaf.field : 'client_type';
+                        const curOp = isLeaf ? firstLeaf.operator : 'eq';
+                        const curVal = isLeaf ? firstLeaf.value : 'individual';
                         updateRule(rule.id, {
                           conditions: { all: [{ source: nextSrc, field: curField, operator: curOp, value: curVal }] },
                         });
@@ -749,20 +1178,22 @@ export function ControlPlaneEditorTabs({
                     </select>
                     <input
                       type="text"
+                      list={`nbi-cond-fields-${rule.id}`}
                       disabled={!isEditable}
-                      value={isLeaf ? firstLeaf.field : ''}
-                      placeholder="Always runs (or enter field key)"
+                      value={condField}
+                      placeholder="Select or type field (e.g. client_type)"
                       onChange={(e) => {
                         const nextField = e.target.value.trim();
                         if (!nextField) {
                           updateRule(rule.id, { conditions: {} });
                           return;
                         }
+                        const presetMeta = STANDARD_CONDITION_FIELDS.find((c) => c.key === nextField);
                         updateRule(rule.id, {
                           conditions: {
                             all: [
                               {
-                                source: isLeaf ? firstLeaf.source : 'form',
+                                source: presetMeta?.source ?? (isLeaf ? firstLeaf.source : 'form'),
                                 field: nextField,
                                 operator: isLeaf ? firstLeaf.operator : 'eq',
                                 value: isLeaf ? firstLeaf.value : '',
@@ -773,9 +1204,16 @@ export function ControlPlaneEditorTabs({
                       }}
                       className="px-2 py-1.5 font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
                     />
+                    <datalist id={`nbi-cond-fields-${rule.id}`}>
+                      {conditionFieldOptions.map((opt) => (
+                        <option key={opt.key} value={opt.key}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </datalist>
                     <select
                       disabled={!isEditable || !isLeaf}
-                      value={isLeaf ? firstLeaf.operator : 'is_true'}
+                      value={isLeaf ? firstLeaf.operator : 'eq'}
                       onChange={(e) => {
                         if (!isLeaf) return;
                         updateRule(rule.id, {
@@ -790,31 +1228,136 @@ export function ControlPlaneEditorTabs({
                         <option key={op} value={op}>{lbl}</option>
                       ))}
                     </select>
-                    <input
-                      type="text"
-                      disabled={!isEditable || !isLeaf || ['is_true', 'is_false', 'exists', 'not_exists'].includes(firstLeaf.operator)}
-                      value={
-                        isLeaf && firstLeaf.value !== undefined
-                          ? Array.isArray(firstLeaf.value)
-                            ? firstLeaf.value.join(', ')
-                            : String(firstLeaf.value)
-                          : ''
-                      }
-                      placeholder="Comparison value..."
-                      onChange={(e) => {
-                        if (!isLeaf) return;
-                        const raw = e.target.value;
-                        const nextVal =
-                          firstLeaf.operator === 'in' || firstLeaf.operator === 'not_in'
-                            ? raw.split(',').map((s) => s.trim()).filter(Boolean)
-                            : raw;
-                        updateRule(rule.id, {
-                          conditions: { all: [{ ...firstLeaf, value: nextVal }] },
-                        });
-                      }}
-                      className="px-2 py-1.5 font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded disabled:opacity-50"
-                    />
+                    {valueSuggestions.length > 0 && isLeaf && (firstLeaf.operator === 'eq' || firstLeaf.operator === 'neq') ? (
+                      <select
+                        disabled={!isEditable}
+                        value={String(firstLeaf.value ?? '')}
+                        onChange={(e) =>
+                          updateRule(rule.id, {
+                            conditions: { all: [{ ...firstLeaf, value: e.target.value }] },
+                          })
+                        }
+                        className="px-2 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                      >
+                        <option value="">Choose value...</option>
+                        {valueSuggestions.map((vs) => (
+                          <option key={vs.value} value={vs.value}>{vs.label}</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        disabled={!isEditable || !isLeaf || ['is_true', 'is_false', 'exists', 'not_exists'].includes(firstLeaf.operator)}
+                        value={
+                          isLeaf && firstLeaf.value !== undefined
+                            ? Array.isArray(firstLeaf.value)
+                              ? firstLeaf.value.join(', ')
+                              : String(firstLeaf.value)
+                            : ''
+                        }
+                        placeholder={
+                          isLeaf && (firstLeaf.operator === 'in' || firstLeaf.operator === 'not_in')
+                            ? 'Comma-separated (e.g. private_company, listed)'
+                            : 'Comparison value...'
+                        }
+                        onChange={(e) => {
+                          if (!isLeaf) return;
+                          const raw = e.target.value;
+                          const nextVal =
+                            firstLeaf.operator === 'in' || firstLeaf.operator === 'not_in'
+                              ? raw.split(',').map((s) => s.trim()).filter(Boolean)
+                              : raw;
+                          updateRule(rule.id, {
+                            conditions: { all: [{ ...firstLeaf, value: nextVal }] },
+                          });
+                        }}
+                        className="px-2 py-1.5 font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded disabled:opacity-50"
+                      />
+                    )}
                   </div>
+
+                  {/* Target Fields & Visibility / Mandatory Actions */}
+                  {showFieldAction && (
+                    <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-2.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <label className="space-y-1">
+                          <span className="text-[10px] font-medium text-slate-500">Field Visibility Action</span>
+                          <select
+                            disabled={!isEditable}
+                            value={visMode}
+                            onChange={(e) => {
+                              const mode = e.target.value;
+                              updateRule(rule.id, {
+                                actions: {
+                                  ...rule.actions,
+                                  visible: mode === 'show' ? true : mode === 'hide' ? false : undefined,
+                                },
+                              });
+                            }}
+                            className="w-full px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                          >
+                            <option value="unchanged">No visibility change</option>
+                            <option value="show">SHOW selected fields</option>
+                            <option value="hide">HIDE selected fields</option>
+                          </select>
+                        </label>
+                        <label className="space-y-1">
+                          <span className="text-[10px] font-medium text-slate-500">Mandatory Action</span>
+                          <select
+                            disabled={!isEditable}
+                            value={reqMode}
+                            onChange={(e) => {
+                              const mode = e.target.value;
+                              updateRule(rule.id, {
+                                actions: {
+                                  ...rule.actions,
+                                  mandatory: mode === 'require' ? true : mode === 'optional' ? false : undefined,
+                                },
+                              });
+                            }}
+                            className="w-full px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                          >
+                            <option value="unchanged">No mandatory change</option>
+                            <option value="require">Make MANDATORY</option>
+                            <option value="optional">Make OPTIONAL</option>
+                          </select>
+                        </label>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-medium text-slate-500">
+                          Target Fields ({targetKeys.length} selected)
+                        </div>
+                        {orderedFields.length === 0 ? (
+                          <div className="text-[11px] text-slate-400">
+                            Add fields in the Data Structure tab first, then select them here.
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto p-1">
+                            {orderedFields.map((f) => {
+                              const selected = targetKeys.includes(f.fieldKey);
+                              const lbl = f.overrideLabelEn || fieldDefByKey.get(f.fieldKey)?.labelEn || f.fieldKey;
+                              return (
+                                <button
+                                  key={f.id}
+                                  type="button"
+                                  disabled={!isEditable}
+                                  onClick={() => toggleRuleTargetField(rule, f.fieldKey)}
+                                  className={`px-2 py-1 rounded text-[11px] border transition-colors ${
+                                    selected
+                                      ? 'bg-[#1E3A5F] text-white border-[#1E3A5F]'
+                                      : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-400'
+                                  }`}
+                                >
+                                  {lbl}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Action Summary & Editable Message */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
