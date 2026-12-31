@@ -4,6 +4,16 @@ import {
   type ProposalCalculationResult,
   type ProposalCurrency,
 } from '../lib/pricingEngine.ts';
+import type { MidTemplateCatalog } from './midTemplateCatalog.ts';
+
+export interface MidFormSelections {
+  coverSlide?: number;
+  aboutUsSlides?: number[];
+  practiceSlides?: number[];
+  optionalServiceSlides?: number[];
+  bioKeys?: string[];
+  bioStyle?: 'half' | 'full';
+}
 
 export interface TemplatePopulationInput {
   format: 'short' | 'mid';
@@ -17,6 +27,7 @@ export interface TemplatePopulationInput {
   jurisdiction: string;
   office: string;
   currency: ProposalCurrency;
+  matterDescription?: string;
   executiveSummary: string;
   assumptions: string[];
   requestingPartner: {
@@ -29,9 +40,12 @@ export interface TemplatePopulationInput {
     phaseOrder: number;
     name: string;
     scopeDescription: string;
+    assumptions?: string;
     timeline: string;
     feeStructure: string;
     discountPct: number;
+    successFeeDescription?: string;
+    successFeeTriggerPct?: number;
   }>;
   calc: ProposalCalculationResult;
   dealTitle?: string;
@@ -50,6 +64,26 @@ export interface TemplatePopulationInput {
   includeAssumptions?: boolean;
   hourlyRatesSchedule?: Array<{ grade: string; rate: number }>;
   version?: number;
+  midSelections?: MidFormSelections;
+  midCatalog?: MidTemplateCatalog | null;
+}
+
+// Authoritative fixed USD standard-rate card (matches Hourani Short & Mid templates exactly; never staff cost rates)
+export const FIXED_USD_STANDARD_RATE_CARD: ReadonlyArray<{ grade: string; rate: number }> = [
+  { grade: 'Partner', rate: 1150 },
+  { grade: 'Counsel', rate: 990 },
+  { grade: 'Senior Associate', rate: 875 },
+  { grade: 'Mid-level Associate', rate: 790 },
+  { grade: 'Associate', rate: 720 },
+  { grade: 'Junior Associate', rate: 610 },
+  { grade: 'Trainee Associate', rate: 465 },
+  { grade: 'Paralegal', rate: 420 },
+];
+
+// Matches template rounding exactly (nearest $5: e.g., 990*0.9=891->890, 875*0.9=787.5->790, 790*0.9=711->710, 720*0.9=648->650)
+export function roundDiscountedUsdRate(standardUsd: number, discountPct: 5 | 10 | 15): number {
+  const raw = (standardUsd * (100 - discountPct)) / 100;
+  return Math.round(raw / 5) * 5;
 }
 
 const noEmDash = (s: string) => String(s ?? '').replace(/\u2014/g, '-');
@@ -89,27 +123,9 @@ function formatHumanDate(isoDate?: string): string {
   const raw = String(isoDate || '').trim();
   const d = raw && /^\d{4}-\d{2}-\d{2}/.test(raw) ? new Date(`${raw.slice(0, 10)}T00:00:00Z`) : new Date();
   if (Number.isNaN(d.getTime())) {
-    const now = new Date();
-    return now.toLocaleDateString('en-GB', { day: '2-digit', month: 'long', year: 'numeric', timeZone: 'UTC' });
+    return new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'long', year: 'numeric', timeZone: 'UTC' });
   }
   return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'long', year: 'numeric', timeZone: 'UTC' });
-}
-
-function feeStructureLabel(fs: string, discountPct: number): string {
-  switch (fs) {
-    case 'fixed_fee':
-      return 'Fixed Fee';
-    case 'fee_estimate':
-      return 'Fee Estimate';
-    case 'standard_hourly':
-      return 'Hourly Rates';
-    case 'discounted_hourly':
-      return discountPct > 0 ? `Hourly (${discountPct}% Disc.)` : 'Discounted Hourly';
-    case 'success_fee':
-      return 'Success Fee';
-    default:
-      return 'Fee Arrangement';
-  }
 }
 
 function toRoman(num: number): string {
@@ -149,10 +165,6 @@ function numberToEnglishWord(n: number): string {
   return map[n] ? `${map[n]} (${n})` : `${n}`;
 }
 
-/**
- * Replaces text occurrences strictly inside <a:p> paragraphs even when PowerPoint
- * splits placeholders across multiple <a:r> runs, preserving run styling (<a:rPr>).
- */
 function replaceInParagraphs(
   xml: string,
   replacements: Array<{ pattern: RegExp | string; value: string }>
@@ -162,8 +174,6 @@ function replaceInParagraphs(
     const textMatches = [...paraXml.matchAll(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/g)];
     if (textMatches.length === 0) return paraXml;
 
-    // 1. Fast path: try direct replacements within individual <a:t> nodes (preserves multi-run bolding!)
-    let working = paraXml;
     const applyToText = (rawText: string): string => {
       let cur = rawText;
       for (const rep of replacements) {
@@ -182,8 +192,8 @@ function replaceInParagraphs(
     const targetJoined = applyToText(originalJoined);
     if (targetJoined === originalJoined) return paraXml;
 
-    // Try per-run replacement first
-    const perRunReplaced = working.replace(
+    // Preserve multi-run bolding whenever per-run replacement yields the exact same joined text
+    const perRunReplaced = paraXml.replace(
       /(<a:t(?:\s[^>]*)?>)([\s\S]*?)(<\/a:t>)/g,
       (_full, open: string, inner: string, close: string) => {
         const next = applyToText(unescapeXml(inner));
@@ -194,11 +204,8 @@ function replaceInParagraphs(
       .map((m) => unescapeXml(m[1]))
       .join('');
 
-    if (afterPerRunJoined === targetJoined) {
-      return perRunReplaced;
-    }
+    if (afterPerRunJoined === targetJoined) return perRunReplaced;
 
-    // 2. Cross-run fallback: collapse the matched paragraph's text into the first run preserving its rPr
     const firstRunMatch = paraXml.match(runRegex);
     if (!firstRunMatch) return perRunReplaced;
     let firstDone = false;
@@ -232,9 +239,7 @@ function replaceShapeByPredicate(
   transform: (spXml: string) => string
 ): string {
   return slideXml.replace(/<p:sp\b[^>]*>[\s\S]*?<\/p:sp>/g, (spXml) => {
-    const id = getShapeId(spXml);
-    const text = getShapeText(spXml);
-    if (predicate(spXml, id, text)) {
+    if (predicate(spXml, getShapeId(spXml), getShapeText(spXml))) {
       return transform(spXml);
     }
     return spXml;
@@ -282,11 +287,35 @@ function replaceTxBodyParagraphs(spOrCellXml: string, paragraphsXml: string[]): 
   );
 }
 
+/**
+ * Strips typed bullet prefixes (-, •, *, 1., a), etc.) so the PowerPoint template's
+ * native bullet style renders ONE clean bullet list without duplicate markers.
+ */
+function splitScopeIntoBullets(scope: string): string[] {
+  const cleaned = noEmDash(scope || '').trim();
+  if (!cleaned) return ['Scope of legal services as agreed with the client.'];
+  const stripMarker = (s: string) =>
+    s
+      .replace(/^\s*(?:[•·◦▪▸►\-\*]+|\d+[.)]|[a-zA-Z][.)])\s+/, '')
+      .replace(/^\s*[•·◦▪▸►]+\s*/, '')
+      .trim();
+  const lines = cleaned
+    .split(/\r?\n+/)
+    .map(stripMarker)
+    .filter(Boolean);
+  if (lines.length > 1) return lines;
+  if (cleaned.length <= 220) return [stripMarker(cleaned)];
+  return cleaned
+    .split(/(?<=[.;])\s+/)
+    .map(stripMarker)
+    .filter(Boolean);
+}
+
 function buildPhaseRowXml(
   templateRowXml: string,
   col1Title: string,
   col1Bullets: string[],
-  col2Text: string,
+  col2Lines: string[],
   col3Text: string,
   opts?: { isTotalRow?: boolean }
 ): string {
@@ -297,14 +326,13 @@ function buildPhaseRowXml(
   return templateRowXml.replace(/<a:tc\b[^>]*>[\s\S]*?<\/a:tc>/g, (tcXml) => {
     const idx = cellIdx++;
     if (idx === 0) {
-      const titlePara = `<a:p><a:pPr/><a:r><a:rPr lang="en-US" sz="1050" b="1"><a:solidFill><a:srgbClr val="${opts?.isTotalRow ? '1E3A5F' : '57574D'}"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(col1Title)}</a:t></a:r></a:p>`;
+      const titlePara = `<a:p><a:pPr/><a:r><a:rPr lang="en-US" sz="1000" b="1"><a:solidFill><a:srgbClr val="${opts?.isTotalRow ? '1E3A5F' : '57574D'}"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(col1Title)}</a:t></a:r></a:p>`;
       const bulletParas = col1Bullets
         .map((b) => b.trim())
         .filter(Boolean)
-        .slice(0, 8)
         .map(
           (b) =>
-            `<a:p><a:pPr marL="171450" indent="-171450"><a:buFont typeface="Arial"/><a:buChar char="&#x2022;"/></a:pPr><a:r><a:rPr lang="en-US" sz="1000"><a:solidFill><a:srgbClr val="57574D"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(b)}</a:t></a:r></a:p>`
+            `<a:p><a:pPr marL="171450" indent="-171450"><a:buFont typeface="Arial"/><a:buChar char="&#x2022;"/></a:pPr><a:r><a:rPr lang="en-US" sz="950"><a:solidFill><a:srgbClr val="57574D"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(b)}</a:t></a:r></a:p>`
         );
       let updated = replaceTxBodyParagraphs(tcXml, [titlePara, ...bulletParas]);
       if (opts?.isTotalRow) {
@@ -315,9 +343,12 @@ function buildPhaseRowXml(
       }
       return updated;
     }
-    const textVal = idx === 1 ? col2Text : col3Text;
-    const pXml = `<a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="1050" b="${opts?.isTotalRow ? '1' : '0'}"><a:solidFill><a:srgbClr val="${opts?.isTotalRow ? '1E3A5F' : '57574D'}"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(textVal)}</a:t></a:r></a:p>`;
-    let updated = replaceTxBodyParagraphs(tcXml, [pXml]);
+    const lines = idx === 1 ? col2Lines.filter(Boolean) : [col3Text];
+    const paras = (lines.length > 0 ? lines : ['']).map(
+      (ln, li) =>
+        `<a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="${li === 0 ? '980' : '880'}" b="${opts?.isTotalRow || li === 0 ? '1' : '0'}"><a:solidFill><a:srgbClr val="${opts?.isTotalRow ? '1E3A5F' : '57574D'}"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(ln)}</a:t></a:r></a:p>`
+    );
+    let updated = replaceTxBodyParagraphs(tcXml, paras);
     if (opts?.isTotalRow) {
       updated = updated.replace(
         /<a:solidFill><a:schemeClr val="tx2"[\s\S]*?<\/a:schemeClr><\/a:solidFill>/,
@@ -325,21 +356,6 @@ function buildPhaseRowXml(
       );
     }
     return updated;
-  });
-}
-
-function buildGenericRateRowXml(
-  templateRowXml: string,
-  values: string[]
-): string {
-  let cellIdx = 0;
-  return templateRowXml.replace(/<a:tc\b[^>]*>[\s\S]*?<\/a:tc>/g, (tcXml) => {
-    const val = values[cellIdx] ?? '';
-    const rPr = extractFirstRPr(tcXml);
-    const pPr = extractFirstPPr(tcXml);
-    const pXml = `<a:p>${pPr}<a:r>${rPr}<a:t xml:space="preserve">${escapeXml(val)}</a:t></a:r></a:p>`;
-    cellIdx += 1;
-    return replaceTxBodyParagraphs(tcXml, [pXml]);
   });
 }
 
@@ -354,9 +370,7 @@ function replaceTableRows(
     if (thisIdx !== tableIndex) return tblXml;
     const rows = [...tblXml.matchAll(/<a:tr\b[^>]*>[\s\S]*?<\/a:tr>/g)].map((m) => m[0]);
     if (rows.length < 2) return tblXml;
-    const headerRow = rows[0];
-    const dataRowTemplate = rows[1];
-    const nextRows = buildRows(headerRow, dataRowTemplate, rows);
+    const nextRows = buildRows(rows[0], rows[1], rows);
     const firstRowStart = tblXml.indexOf('<a:tr');
     const lastRowEnd = tblXml.lastIndexOf('</a:tr>') + '</a:tr>'.length;
     if (firstRowStart < 0 || lastRowEnd <= firstRowStart) return tblXml;
@@ -364,21 +378,111 @@ function replaceTableRows(
   });
 }
 
-function splitScopeIntoBullets(scope: string): string[] {
-  const cleaned = noEmDash(scope || '').trim();
-  if (!cleaned) return ['Scope of legal services as agreed with the client.'];
-  const lines = cleaned
-    .split(/\r?\n+/)
-    .map((l) => l.replace(/^[\s•\-*]+/, '').trim())
-    .filter(Boolean);
-  if (lines.length > 1) return lines.slice(0, 8);
-  // Keep single paragraph intact if concise, otherwise split cleanly by sentences
-  if (cleaned.length <= 220) return [cleaned];
-  const sentences = cleaned
-    .split(/(?<=[.;])\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return sentences.length > 0 ? sentences.slice(0, 8) : [cleaned];
+/**
+ * Rebuilds the USD standard hourly-rate table dynamically with exact column widths:
+ * - Always uses fixed USD standard-rate card (no staff costs!)
+ * - Adds one column per distinct approved discounted-hourly tier (5%, 10%, 15%) rounded to nearest $5
+ * - When no discounted-hourly phase applies, shows Standard Hourly Rate (US$) only
+ */
+function rebuildHourlyRatesTable(
+  slideXml: string,
+  clientName: string,
+  discountTiers: Array<5 | 10 | 15>
+): string {
+  return slideXml.replace(/<a:tbl\b[^>]*>[\s\S]*?<\/a:tbl>/g, (tblXml) => {
+    if (!tblXml.includes('Standard Hourly Rate') && !tblXml.includes('Designation')) {
+      return tblXml;
+    }
+    const gridMatch = tblXml.match(/<a:tblGrid>[\s\S]*?<\/a:tblGrid>/);
+    const origCols = gridMatch ? [...gridMatch[0].matchAll(/<a:gridCol\b[^>]*\bw="(\d+)"/g)].map((m) => Number(m[1])) : [];
+    const totalW = origCols.length > 0 ? origCols.reduce((s, w) => s + w, 0) : 3462492;
+
+    const colHeaders = [
+      'Designation',
+      'Standard Hourly Rate (US$)',
+      ...discountTiers.map((pct) => `${clientName} (${pct}% Disc., US$)`),
+    ];
+    const numCols = colHeaders.length;
+    const firstColW = Math.round(totalW * (numCols === 2 ? 0.56 : numCols === 3 ? 0.42 : numCols === 4 ? 0.34 : 0.28));
+    const remW = totalW - firstColW;
+    const eachW = Math.floor(remW / (numCols - 1));
+    const colWidths = colHeaders.map((_, idx) =>
+      idx === 0 ? firstColW : idx === numCols - 1 ? totalW - firstColW - eachW * (numCols - 2) : eachW
+    );
+
+    const newGrid = `<a:tblGrid>${colWidths.map((w) => `<a:gridCol w="${w}"/>`).join('')}</a:tblGrid>`;
+
+    const cellBorders = `<a:lnL w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></a:lnL><a:lnR w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></a:lnR><a:lnT w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></a:lnT><a:lnB w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></a:lnB>`;
+    const fontSz = numCols >= 5 ? 820 : numCols === 4 ? 900 : 1000;
+
+    const headerCells = colHeaders.map(
+      (hdr) => `<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="${fontSz}" b="1"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(hdr)}</a:t></a:r></a:p></a:txBody><a:tcPr marL="50000" marR="50000" marT="40000" marB="40000" anchor="ctr">${cellBorders}<a:solidFill><a:srgbClr val="1E3A5F"/></a:solidFill></a:tcPr></a:tc>`
+    );
+    const headerRow = `<a:tr h="420000">${headerCells.join('')}</a:tr>`;
+
+    const dataRows = FIXED_USD_STANDARD_RATE_CARD.map((row, ri) => {
+      const bgHex = ri % 2 === 0 ? 'F1F0EC' : 'FAF9F6';
+      const vals = [
+        row.grade,
+        row.rate.toLocaleString('en-US'),
+        ...discountTiers.map((pct) => roundDiscountedUsdRate(row.rate, pct).toLocaleString('en-US')),
+      ];
+      const cells = vals.map(
+        (v, ci) =>
+          `<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr algn="${ci === 0 ? 'l' : 'ctr'}"/><a:r><a:rPr lang="en-US" sz="${fontSz}"><a:solidFill><a:srgbClr val="57574D"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(v)}</a:t></a:r></a:p></a:txBody><a:tcPr marL="50000" marR="50000" marT="32000" marB="32000" anchor="ctr">${cellBorders}<a:solidFill><a:srgbClr val="${bgHex}"/></a:solidFill></a:tcPr></a:tc>`
+      );
+      return `<a:tr h="315000">${cells.join('')}</a:tr>`;
+    });
+
+    let updated = tblXml.replace(/<a:tblGrid>[\s\S]*?<\/a:tblGrid>/, newGrid);
+    const firstRowStart = updated.indexOf('<a:tr');
+    const lastRowEnd = updated.lastIndexOf('</a:tr>') + '</a:tr>'.length;
+    return `${updated.slice(0, firstRowStart)}${headerRow}${dataRows.join('')}${updated.slice(lastRowEnd)}`;
+  });
+}
+
+function paginatePhases<T extends { scopeDescription: string; name: string }>(
+  phases: T[],
+  maxCharsPerSlide = 950,
+  maxPhasesPerSlide = 3
+): T[][] {
+  if (phases.length === 0) return [];
+  const pages: T[][] = [];
+  let cur: T[] = [];
+  let curWeight = 0;
+
+  for (const ph of phases) {
+    const bullets = splitScopeIntoBullets(ph.scopeDescription);
+    const weight = Math.max(180, ph.name.length + bullets.join(' ').length + 80);
+    if (cur.length > 0 && (cur.length >= maxPhasesPerSlide || curWeight + weight > maxCharsPerSlide)) {
+      pages.push(cur);
+      cur = [];
+      curWeight = 0;
+    }
+    cur.push(ph);
+    curWeight += weight;
+  }
+  if (cur.length > 0) pages.push(cur);
+  return pages;
+}
+
+function paginateAssumptions(items: string[], maxItemsPerSlide = 8, maxCharsPerSlide = 1450): string[][] {
+  const clean = items.map((x) => noEmDash(x).trim()).filter(Boolean);
+  if (clean.length === 0) return [];
+  const pages: string[][] = [];
+  let cur: string[] = [];
+  let curChars = 0;
+  for (const item of clean) {
+    if (cur.length > 0 && (cur.length >= maxItemsPerSlide || curChars + item.length > maxCharsPerSlide)) {
+      pages.push(cur);
+      cur = [];
+      curChars = 0;
+    }
+    cur.push(item);
+    curChars += item.length;
+  }
+  if (cur.length > 0) pages.push(cur);
+  return pages;
 }
 
 function parseDataUri(uri: string): { mime: string; ext: string; buffer: Buffer } | null {
@@ -388,24 +492,86 @@ function parseDataUri(uri: string): { mime: string; ext: string; buffer: Buffer 
   const ext = mimeRaw.includes('jpeg') || mimeRaw.includes('jpg') ? 'jpg' : mimeRaw.includes('webp') ? 'webp' : 'png';
   const mime = ext === 'jpg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : 'image/png';
   const buffer = Buffer.from(m[2], 'base64');
-  if (buffer.length === 0) return null;
-  return { mime, ext, buffer };
+  return buffer.length > 0 ? { mime, ext, buffer } : null;
+}
+
+function renderContactElement(
+  c: { name: string; title?: string; email?: string; bio?: string; rId?: string },
+  idBase: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): string {
+  if (c.rId) {
+    return `<p:pic>
+        <p:nvPicPr>
+          <p:cNvPr id="${idBase}" name="${escapeXml(c.name)} Contact Card"/>
+          <p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>
+          <p:nvPr/>
+        </p:nvPicPr>
+        <p:blipFill>
+          <a:blip r:embed="${c.rId}"/>
+          <a:stretch><a:fillRect/></a:stretch>
+        </p:blipFill>
+        <p:spPr>
+          <a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln>
+        </p:spPr>
+      </p:pic>`;
+  }
+  const bioLine = c.bio
+    ? `<a:p><a:pPr><a:spcBef><a:spcPts val="600"/></a:spcBef></a:pPr><a:r><a:rPr lang="en-US" sz="950"><a:solidFill><a:srgbClr val="57574D"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(noEmDash(c.bio).slice(0, 420))}</a:t></a:r></a:p>`
+    : '';
+  const emailLine = c.email
+    ? `<a:p><a:r><a:rPr lang="en-US" sz="1000"><a:solidFill><a:srgbClr val="334155"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(c.email)}</a:t></a:r></a:p>`
+    : '';
+
+  return `<p:sp>
+        <p:nvSpPr><p:cNvPr id="${idBase}" name="${escapeXml(c.name)} Card BG"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:solidFill><a:srgbClr val="F8FAFC"/></a:solidFill>
+          <a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln>
+        </p:spPr>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="${idBase + 100}" name="${escapeXml(c.name)} Accent"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="91440" cy="${h}"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:solidFill><a:srgbClr val="B8934A"/></a:solidFill>
+          <a:ln><a:noFill/></a:ln>
+        </p:spPr>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="${idBase + 200}" name="${escapeXml(c.name)} Text"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="${x + 260000}" y="${y + 200000}"/><a:ext cx="${w - 420000}" cy="${h - 320000}"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:noFill/>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square" anchor="ctr" lIns="0" tIns="0" rIns="0" bIns="0"/>
+          <a:lstStyle/>
+          <a:p><a:r><a:rPr lang="en-US" sz="1500" b="1"><a:solidFill><a:srgbClr val="1E3A5F"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(noEmDash(c.name))}</a:t></a:r></a:p>
+          <a:p><a:r><a:rPr lang="en-US" sz="1050" b="1"><a:solidFill><a:srgbClr val="B8934A"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(noEmDash(c.title || 'Partner'))}</a:t></a:r></a:p>
+          ${emailLine}
+          ${bioLine}
+        </p:txBody>
+      </p:sp>`;
 }
 
 function buildKeyContactsSlideXml(params: {
   slideNumber: number;
-  contacts: Array<{
-    name: string;
-    title?: string;
-    email?: string;
-    bio?: string;
-    rId?: string;
-  }>;
+  contacts: Array<{ name: string; title?: string; email?: string; bio?: string; rId?: string }>;
   slideWidthEmu: number;
   slideHeightEmu: number;
 }): string {
   const { slideNumber, contacts, slideWidthEmu, slideHeightEmu } = params;
-  const marginX = 457200; // 0.5 in
+  const marginX = 457200;
   const usableW = slideWidthEmu - marginX * 2;
   const gapY = 260000;
   const headerBottomY = 1480000;
@@ -424,7 +590,6 @@ function buildKeyContactsSlideXml(params: {
     const cardY = headerBottomY + 250000;
     cardShapes.push(renderContactElement(c, nextId++, cardX, cardY, cardW, cardH));
   } else {
-    // Vertical stack fits A4 portrait beautifully and keeps contact cards crisp and readable!
     const cardH = Math.floor((availableH - gapY * (count - 1)) / count);
     const maxCardH = Math.min(cardH, count === 2 ? 3600000 : 2550000);
     contacts.slice(0, 3).forEach((c, idx) => {
@@ -503,90 +668,257 @@ function buildKeyContactsSlideXml(params: {
 </p:sld>`;
 }
 
-function renderContactElement(
-  c: { name: string; title?: string; email?: string; bio?: string; rId?: string },
-  idBase: number,
-  x: number,
-  y: number,
-  w: number,
-  h: number
-): string {
-  if (c.rId) {
-    return `<p:pic>
-        <p:nvPicPr>
-          <p:cNvPr id="${idBase}" name="${escapeXml(c.name)} Contact Card"/>
-          <p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>
-          <p:nvPr/>
-        </p:nvPicPr>
-        <p:blipFill>
-          <a:blip r:embed="${c.rId}"/>
-          <a:stretch><a:fillRect/></a:stretch>
-        </p:blipFill>
-        <p:spPr>
-          <a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm>
-          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
-          <a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln>
-        </p:spPr>
-      </p:pic>`;
-  }
-  const bioLine = c.bio
-    ? `<a:p><a:pPr><a:spcBef><a:spcPts val="600"/></a:spcBef></a:pPr><a:r><a:rPr lang="en-US" sz="950"><a:solidFill><a:srgbClr val="57574D"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(noEmDash(c.bio).slice(0, 420))}</a:t></a:r></a:p>`
-    : '';
-  const emailLine = c.email
-    ? `<a:p><a:r><a:rPr lang="en-US" sz="1000"><a:solidFill><a:srgbClr val="334155"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(c.email)}</a:t></a:r></a:p>`
-    : '';
+function buildAssumptionsContinuationSlideXml(params: {
+  slideNumber: number;
+  items: string[];
+  slideWidthEmu: number;
+  slideHeightEmu: number;
+}): string {
+  const { slideNumber, items, slideWidthEmu, slideHeightEmu } = params;
+  const marginX = 457200;
+  const usableW = slideWidthEmu - marginX * 2;
+  const paras = items
+    .map(
+      (line) =>
+        `<a:p><a:pPr marL="188913" indent="-188913"><a:spcAft><a:spcPts val="700"/></a:spcAft><a:buFont typeface="Arial"/><a:buChar char="&#x2022;"/></a:pPr><a:r><a:rPr lang="en-US" sz="1020"><a:solidFill><a:srgbClr val="57574D"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(line)}</a:t></a:r></a:p>`
+    )
+    .join('');
 
-  return `<p:sp>
-        <p:nvSpPr><p:cNvPr id="${idBase}" name="${escapeXml(c.name)} Card BG"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
-        <p:spPr>
-          <a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm>
-          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
-          <a:solidFill><a:srgbClr val="F8FAFC"/></a:solidFill>
-          <a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln>
-        </p:spPr>
-      </p:sp>
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
       <p:sp>
-        <p:nvSpPr><p:cNvPr id="${idBase + 100}" name="${escapeXml(c.name)} Accent"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:nvSpPr><p:cNvPr id="2" name="Top Gold Rule"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
         <p:spPr>
-          <a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="91440" cy="${h}"/></a:xfrm>
+          <a:xfrm><a:off x="0" y="0"/><a:ext cx="${slideWidthEmu}" cy="91440"/></a:xfrm>
           <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
           <a:solidFill><a:srgbClr val="B8934A"/></a:solidFill>
           <a:ln><a:noFill/></a:ln>
         </p:spPr>
       </p:sp>
       <p:sp>
-        <p:nvSpPr><p:cNvPr id="${idBase + 200}" name="${escapeXml(c.name)} Text"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+        <p:nvSpPr><p:cNvPr id="3" name="Assumptions Heading"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
         <p:spPr>
-          <a:xfrm><a:off x="${x + 260000}" y="${y + 200000}"/><a:ext cx="${w - 420000}" cy="${h - 320000}"/></a:xfrm>
+          <a:xfrm><a:off x="${marginX}" y="580000"/><a:ext cx="${usableW}" cy="400000"/></a:xfrm>
           <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
           <a:noFill/>
         </p:spPr>
         <p:txBody>
-          <a:bodyPr wrap="square" anchor="ctr" lIns="0" tIns="0" rIns="0" bIns="0"/>
+          <a:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0"/>
           <a:lstStyle/>
-          <a:p><a:r><a:rPr lang="en-US" sz="1500" b="1"><a:solidFill><a:srgbClr val="1E3A5F"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(noEmDash(c.name))}</a:t></a:r></a:p>
-          <a:p><a:r><a:rPr lang="en-US" sz="1050" b="1"><a:solidFill><a:srgbClr val="B8934A"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t xml:space="preserve">${escapeXml(noEmDash(c.title || 'Partner'))}</a:t></a:r></a:p>
-          ${emailLine}
-          ${bioLine}
+          <a:p><a:r><a:rPr lang="en-US" sz="1800" b="1"><a:solidFill><a:srgbClr val="1E3A5F"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t>Assumptions (Continued)</a:t></a:r></a:p>
         </p:txBody>
-      </p:sp>`;
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="4" name="Assumptions Body"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="${marginX}" y="1180000"/><a:ext cx="${usableW}" cy="${slideHeightEmu - 1850000}"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:noFill/>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0"/>
+          <a:lstStyle/>
+          ${paras}
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="9" name="Slide Footer"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="${marginX}" y="${slideHeightEmu - 440000}"/><a:ext cx="${usableW}" cy="240000"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:noFill/>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0"/>
+          <a:lstStyle/>
+          <a:p><a:pPr algn="r"/><a:r><a:rPr lang="en-US" sz="900"><a:solidFill><a:srgbClr val="64748B"/></a:solidFill><a:latin typeface="Avenir"/></a:rPr><a:t>${slideNumber}</a:t></a:r></a:p>
+        </p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+</p:sld>`;
 }
 
 function ensureContentTypeDefault(contentTypesXml: string, ext: string, mime: string): string {
   const re = new RegExp(`Extension="${ext}"`, 'i');
   if (re.test(contentTypesXml)) return contentTypesXml;
-  return contentTypesXml.replace(
-    '</Types>',
-    `<Default Extension="${ext}" ContentType="${mime}"/></Types>`
-  );
+  return contentTypesXml.replace('</Types>', `<Default Extension="${ext}" ContentType="${mime}"/></Types>`);
 }
 
 function ensureContentTypeOverride(contentTypesXml: string, partName: string, contentType: string): string {
   if (contentTypesXml.includes(`PartName="${partName}"`)) return contentTypesXml;
-  return contentTypesXml.replace(
-    '</Types>',
-    `<Override PartName="${partName}" ContentType="${contentType}"/></Types>`
-  );
+  return contentTypesXml.replace('</Types>', `<Override PartName="${partName}" ContentType="${contentType}"/></Types>`);
+}
+
+function resolveRelTarget(sourceZipPath: string, target: string): string {
+  if (target.startsWith('/')) return target.slice(1);
+  const parts = sourceZipPath.split('/');
+  parts.pop();
+  for (const seg of target.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') parts.pop();
+    else parts.push(seg);
+  }
+  return parts.join('/');
+}
+
+/**
+ * Safely prunes unreferenced slides and media files from a huge template deck (like the 26 MB Mid form)
+ * so the exported presentation is compact and fast to save to SharePoint, with zero broken relationships.
+ */
+async function pruneUnreferencedParts(zip: JSZip, keptSlideZipPaths: string[]): Promise<void> {
+  const keptSlideSet = new Set(keptSlideZipPaths);
+  const referencedMedia = new Set<string>();
+  const visitedParts = new Set<string>();
+  const queue: string[] = [...keptSlideZipPaths];
+
+  while (queue.length > 0) {
+    const part = queue.shift()!;
+    if (visitedParts.has(part)) continue;
+    visitedParts.add(part);
+
+    const lastSlash = part.lastIndexOf('/');
+    const dir = lastSlash >= 0 ? part.slice(0, lastSlash) : '';
+    const base = lastSlash >= 0 ? part.slice(lastSlash + 1) : part;
+    const relsPath = dir ? `${dir}/_rels/${base}.rels` : `_rels/${base}.rels`;
+    const relsFile = zip.file(relsPath);
+    if (!relsFile) continue;
+
+    const relsXml = await relsFile.async('string');
+    for (const m of relsXml.matchAll(/<Relationship\b[^>]*\bTarget="([^"]+)"(?:[^>]*\bTargetMode="([^"]+)")?/g)) {
+      if (m[2] && m[2].toLowerCase() === 'external') continue;
+      const resolved = resolveRelTarget(part, m[1]);
+      if (resolved.startsWith('ppt/media/')) {
+        referencedMedia.add(resolved);
+      } else if (
+        resolved.startsWith('ppt/slideLayouts/') ||
+        resolved.startsWith('ppt/slideMasters/') ||
+        resolved.startsWith('ppt/theme/') ||
+        resolved.startsWith('ppt/charts/') ||
+        resolved.startsWith('ppt/notesSlides/') ||
+        resolved.startsWith('ppt/embeddings/')
+      ) {
+        if (resolved.endsWith('.xml') && !visitedParts.has(resolved)) {
+          queue.push(resolved);
+        } else {
+          referencedMedia.add(resolved);
+        }
+      }
+    }
+  }
+
+  let contentTypesXml = (await zip.file('[Content_Types].xml')?.async('string')) || '';
+  const removedSlidePaths = new Set<string>();
+
+  for (const name of Object.keys(zip.files)) {
+    const entry = zip.files[name];
+    if (!entry || entry.dir) continue;
+    if (/^ppt\/slides\/slide\d+\.xml$/.test(name) && !keptSlideSet.has(name)) {
+      removedSlidePaths.add(name);
+      zip.remove(name);
+      zip.remove(name.replace('ppt/slides/', 'ppt/slides/_rels/') + '.rels');
+      contentTypesXml = contentTypesXml.replace(
+        new RegExp(`<Override\\b[^>]*PartName="/${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*/>`, 'g'),
+        ''
+      );
+    } else if (name.startsWith('ppt/media/') && !referencedMedia.has(name)) {
+      zip.remove(name);
+    }
+  }
+
+  if (removedSlidePaths.size > 0) {
+    const presRelsXml = (await zip.file('ppt/_rels/presentation.xml.rels')?.async('string')) || '';
+    if (presRelsXml) {
+      const cleanedPresRels = presRelsXml.replace(/<Relationship\b[^>]*\/>/g, (tag) => {
+        const tm = tag.match(/\bTarget="([^"]+)"/);
+        if (!tm) return tag;
+        const resolved = resolveRelTarget('ppt/presentation.xml', tm[1]);
+        if (removedSlidePaths.has(resolved)) return '';
+        return tag;
+      });
+      zip.file('ppt/_rels/presentation.xml.rels', cleanedPresRels);
+    }
+  }
+
+  if (contentTypesXml) {
+    zip.file('[Content_Types].xml', contentTypesXml);
+  }
+}
+
+function getPhaseFeeDisplayLines(
+  ph: TemplatePopulationInput['phases'][number],
+  calc: ProposalCalculationResult,
+  currency: ProposalCurrency
+): string[] {
+  const cp = calc.phases.find((x) => x.phaseOrder === ph.phaseOrder);
+  const feeVal = cp ? cp.effectiveFee : 0;
+
+  if (ph.feeStructure === 'standard_hourly') {
+    // Never show an estimated-fee tally in hourly phase rows!
+    return ['Standard Hourly Rates', '(per USD rate card)'];
+  }
+  if (ph.feeStructure === 'discounted_hourly') {
+    // Never show an estimated-fee tally in hourly phase rows!
+    const disc = [5, 10, 15].includes(Number(ph.discountPct)) ? Number(ph.discountPct) : 10;
+    return ['Discounted Hourly Rates', `(${disc}% discount on USD rates)`];
+  }
+  if (ph.feeStructure === 'success_fee') {
+    const lines = ['Success Fee'];
+    if (typeof ph.successFeeTriggerPct === 'number' && ph.successFeeTriggerPct > 0) {
+      lines.push(`${ph.successFeeTriggerPct}%`);
+    }
+    if (ph.successFeeDescription?.trim()) {
+      lines.push(noEmDash(ph.successFeeDescription.trim()).slice(0, 180));
+    }
+    return lines;
+  }
+  if (ph.feeStructure === 'fee_estimate') {
+    return ['Fee Estimate', formatMoney(feeVal, currency)];
+  }
+  // Fixed fee
+  return [formatMoney(feeVal, currency)];
+}
+
+function mergeAssumptions(templateTexts: string[], proposalAssumptions: string[], phaseAssumptions: string[]): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  const push = (raw: string) => {
+    const t = noEmDash(raw).replace(/\s+/g, ' ').trim();
+    if (!t) return;
+    const key = t.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(t);
+  };
+  for (const t of templateTexts) push(t);
+  for (const t of proposalAssumptions) push(t);
+  for (const t of phaseAssumptions) push(t);
+  return merged;
+}
+
+function extractTemplateGeneralAssumptions(slideXml: string): string[] {
+  const out: string[] = [];
+  for (const spMatch of slideXml.matchAll(/<p:sp\b[^>]*>[\s\S]*?<\/p:sp>/g)) {
+    const text = getShapeText(spMatch[0]).toLowerCase();
+    if (
+      text.includes('we will only advise in respect') ||
+      text.includes('financial, tax and/or zakat')
+    ) {
+      for (const pMatch of spMatch[0].matchAll(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/g)) {
+        const pt = [...pMatch[0].matchAll(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/g)]
+          .map((m) => unescapeXml(m[1]))
+          .join('')
+          .trim();
+        if (pt) out.push(pt);
+      }
+    }
+  }
+  return out;
 }
 
 export async function populateProposalTemplatePptx(input: TemplatePopulationInput): Promise<{
@@ -608,11 +940,14 @@ export async function populateProposalTemplatePptx(input: TemplatePopulationInpu
   const clientName = noEmDash(input.clientName || 'Client').trim();
   const proposalTitle = noEmDash(input.title || 'Fee Proposal').trim();
   const displayDealTitle = noEmDash(input.dealTitle || proposalTitle).trim();
-  const matterDescription = noEmDash(
-    input.executiveSummary?.trim()
-      ? input.executiveSummary.trim().split(/\r?\n/)[0].slice(0, 220)
-      : proposalTitle
+  // Short matter description for introduction (concise phrase, NOT a lengthy narrative)
+  const rawShortDesc = noEmDash(
+    input.matterDescription?.trim() ||
+      input.executiveSummary?.trim().split(/\r?\n/)[0] ||
+      proposalTitle
   ).trim();
+  const matterDescription = rawShortDesc.length > 160 ? `${rawShortDesc.slice(0, 157).trim()}...` : rawShortDesc;
+
   const formattedDate = formatHumanDate(input.proposalDate);
   const jurisdiction = noEmDash(input.jurisdiction || 'United Arab Emirates').trim();
 
@@ -634,11 +969,27 @@ export async function populateProposalTemplatePptx(input: TemplatePopulationInpu
   const fixedPhases = input.phases.filter((p) => p.feeStructure === 'fixed_fee');
   const variablePhases = input.phases.filter((p) => p.feeStructure !== 'fixed_fee');
 
-  // Inspect presentation.xml to determine slide size & ordered slide files
+  // Distinct approved discounted-hourly tiers (5%, 10%, 15%) actually used on proposal phases
+  const discountTiersSet = new Set<5 | 10 | 15>();
+  for (const ph of input.phases) {
+    if (ph.feeStructure === 'discounted_hourly') {
+      const pct = Number(ph.discountPct);
+      if (pct === 5 || pct === 10 || pct === 15) discountTiersSet.add(pct);
+      else discountTiersSet.add(10);
+    }
+  }
+  const discountTiers = [...discountTiersSet].sort((a, b) => a - b) as Array<5 | 10 | 15>;
+
+  const phaseAssumptions = input.phases
+    .flatMap((p) => String(p.assumptions || '').split(/\r?\n+/))
+    .map((a) => a.replace(/^\s*(?:[•·◦▪\-\*]+|\d+[.)])\s+/, '').trim())
+    .filter(Boolean);
+
   const presXmlPath = 'ppt/presentation.xml';
   const presRelsPath = 'ppt/_rels/presentation.xml.rels';
   let presXml = await zip.file(presXmlPath)?.async('string');
   let presRelsXml = await zip.file(presRelsPath)?.async('string');
+  let contentTypesXml = (await zip.file('[Content_Types].xml')?.async('string')) || '';
   if (!presXml || !presRelsXml) {
     throw new Error('Template PPTX is missing presentation.xml or relationships.');
   }
@@ -647,13 +998,13 @@ export async function populateProposalTemplatePptx(input: TemplatePopulationInpu
   const slideWidthEmu = sldSzMatch ? Number(sldSzMatch[1]) : 7559675;
   const slideHeightEmu = sldSzMatch ? Number(sldSzMatch[2]) : 10691813;
 
-  // Map rId -> target slide path
   const relMap = new Map<string, string>();
   for (const m of presRelsXml.matchAll(/<Relationship\b[^>]*\bId="([^"]+)"[^>]*\bTarget="([^"]+)"/g)) {
     relMap.set(m[1], m[2]);
   }
-  const orderedSlideEntries = [...presXml.matchAll(/<p:sldId\b[^>]*\bid="(\d+)"[^>]*\br:id="([^"]+)"/g)].map(
-    (m) => ({
+  const allSlideEntries = [...presXml.matchAll(/<p:sldId\b[^>]*\bid="(\d+)"[^>]*\br:id="([^"]+)"/g)].map(
+    (m, i) => ({
+      slideNumber: i + 1,
       sldId: m[1],
       rId: m[2],
       target: relMap.get(m[2]) || '',
@@ -661,7 +1012,43 @@ export async function populateProposalTemplatePptx(input: TemplatePopulationInpu
     })
   );
 
-  // Common placeholder replacements applied across ALL slides (handles both Short and Mid SharePoint templates!)
+  // Determine next free IDs for any added continuation / Key Contacts slides
+  let nextSlideFileNum =
+    Math.max(
+      0,
+      ...Object.keys(zip.files).map((p) => {
+        const m = p.match(/^ppt\/slides\/slide(\d+)\.xml$/);
+        return m ? Number(m[1]) : 0;
+      })
+    ) + 1;
+  let nextPresRIdNum =
+    Math.max(0, ...[...presRelsXml.matchAll(/\bId="rId(\d+)"/g)].map((m) => Number(m[1]))) + 1;
+  let nextSldIdNum =
+    Math.max(300, ...allSlideEntries.map((e) => Number(e.sldId) || 0)) + 1;
+
+  const addNewSlideToPackage = (slideXml: string, relsEntries: string[], partBaseName?: string) => {
+    const num = nextSlideFileNum++;
+    const zipPath = `ppt/slides/slide${num}.xml`;
+    const rId = `rId${nextPresRIdNum++}`;
+    const sldId = String(nextSldIdNum++);
+    zip.file(zipPath, slideXml);
+    zip.file(
+      `ppt/slides/_rels/slide${num}.xml.rels`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${relsEntries.join('')}</Relationships>`
+    );
+    presRelsXml = (presRelsXml ?? '').replace(
+      '</Relationships>',
+      `<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${num}.xml"/></Relationships>`
+    );
+    contentTypesXml = ensureContentTypeOverride(
+      contentTypesXml,
+      `/${zipPath}`,
+      'application/vnd.openxmlformats-officedocument.presentationml.slide+xml'
+    );
+    void partBaseName;
+    return { sldId, rId, zipPath };
+  };
+
   const commonReplacements: Array<{ pattern: RegExp | string; value: string }> = [
     { pattern: /Add a Title Related to the Deal/gi, value: displayDealTitle },
     { pattern: /Prepared for \(company name\)/gi, value: `Prepared for ${clientName}` },
@@ -680,35 +1067,368 @@ export async function populateProposalTemplatePptx(input: TemplatePopulationInpu
     { pattern: /Saudi Arabia\/United Arab Emirates/gi, value: jurisdiction },
     { pattern: /United Arab Emirates\/Saudi Arabia/gi, value: jurisdiction },
     { pattern: /the laws of the United Arab Emirates/gi, value: `the laws of ${jurisdiction}` },
+    // Remove redundant "(Fixed Fee)" wording from Scope & Fee slide intro per spec
+    { pattern: /\(Fixed Fee\)\s*/gi, value: '' },
     { pattern: /equivalent to 50% of the Fixed Fee/gi, value: `equivalent to ${firstPct}% of the Fixed Fee` },
     { pattern: /remaining 50% of the Fixed Fee/gi, value: `remaining ${secondPct}% of the Fixed Fee` },
     { pattern: /four \(4\) weeks from the commencement/gi, value: `${weeksPhrase} from the commencement` },
+    { pattern: /Scope of Work\/Phase xxxx\/transaction/gi, value: proposalTitle },
   ];
 
-  // Track which slide entries to omit (e.g., omit unused Fixed Fee or unused Cap/Estimate slide in Short Form)
-  const slideRIdsToRemove = new Set<string>();
+  const contacts = (input.partnerContacts ?? []).slice(0, 3);
+  const attachContactCardsSlide = async (layoutTarget: string): Promise<{ sldId: string; rId: string; zipPath: string }> => {
+    const slideRelEntries = [
+      `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="${layoutTarget}"/>`,
+    ];
+    const mediaRefs: Array<{ name: string; title?: string; email?: string; bio?: string; rId?: string }> = [];
+    let imgIdx = 0;
+    for (const c of contacts) {
+      let assignedRId: string | undefined;
+      if (c.cardImageDataUri) {
+        const parsed = parseDataUri(c.cardImageDataUri);
+        if (parsed) {
+          imgIdx += 1;
+          const mediaFileName = `proposal_contact_${nextSlideFileNum}_${imgIdx}.${parsed.ext}`;
+          zip.file(`ppt/media/${mediaFileName}`, parsed.buffer);
+          contentTypesXml = ensureContentTypeDefault(contentTypesXml, parsed.ext, parsed.mime);
+          assignedRId = `rId${imgIdx + 1}`;
+          slideRelEntries.push(
+            `<Relationship Id="${assignedRId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${mediaFileName}"/>`
+          );
+        }
+      }
+      mediaRefs.push({ name: c.name, title: c.title, email: c.email, bio: c.bio, rId: assignedRId });
+    }
+    const xml = buildKeyContactsSlideXml({
+      slideNumber: 1,
+      contacts: mediaRefs,
+      slideWidthEmu,
+      slideHeightEmu,
+    });
+    return addNewSlideToPackage(xml, slideRelEntries);
+  };
 
-  for (let sIdx = 0; sIdx < orderedSlideEntries.length; sIdx++) {
-    const entry = orderedSlideEntries[sIdx];
-    const file = zip.file(entry.zipPath);
-    if (!file) continue;
-    let xml = await file.async('string');
+  // Build final ordered slide list (<p:sldId id="..." r:id="..."/>)
+  const finalOrderedSlides: Array<{ sldId: string; rId: string; zipPath: string }> = [];
 
-    // Apply common text replacements across every slide
-    xml = replaceInParagraphs(xml, commonReplacements);
+  const isMidForm = input.format === 'mid' && allSlideEntries.length >= 100;
+  const blankLayoutTarget = zip.file('ppt/slideLayouts/slideLayout3.xml')
+    ? '../slideLayouts/slideLayout3.xml'
+    : '../slideLayouts/slideLayout1.xml';
 
-    const lowerText = [...xml.matchAll(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/g)]
-      .map((m) => unescapeXml(m[1]))
-      .join(' ')
-      .toLowerCase();
+  if (isMidForm) {
+    const sel = input.midSelections ?? {};
+    const entryByNum = new Map(allSlideEntries.map((e) => [e.slideNumber, e]));
 
-    // Update Slide 1 contents lines if optional sections are unchecked
-    if (sIdx === 0) {
+    // 1. Selected Cover slide (default by jurisdiction/office)
+    let defaultCover = 4; // Generic cover 1
+    const jLow = `${input.jurisdiction} ${input.office}`.toLowerCase();
+    if (jLow.includes('uae') || jLow.includes('dubai') || jLow.includes('abu dhabi') || jLow.includes('emirates')) defaultCover = 1;
+    else if (jLow.includes('saudi') || jLow.includes('ksa') || jLow.includes('riyadh') || jLow.includes('jeddah')) defaultCover = 2;
+    const coverEntry = entryByNum.get(sel.coverSlide && sel.coverSlide >= 1 && sel.coverSlide <= 20 ? sel.coverSlide : defaultCover) ?? entryByNum.get(4);
+    if (coverEntry) {
+      const f = zip.file(coverEntry.zipPath);
+      if (f) zip.file(coverEntry.zipPath, replaceInParagraphs(await f.async('string'), commonReplacements));
+      finalOrderedSlides.push({ sldId: coverEntry.sldId, rId: coverEntry.rId, zipPath: coverEntry.zipPath });
+    }
+
+    // 2. Generic Introduction slide (S098) with client name + short matter description
+    const introEntry = entryByNum.get(98);
+    if (introEntry) {
+      const f = zip.file(introEntry.zipPath);
+      if (f) zip.file(introEntry.zipPath, replaceInParagraphs(await f.async('string'), commonReplacements));
+      finalOrderedSlides.push({ sldId: introEntry.sldId, rId: introEntry.rId, zipPath: introEntry.zipPath });
+    }
+
+    // 3. Selected About Us slides (default: all 4 S023-S026)
+    const aboutNums = Array.isArray(sel.aboutUsSlides) ? sel.aboutUsSlides : [23, 24, 25, 26];
+    for (const n of aboutNums) {
+      const e = entryByNum.get(n);
+      if (e) finalOrderedSlides.push({ sldId: e.sldId, rId: e.rId, zipPath: e.zipPath });
+    }
+
+    // 4. Selected Practice Area & Credentials slides (auto-matched from practiceArea when not explicitly chosen)
+    let practiceNums: number[] = Array.isArray(sel.practiceSlides) ? sel.practiceSlides : [];
+    if (practiceNums.length === 0 && input.midCatalog?.practiceAreas && input.practiceArea) {
+      const pTokens = input.practiceArea
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 3 && t !== 'and');
+      practiceNums = input.midCatalog.practiceAreas
+        .filter((p) => pTokens.some((tok) => p.label.toLowerCase().includes(tok)))
+        .slice(0, 4)
+        .map((p) => p.slideNumber);
+    }
+    for (const n of practiceNums) {
+      const e = entryByNum.get(n);
+      if (e) finalOrderedSlides.push({ sldId: e.sldId, rId: e.rId, zipPath: e.zipPath });
+    }
+
+    // (S099 internal divider instruction slide is ALWAYS skipped!)
+
+    // 5. Scope of Work & Fee Structure — Fixed Fee (S100, paginated)
+    const cloneCommercialSlide = async (
+      srcEntry: typeof allSlideEntries[number],
+      xmlContent: string
+    ) => {
+      const relsPath = srcEntry.zipPath.replace('ppt/slides/', 'ppt/slides/_rels/') + '.rels';
+      const relsXml = (await zip.file(relsPath)?.async('string')) || '';
+      const relEntries = [...relsXml.matchAll(/<Relationship\b[^>]*\/>/g)].map((m) => m[0]);
+      return addNewSlideToPackage(xmlContent, relEntries);
+    };
+
+    const fixedEntry = entryByNum.get(100);
+    if (fixedEntry && fixedPhases.length > 0) {
+      const baseXml = replaceInParagraphs(await zip.file(fixedEntry.zipPath)!.async('string'), commonReplacements);
+      const pages = paginatePhases(fixedPhases);
+      const totalFixedFee = fixedPhases.reduce((s, p) => {
+        const cp = input.calc.phases.find((x) => x.phaseOrder === p.phaseOrder);
+        return s + (cp ? cp.effectiveFee : 0);
+      }, 0);
+      let phaseCounter = 0;
+      for (let pi = 0; pi < pages.length; pi++) {
+        const pagePhases = pages[pi];
+        const isLast = pi === pages.length - 1;
+        let pageXml = baseXml;
+        if (pi > 0) {
+          // Drop intro sentence on continuation pages
+          pageXml = replaceShapeByPredicate(
+            pageXml,
+            (_sp, _id, t) => t.toLowerCase().includes('based on the information shared'),
+            () => ''
+          );
+        }
+        if (!isLast) {
+          // Payment schedule only on last Fixed Fee page
+          pageXml = replaceShapeByPredicate(
+            pageXml,
+            (_sp, _id, t) => t.toLowerCase().includes('first tranche payment'),
+            () => ''
+          );
+        }
+        pageXml = replaceTableRows(pageXml, 0, (headerRow, dataRowTemplate) => {
+          const rows = [headerRow];
+          for (const ph of pagePhases) {
+            phaseCounter += 1;
+            rows.push(
+              buildPhaseRowXml(
+                dataRowTemplate,
+                `Phase ${toRoman(phaseCounter)} - ${ph.name}`,
+                splitScopeIntoBullets(ph.scopeDescription),
+                getPhaseFeeDisplayLines(ph, input.calc, input.currency),
+                ph.timeline || 'TBD'
+              )
+            );
+          }
+          if (isLast && fixedPhases.length > 1) {
+            rows.push(
+              buildPhaseRowXml(
+                dataRowTemplate,
+                'Total Fixed Fee (excl. VAT & expenses)',
+                [],
+                [formatMoney(totalFixedFee, input.currency)],
+                '',
+                { isTotalRow: true }
+              )
+            );
+          }
+          return rows;
+        });
+        if (pi === 0) {
+          zip.file(fixedEntry.zipPath, pageXml);
+          finalOrderedSlides.push({ sldId: fixedEntry.sldId, rId: fixedEntry.rId, zipPath: fixedEntry.zipPath });
+        } else {
+          finalOrderedSlides.push(await cloneCommercialSlide(fixedEntry, pageXml));
+        }
+      }
+    }
+
+    // 6. Scope of Work & Fee Structure — Soft/Hard Cap, Hourly, Estimate, Success Fee (S101, paginated)
+    const varEntry = entryByNum.get(101);
+    if (varEntry && variablePhases.length > 0) {
+      const baseXml = replaceInParagraphs(await zip.file(varEntry.zipPath)!.async('string'), commonReplacements);
+      const pages = paginatePhases(variablePhases);
+      let phaseCounter = fixedPhases.length;
+      for (let pi = 0; pi < pages.length; pi++) {
+        const pagePhases = pages[pi];
+        let pageXml = baseXml;
+        if (pi > 0) {
+          pageXml = replaceShapeByPredicate(
+            pageXml,
+            (_sp, _id, t) => t.toLowerCase().includes('based on the information shared'),
+            () => ''
+          );
+        }
+        pageXml = replaceInParagraphs(pageXml, [
+          { pattern: /US\$\s*X,XXX/gi, value: formatMoney(input.calc.totalEffectiveFee, input.currency) },
+        ]);
+        pageXml = replaceTableRows(pageXml, 0, (headerRow, dataRowTemplate) => {
+          const rows = [headerRow];
+          for (const ph of pagePhases) {
+            phaseCounter += 1;
+            rows.push(
+              buildPhaseRowXml(
+                dataRowTemplate,
+                `Phase ${toRoman(phaseCounter)} - ${ph.name}`,
+                splitScopeIntoBullets(ph.scopeDescription),
+                getPhaseFeeDisplayLines(ph, input.calc, input.currency),
+                ph.timeline || 'TBD'
+              )
+            );
+          }
+          return rows;
+        });
+        if (pi === 0) {
+          zip.file(varEntry.zipPath, pageXml);
+          finalOrderedSlides.push({ sldId: varEntry.sldId, rId: varEntry.rId, zipPath: varEntry.zipPath });
+        } else {
+          finalOrderedSlides.push(await cloneCommercialSlide(varEntry, pageXml));
+        }
+      }
+    }
+
+    // 7. Hourly Rates + Costs & Expenses (S102)
+    const ratesEntry = entryByNum.get(102);
+    if (ratesEntry && (includeHourlyRates || includeCostsAndExpenses)) {
+      let xml = replaceInParagraphs(await zip.file(ratesEntry.zipPath)!.async('string'), commonReplacements);
+      const idsToDrop = new Set<string>();
+      const shapeMatches = [...xml.matchAll(/<p:sp\b[^>]*>[\s\S]*?<\/p:sp>/g)];
+      const frameMatches = [...xml.matchAll(/<p:graphicFrame\b[^>]*>[\s\S]*?<\/p:graphicFrame>/g)];
+
+      if (!includeHourlyRates) {
+        for (const m of shapeMatches) {
+          const t = getShapeText(m[0]).toLowerCase();
+          const id = getShapeId(m[0]);
+          if (id && (t.includes('hourly rate') || t.includes('adjustment annually'))) idsToDrop.add(id);
+        }
+        for (const m of frameMatches) {
+          const id = getShapeId(m[0]);
+          if (id && m[0].includes('Standard Hourly Rate')) idsToDrop.add(id);
+        }
+      } else {
+        if (discountTiers.length === 0) {
+          xml = replaceInParagraphs(xml, [
+            { pattern: /Discounted Hourly Rates/gi, value: 'Standard Hourly Rates' },
+            { pattern: /after applying a 10% good faith discount/gi, value: '(in US$)' },
+          ]);
+        } else {
+          xml = replaceInParagraphs(xml, [
+            {
+              pattern: /after applying a 10% good faith discount/gi,
+              value: `after applying agreed good faith discount (${discountTiers.map((d) => `${d}%`).join(' / ')})`,
+            },
+          ]);
+        }
+        xml = rebuildHourlyRatesTable(xml, clientName, discountTiers);
+      }
+
+      if (!includeCostsAndExpenses) {
+        for (const m of shapeMatches) {
+          const t = getShapeText(m[0]).toLowerCase();
+          const id = getShapeId(m[0]);
+          if (id && (t.trim() === 'costs and expenses' || t.includes('following costs, disbursement'))) {
+            idsToDrop.add(id);
+          }
+        }
+      }
+      xml = removeShapesByIds(xml, idsToDrop);
+      zip.file(ratesEntry.zipPath, xml);
+      finalOrderedSlides.push({ sldId: ratesEntry.sldId, rId: ratesEntry.rId, zipPath: ratesEntry.zipPath });
+    }
+
+    // 8. Assumptions (S103 + continuation slides when long!)
+    const assumEntry = entryByNum.get(103);
+    if (assumEntry && includeAssumptions) {
+      let xml = replaceInParagraphs(await zip.file(assumEntry.zipPath)!.async('string'), commonReplacements);
+      const tplAssumptions = extractTemplateGeneralAssumptions(xml);
+      const combined = mergeAssumptions(tplAssumptions, input.assumptions, phaseAssumptions);
+      const pages = paginateAssumptions(combined);
+      if (pages.length > 0) {
+        xml = replaceShapeByPredicate(
+          xml,
+          (_sp, _id, t) => t.toLowerCase().includes('financial, tax and/or zakat'),
+          (sp) => {
+            const pPr = extractFirstPPr(sp);
+            const rPr = extractFirstRPr(sp);
+            const endRPr = extractFirstEndParaRPr(sp);
+            const paras = pages[0].map(
+              (line) => `<a:p>${pPr}<a:r>${rPr}<a:t xml:space="preserve">${escapeXml(line)}</a:t></a:r>${endRPr}</a:p>`
+            );
+            return replaceTxBodyParagraphs(sp, paras);
+          }
+        );
+      }
+      zip.file(assumEntry.zipPath, xml);
+      finalOrderedSlides.push({ sldId: assumEntry.sldId, rId: assumEntry.rId, zipPath: assumEntry.zipPath });
+      for (let pi = 1; pi < pages.length; pi++) {
+        const contXml = buildAssumptionsContinuationSlideXml({
+          slideNumber: 1,
+          items: pages[pi],
+          slideWidthEmu,
+          slideHeightEmu,
+        });
+        finalOrderedSlides.push(
+          addNewSlideToPackage(contXml, [
+            `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="${blankLayoutTarget}"/>`,
+          ])
+        );
+      }
+    }
+
+    // 9. Key Contacts slide with authentic partner contact card images
+    if (contacts.length > 0) {
+      finalOrderedSlides.push(await attachContactCardsSlide(blankLayoutTarget));
+    }
+
+    // 10. Embedded Lawyer Biographies (STRICTLY sorted by seniority order!)
+    if (Array.isArray(sel.bioKeys) && sel.bioKeys.length > 0 && input.midCatalog?.biographies) {
+      const wanted = new Set(sel.bioKeys);
+      const orderedBios = input.midCatalog.biographies
+        .filter((b) => wanted.has(b.key))
+        .sort((a, b) => a.seniorityRank - b.seniorityRank || a.name.localeCompare(b.name));
+      for (const bio of orderedBios) {
+        const nums =
+          sel.bioStyle === 'full' && bio.fullPageSlides.length > 0
+            ? bio.fullPageSlides
+            : bio.halfPageSlide
+              ? [bio.halfPageSlide]
+              : bio.fullPageSlides;
+        for (const n of nums) {
+          const e = entryByNum.get(n);
+          if (e) finalOrderedSlides.push({ sldId: e.sldId, rId: e.rId, zipPath: e.zipPath });
+        }
+      }
+    }
+
+    // 11. Optional Services slides (S206-S207)
+    if (Array.isArray(sel.optionalServiceSlides)) {
+      for (const n of sel.optionalServiceSlides) {
+        const e = entryByNum.get(n);
+        if (e) finalOrderedSlides.push({ sldId: e.sldId, rId: e.rId, zipPath: e.zipPath });
+      }
+    }
+
+    // 12. Closing slide (S105)
+    const closingEntry = entryByNum.get(105);
+    if (closingEntry) {
+      finalOrderedSlides.push({ sldId: closingEntry.sldId, rId: closingEntry.rId, zipPath: closingEntry.zipPath });
+    }
+  } else {
+    // SHORT FORM (`short_form_template.pptx`: 4 A4 slides)
+    const coverEntry = allSlideEntries[0];
+    if (coverEntry) {
+      let xml = replaceInParagraphs(await zip.file(coverEntry.zipPath)!.async('string'), commonReplacements);
       if (!includeHourlyRates) {
         xml = replaceShapeByPredicate(
           xml,
           (_sp, _id, t) => t.trim().toLowerCase() === 'discounted hourly rates',
           (sp) => replaceInParagraphs(sp, [{ pattern: /Discounted Hourly Rates/gi, value: '' }])
+        );
+      } else if (discountTiers.length === 0) {
+        xml = replaceShapeByPredicate(
+          xml,
+          (_sp, _id, t) => t.trim().toLowerCase() === 'discounted hourly rates',
+          (sp) => replaceInParagraphs(sp, [{ pattern: /Discounted Hourly Rates/gi, value: 'Standard Hourly Rates' }])
         );
       }
       if (!includeCostsAndExpenses) {
@@ -723,118 +1443,142 @@ export async function populateProposalTemplatePptx(input: TemplatePopulationInpu
           xml,
           new Set(
             [...xml.matchAll(/<p:sp\b[^>]*>[\s\S]*?<\/p:sp>/g)]
-              .filter((m) => {
-                const t = getShapeText(m[0]).trim().toLowerCase();
-                return t === '04' || t === 'assumptions';
-              })
+              .filter((m) => ['04', 'assumptions'].includes(getShapeText(m[0]).trim().toLowerCase()))
               .map((m) => getShapeId(m[0]))
               .filter((id): id is string => Boolean(id))
           )
         );
       }
+      zip.file(coverEntry.zipPath, xml);
+      finalOrderedSlides.push({ sldId: coverEntry.sldId, rId: coverEntry.rId, zipPath: coverEntry.zipPath });
     }
 
-    // Detect Fixed Fee table slide (Short form Slide 2)
-    const isFixedFeeSlide =
-      lowerText.includes('(fixed fee)') ||
-      (lowerText.includes('scope of work') && lowerText.includes('fixed fee') && lowerText.includes('tranche payment'));
+    // Insert partner contact cards right after Introduction (up to 3)
+    if (contacts.length > 0) {
+      finalOrderedSlides.push(await attachContactCardsSlide(blankLayoutTarget));
+    }
 
-    if (isFixedFeeSlide) {
-      if (fixedPhases.length === 0 && variablePhases.length > 0) {
-        slideRIdsToRemove.add(entry.rId);
-      } else {
-        const phasesToRender = fixedPhases.length > 0 ? fixedPhases : input.phases;
-        const sumFee = phasesToRender.reduce((s, p) => {
-          const cp = input.calc.phases.find((x) => x.phaseOrder === p.phaseOrder);
-          return s + (cp ? cp.effectiveFee : 0);
-        }, 0);
-        xml = replaceTableRows(xml, 0, (headerRow, dataRowTemplate) => {
-          const nextRows = [headerRow];
-          phasesToRender.forEach((ph, idx) => {
-            const cp = input.calc.phases.find((x) => x.phaseOrder === ph.phaseOrder);
-            const feeVal = cp ? cp.effectiveFee : 0;
-            nextRows.push(
+    const cloneShortSlide = async (srcEntry: typeof allSlideEntries[number], xmlContent: string) => {
+      const relsPath = srcEntry.zipPath.replace('ppt/slides/', 'ppt/slides/_rels/') + '.rels';
+      const relsXml = (await zip.file(relsPath)?.async('string')) || '';
+      const relEntries = [...relsXml.matchAll(/<Relationship\b[^>]*\/>/g)].map((m) => m[0]);
+      return addNewSlideToPackage(xmlContent, relEntries);
+    };
+
+    // Short Form Slide 2 (Fixed Fee) — paginated cleanly, redundant "(Fixed Fee)" stripped
+    const fixedEntry = allSlideEntries[1];
+    if (fixedEntry && (fixedPhases.length > 0 || variablePhases.length === 0)) {
+      const phasesToRender = fixedPhases.length > 0 ? fixedPhases : input.phases;
+      const baseXml = replaceInParagraphs(await zip.file(fixedEntry.zipPath)!.async('string'), commonReplacements);
+      const pages = paginatePhases(phasesToRender);
+      const sumFee = phasesToRender.reduce((s, p) => {
+        const cp = input.calc.phases.find((x) => x.phaseOrder === p.phaseOrder);
+        return s + (cp ? cp.effectiveFee : 0);
+      }, 0);
+      let phaseCounter = 0;
+      for (let pi = 0; pi < pages.length; pi++) {
+        const pagePhases = pages[pi];
+        const isLast = pi === pages.length - 1;
+        let pageXml = baseXml;
+        if (pi > 0) {
+          pageXml = replaceShapeByPredicate(
+            pageXml,
+            (_sp, _id, t) => t.toLowerCase().includes('based on the information shared'),
+            () => ''
+          );
+        }
+        if (!isLast) {
+          pageXml = replaceShapeByPredicate(
+            pageXml,
+            (_sp, _id, t) => t.toLowerCase().includes('first tranche payment'),
+            () => ''
+          );
+        }
+        pageXml = replaceTableRows(pageXml, 0, (headerRow, dataRowTemplate) => {
+          const rows = [headerRow];
+          for (const ph of pagePhases) {
+            phaseCounter += 1;
+            rows.push(
               buildPhaseRowXml(
                 dataRowTemplate,
-                `Phase ${toRoman(idx + 1)} - ${ph.name}`,
+                `Phase ${toRoman(phaseCounter)} - ${ph.name}`,
                 splitScopeIntoBullets(ph.scopeDescription),
-                formatMoney(feeVal, input.currency),
+                getPhaseFeeDisplayLines(ph, input.calc, input.currency),
                 ph.timeline || 'TBD'
               )
             );
-          });
-          if (phasesToRender.length > 1) {
-            nextRows.push(
+          }
+          if (isLast && phasesToRender.length > 1) {
+            rows.push(
               buildPhaseRowXml(
                 dataRowTemplate,
                 'Total Fixed Fee (excl. VAT & expenses)',
                 [],
-                formatMoney(sumFee, input.currency),
+                [formatMoney(sumFee, input.currency)],
                 '',
                 { isTotalRow: true }
               )
             );
           }
-          return nextRows;
+          return rows;
         });
+        if (pi === 0) {
+          zip.file(fixedEntry.zipPath, pageXml);
+          finalOrderedSlides.push({ sldId: fixedEntry.sldId, rId: fixedEntry.rId, zipPath: fixedEntry.zipPath });
+        } else {
+          finalOrderedSlides.push(await cloneShortSlide(fixedEntry, pageXml));
+        }
       }
     }
 
-    // Detect Soft Cap / Hard Cap / Fee Estimate slide (Short form Slide 3)
-    const isEstimateSlide =
-      lowerText.includes('soft cap') || lowerText.includes('hard cap') || lowerText.includes('fee estimate');
-
-    if (isEstimateSlide && !isFixedFeeSlide) {
-      if (variablePhases.length === 0 && fixedPhases.length > 0) {
-        slideRIdsToRemove.add(entry.rId);
-      } else {
-        const phasesToRender = variablePhases.length > 0 ? variablePhases : input.phases;
-        const sumFee = phasesToRender.reduce((s, p) => {
-          const cp = input.calc.phases.find((x) => x.phaseOrder === p.phaseOrder);
-          return s + (cp ? cp.effectiveFee : 0);
-        }, 0);
-        xml = replaceInParagraphs(xml, [
-          { pattern: /US\$\s*X,XXX/gi, value: formatMoney(sumFee, input.currency) },
+    // Short Form Slide 3 (Soft Cap / Hard Cap / Estimate / Hourly / Success Fee)
+    const varEntry = allSlideEntries[2];
+    if (varEntry && variablePhases.length > 0) {
+      const baseXml = replaceInParagraphs(await zip.file(varEntry.zipPath)!.async('string'), commonReplacements);
+      const pages = paginatePhases(variablePhases);
+      let phaseCounter = fixedPhases.length;
+      for (let pi = 0; pi < pages.length; pi++) {
+        const pagePhases = pages[pi];
+        let pageXml = baseXml;
+        if (pi > 0) {
+          pageXml = replaceShapeByPredicate(
+            pageXml,
+            (_sp, _id, t) => t.toLowerCase().includes('based on the information shared'),
+            () => ''
+          );
+        }
+        pageXml = replaceInParagraphs(pageXml, [
+          { pattern: /US\$\s*X,XXX/gi, value: formatMoney(input.calc.totalEffectiveFee, input.currency) },
         ]);
-        xml = replaceTableRows(xml, 0, (headerRow, dataRowTemplate) => {
-          const nextRows = [headerRow];
-          phasesToRender.forEach((ph, idx) => {
-            const cp = input.calc.phases.find((x) => x.phaseOrder === ph.phaseOrder);
-            const feeVal = cp ? cp.effectiveFee : 0;
-            const basis = feeStructureLabel(ph.feeStructure, ph.discountPct);
-            nextRows.push(
+        pageXml = replaceTableRows(pageXml, 0, (headerRow, dataRowTemplate) => {
+          const rows = [headerRow];
+          for (const ph of pagePhases) {
+            phaseCounter += 1;
+            rows.push(
               buildPhaseRowXml(
                 dataRowTemplate,
-                `Phase ${toRoman(idx + 1)} - ${ph.name}`,
+                `Phase ${toRoman(phaseCounter)} - ${ph.name}`,
                 splitScopeIntoBullets(ph.scopeDescription),
-                `${basis}\n${formatMoney(feeVal, input.currency)}`,
+                getPhaseFeeDisplayLines(ph, input.calc, input.currency),
                 ph.timeline || 'TBD'
               )
             );
-          });
-          if (phasesToRender.length > 1) {
-            nextRows.push(
-              buildPhaseRowXml(
-                dataRowTemplate,
-                'Total Estimated Fees (excl. VAT & expenses)',
-                [],
-                formatMoney(sumFee, input.currency),
-                '',
-                { isTotalRow: true }
-              )
-            );
           }
-          return nextRows;
+          return rows;
         });
+        if (pi === 0) {
+          zip.file(varEntry.zipPath, pageXml);
+          finalOrderedSlides.push({ sldId: varEntry.sldId, rId: varEntry.rId, zipPath: varEntry.zipPath });
+        } else {
+          finalOrderedSlides.push(await cloneShortSlide(varEntry, pageXml));
+        }
       }
     }
 
-    // Detect Rates / Costs / Assumptions slide (Short form Slide 4)
-    const hasRatesHeading = lowerText.includes('discounted hourly rates');
-    const hasCostsHeading = lowerText.includes('costs and expenses');
-    const hasAssumptionsHeading = lowerText.includes('assumptions');
-
-    if (hasRatesHeading && hasCostsHeading && hasAssumptionsHeading && sIdx > 0) {
+    // Short Form Slide 4 (Hourly Rates, Costs & Expenses, Combined Assumptions, GTOB)
+    const termsEntry = allSlideEntries[3];
+    if (termsEntry) {
+      let xml = replaceInParagraphs(await zip.file(termsEntry.zipPath)!.async('string'), commonReplacements);
       const idsToDrop = new Set<string>();
       const shapeMatches = [...xml.matchAll(/<p:sp\b[^>]*>[\s\S]*?<\/p:sp>/g)];
       const frameMatches = [...xml.matchAll(/<p:graphicFrame\b[^>]*>[\s\S]*?<\/p:graphicFrame>/g)];
@@ -851,37 +1595,21 @@ export async function populateProposalTemplatePptx(input: TemplatePopulationInpu
           const id = getShapeId(m[0]);
           if (id && m[0].includes('Standard Hourly Rate')) idsToDrop.add(id);
         }
-      } else if (Array.isArray(input.hourlyRatesSchedule) && input.hourlyRatesSchedule.length > 0) {
-        // Compute representative discount % from proposal phases if any, default 10%
-        const avgDisc =
-          input.phases.length > 0
-            ? Math.round(
-                input.phases.reduce((s, p) => s + (Number(p.discountPct) || 0), 0) / input.phases.length
-              )
-            : 10;
-        const appliedDisc = avgDisc > 0 ? avgDisc : 10;
-        xml = replaceInParagraphs(xml, [
-          { pattern: /10% good faith discount/gi, value: `${appliedDisc}% good faith discount` },
-          { pattern: /Scope of Work\/Phase xxxx\/transaction/gi, value: proposalTitle },
-        ]);
-        xml = replaceTableRows(xml, 0, (headerRow, dataRowTemplate) => {
-          const updatedHeader = replaceInParagraphs(headerRow, [
-            { pattern: /\{Client name\}/gi, value: clientName },
+      } else {
+        if (discountTiers.length === 0) {
+          xml = replaceInParagraphs(xml, [
+            { pattern: /Discounted Hourly Rates/gi, value: 'Standard Hourly Rates' },
+            { pattern: /after applying a 10% good faith discount/gi, value: '(in US$)' },
           ]);
-          const rows = [updatedHeader];
-          for (const rc of input.hourlyRatesSchedule!.slice(0, 10)) {
-            const std = Math.round(rc.rate);
-            const disc = Math.round((std * (100 - appliedDisc)) / 100);
-            rows.push(
-              buildGenericRateRowXml(dataRowTemplate, [
-                noEmDash(rc.grade),
-                std.toLocaleString('en-US'),
-                disc.toLocaleString('en-US'),
-              ])
-            );
-          }
-          return rows;
-        });
+        } else {
+          xml = replaceInParagraphs(xml, [
+            {
+              pattern: /after applying a 10% good faith discount/gi,
+              value: `after applying agreed good faith discount (${discountTiers.map((d) => `${d}%`).join(' / ')})`,
+            },
+          ]);
+        }
+        xml = rebuildHourlyRatesTable(xml, clientName, discountTiers);
       }
 
       if (!includeCostsAndExpenses) {
@@ -894,6 +1622,7 @@ export async function populateProposalTemplatePptx(input: TemplatePopulationInpu
         }
       }
 
+      let extraAssumptionPages: string[][] = [];
       if (!includeAssumptions) {
         for (const m of shapeMatches) {
           const t = getShapeText(m[0]).toLowerCase();
@@ -903,8 +1632,10 @@ export async function populateProposalTemplatePptx(input: TemplatePopulationInpu
           }
         }
       } else {
-        const cleanAssumptions = (input.assumptions ?? []).map((a) => noEmDash(a).trim()).filter(Boolean);
-        if (cleanAssumptions.length > 0) {
+        const tplAssumptions = extractTemplateGeneralAssumptions(xml);
+        const combined = mergeAssumptions(tplAssumptions, input.assumptions, phaseAssumptions);
+        const pages = paginateAssumptions(combined);
+        if (pages.length > 0) {
           xml = replaceShapeByPredicate(
             xml,
             (_sp, _id, t) => t.toLowerCase().includes('financial, tax and/or zakat'),
@@ -912,175 +1643,71 @@ export async function populateProposalTemplatePptx(input: TemplatePopulationInpu
               const pPr = extractFirstPPr(sp);
               const rPr = extractFirstRPr(sp);
               const endRPr = extractFirstEndParaRPr(sp);
-              const paras = cleanAssumptions.slice(0, 10).map(
-                (line) =>
-                  `<a:p>${pPr}<a:r>${rPr}<a:t xml:space="preserve">${escapeXml(line)}</a:t></a:r>${endRPr}</a:p>`
+              const paras = pages[0].map(
+                (line) => `<a:p>${pPr}<a:r>${rPr}<a:t xml:space="preserve">${escapeXml(line)}</a:t></a:r>${endRPr}</a:p>`
               );
               return replaceTxBodyParagraphs(sp, paras);
             }
           );
+          extraAssumptionPages = pages.slice(1);
         }
       }
 
       xml = removeShapesByIds(xml, idsToDrop);
-    }
+      zip.file(termsEntry.zipPath, xml);
+      finalOrderedSlides.push({ sldId: termsEntry.sldId, rId: termsEntry.rId, zipPath: termsEntry.zipPath });
 
-    zip.file(entry.zipPath, xml);
-  }
-
-  // Remove unused slide entries (e.g., Soft Cap slide when all phases are Fixed Fee)
-  if (slideRIdsToRemove.size > 0) {
-    presXml = presXml.replace(/<p:sldId\b[^>]*\br:id="([^"]+)"[^>]*\/>/g, (tag, rid: string) =>
-      slideRIdsToRemove.has(rid) ? '' : tag
-    );
-  }
-
-  // Append branded A4 Key Contacts slide right after Slide 1 (Introduction) when partner contact cards are selected
-  const contacts = (input.partnerContacts ?? []).slice(0, 3);
-  if (contacts.length > 0) {
-    let contentTypesXml = (await zip.file('[Content_Types].xml')?.async('string')) || '';
-    const existingSlideNums = Object.keys(zip.files)
-      .map((p) => {
-        const m = p.match(/^ppt\/slides\/slide(\d+)\.xml$/);
-        return m ? Number(m[1]) : 0;
-      })
-      .filter((n) => n > 0);
-    const nextSlideNum = (existingSlideNums.length > 0 ? Math.max(...existingSlideNums) : 0) + 1;
-    const newSlideZipPath = `ppt/slides/slide${nextSlideNum}.xml`;
-    const newSlideRelTarget = `slides/slide${nextSlideNum}.xml`;
-
-    // Find next free rId in presentation.xml.rels
-    const usedRIds = [...presRelsXml.matchAll(/\bId="rId(\d+)"/g)].map((m) => Number(m[1]));
-    const newPresRId = `rId${(usedRIds.length > 0 ? Math.max(...usedRIds) : 10) + 1}`;
-    const usedSldIds = [...presXml.matchAll(/<p:sldId\b[^>]*\bid="(\d+)"/g)].map((m) => Number(m[1]));
-    const newSldId = String((usedSldIds.length > 0 ? Math.max(...usedSldIds) : 300) + 1);
-
-    // Choose a clean blank layout target if slideLayout3.xml exists
-    const layoutTarget = zip.file('ppt/slideLayouts/slideLayout3.xml')
-      ? '../slideLayouts/slideLayout3.xml'
-      : '../slideLayouts/slideLayout1.xml';
-
-    const slideRelEntries = [
-      `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="${layoutTarget}"/>`,
-    ];
-
-    const mediaRefs: Array<{
-      name: string;
-      title?: string;
-      email?: string;
-      bio?: string;
-      rId?: string;
-    }> = [];
-
-    let imgIdx = 0;
-    for (const c of contacts) {
-      let assignedRId: string | undefined;
-      if (c.cardImageDataUri) {
-        const parsed = parseDataUri(c.cardImageDataUri);
-        if (parsed) {
-          imgIdx += 1;
-          const mediaFileName = `proposal_contact_${nextSlideNum}_${imgIdx}.${parsed.ext}`;
-          zip.file(`ppt/media/${mediaFileName}`, parsed.buffer);
-          contentTypesXml = ensureContentTypeDefault(contentTypesXml, parsed.ext, parsed.mime);
-          assignedRId = `rId${imgIdx + 1}`;
-          slideRelEntries.push(
-            `<Relationship Id="${assignedRId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${mediaFileName}"/>`
-          );
-        }
+      for (const extraPage of extraAssumptionPages) {
+        const contXml = buildAssumptionsContinuationSlideXml({
+          slideNumber: 1,
+          items: extraPage,
+          slideWidthEmu,
+          slideHeightEmu,
+        });
+        finalOrderedSlides.push(
+          addNewSlideToPackage(contXml, [
+            `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="${blankLayoutTarget}"/>`,
+          ])
+        );
       }
-      mediaRefs.push({
-        name: c.name,
-        title: c.title,
-        email: c.email,
-        bio: c.bio,
-        rId: assignedRId,
-      });
     }
-
-    const contactsSlideXml = buildKeyContactsSlideXml({
-      slideNumber: 2,
-      contacts: mediaRefs,
-      slideWidthEmu,
-      slideHeightEmu,
-    });
-    const contactsRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${slideRelEntries.join('')}</Relationships>`;
-
-    zip.file(newSlideZipPath, contactsSlideXml);
-    zip.file(`ppt/slides/_rels/slide${nextSlideNum}.xml.rels`, contactsRelsXml);
-
-    presRelsXml = presRelsXml.replace(
-      '</Relationships>',
-      `<Relationship Id="${newPresRId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="${newSlideRelTarget}"/></Relationships>`
-    );
-
-    // Insert right after the first <p:sldId .../> (Introduction slide)
-    const firstSldIdMatch = presXml.match(/<p:sldId\b[^>]*\/>/);
-    if (firstSldIdMatch) {
-      presXml = presXml.replace(
-        firstSldIdMatch[0],
-        `${firstSldIdMatch[0]}<p:sldId id="${newSldId}" r:id="${newPresRId}"/>`
-      );
-    } else {
-      presXml = presXml.replace(
-        '</p:sldIdLst>',
-        `<p:sldId id="${newSldId}" r:id="${newPresRId}"/></p:sldIdLst>`
-      );
-    }
-
-    contentTypesXml = ensureContentTypeOverride(
-      contentTypesXml,
-      `/${newSlideZipPath}`,
-      'application/vnd.openxmlformats-officedocument.presentationml.slide+xml'
-    );
-    zip.file('[Content_Types].xml', contentTypesXml);
   }
+
+  // Write the exact final <p:sldIdLst>
+  const newSldIdLst = `<p:sldIdLst>${finalOrderedSlides.map((s) => `<p:sldId id="${s.sldId}" r:id="${s.rId}"/>`).join('')}</p:sldIdLst>`;
+  presXml = presXml.replace(/<p:sldIdLst>[\s\S]*?<\/p:sldIdLst>/, newSldIdLst);
 
   zip.file(presXmlPath, presXml);
   zip.file(presRelsPath, presRelsXml);
+  zip.file('[Content_Types].xml', contentTypesXml);
 
-  // Renumber static slide number placeholders to match final slide order
-  const finalRelMap = new Map<string, string>();
-  for (const m of presRelsXml.matchAll(/<Relationship\b[^>]*\bId="([^"]+)"[^>]*\bTarget="([^"]+)"/g)) {
-    finalRelMap.set(m[1], m[2]);
-  }
-  const finalSlides = [...presXml.matchAll(/<p:sldId\b[^>]*\br:id="([^"]+)"/g)]
-    .map((m) => finalRelMap.get(m[1]) || '')
-    .filter(Boolean)
-    .map((tgt) => `ppt/${tgt.replace(/^\/?ppt\//, '').replace(/^\/+/, '')}`);
-  for (let i = 0; i < finalSlides.length; i++) {
-    const sPath = finalSlides[i];
+  // Renumber static slide number placeholders sequentially
+  for (let i = 0; i < finalOrderedSlides.length; i++) {
+    const sPath = finalOrderedSlides[i].zipPath;
     const sFile = zip.file(sPath);
     if (!sFile) continue;
-    let sXml = await sFile.async('string');
+    const sXml = await sFile.async('string');
     const updated = replaceShapeByPredicate(
       sXml,
       (sp, _id, t) =>
         /name="Slide Number Placeholder/i.test(sp) ||
         (/name="Slide Footer"/i.test(sp) && /^\d+$/.test(t.trim())),
-      (sp) =>
-        sp.replace(/<a:t(?:\s[^>]*)?>\s*\d+\s*<\/a:t>/g, `<a:t>${i + 1}</a:t>`)
+      (sp) => sp.replace(/<a:t(?:\s[^>]*)?>\s*\d+\s*<\/a:t>/g, `<a:t>${i + 1}</a:t>`)
     );
-    if (updated !== sXml) {
-      zip.file(sPath, updated);
-    }
+    if (updated !== sXml) zip.file(sPath, updated);
   }
 
-  // Update docProps/core.xml metadata
+  // Prune unused slides & media (keeps Mid form output compact and fast to upload to SharePoint!)
+  await pruneUnreferencedParts(zip, finalOrderedSlides.map((s) => s.zipPath));
+
+  // Update document metadata
   const coreXml = await zip.file('docProps/core.xml')?.async('string');
   if (coreXml) {
     const nowIso = new Date().toISOString();
-    let updatedCore = coreXml.replace(
-      /<dc:title>[\s\S]*?<\/dc:title>/,
-      `<dc:title>${escapeXml(proposalTitle)}</dc:title>`
-    );
-    updatedCore = updatedCore.replace(
-      /<dc:creator>[\s\S]*?<\/dc:creator>/,
-      `<dc:creator>${escapeXml(input.requestingPartner.name || 'Hourani & Partners')}</dc:creator>`
-    );
-    updatedCore = updatedCore.replace(
-      /<dcterms:modified[^>]*>[\s\S]*?<\/dcterms:modified>/,
-      `<dcterms:modified xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:modified>`
-    );
+    let updatedCore = coreXml
+      .replace(/<dc:title>[\s\S]*?<\/dc:title>/, `<dc:title>${escapeXml(proposalTitle)}</dc:title>`)
+      .replace(/<dc:creator>[\s\S]*?<\/dc:creator>/, `<dc:creator>${escapeXml(input.requestingPartner.name || 'Hourani & Partners')}</dc:creator>`)
+      .replace(/<dcterms:modified[^>]*>[\s\S]*?<\/dcterms:modified>/, `<dcterms:modified xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:modified>`);
     zip.file('docProps/core.xml', updatedCore);
   }
 
@@ -1090,18 +1717,16 @@ export async function populateProposalTemplatePptx(input: TemplatePopulationInpu
     compressionOptions: { level: 6 },
   });
 
-  const fileName = buildVersionedProposalFileName(proposalTitle, input.version);
-
   return {
     buffer: outBuf,
-    fileName,
+    fileName: buildVersionedProposalFileName(proposalTitle, input.version),
     templateSource: input.templateSource,
     templateFileName: input.templateFileName,
     validation: {
       totalFee: input.calc.totalEffectiveFee,
       currency: input.currency,
       phaseCount: input.phases.length,
-      assumptionCount: input.assumptions.filter((a) => a.trim()).length,
+      assumptionCount: input.assumptions.filter((a) => a.trim()).length + phaseAssumptions.length,
       format: input.format,
       checksPassed: input.phases.length > 0 && input.calc.totalEffectiveFee >= 0,
     },

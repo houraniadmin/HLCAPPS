@@ -93,6 +93,8 @@ const BASE_GOVERNANCE_INSTRUCTION = [
 ].join('\n');
 
 export interface ProposalDraftSuggestion {
+  proposalName: string;
+  matterDescription: string;
   executiveSummary: string;
   assumptions: string[];
   phases: Array<{
@@ -120,6 +122,7 @@ export async function generateProposalDraftFromBrief(params: {
 
   const prompt = [
     `Draft a structured legal proposal plan for Hourani & Partners.`,
+    `PRIORITY: Give the current client brief / RFP absolute priority over precedents. Use precedents only for scope structure and wording - NEVER carry over another matter's client name, fees, discounts, deadlines, or facts.`,
     `Client: ${params.clientName.slice(0, 120)}`,
     `Title: ${params.title.slice(0, 180)}`,
     `Practice Area: ${params.practiceArea.slice(0, 80)}`,
@@ -130,8 +133,12 @@ export async function generateProposalDraftFromBrief(params: {
     fenceUntrustedText(params.briefOrRfpText, 18_000),
     '',
     'Return ONLY JSON with shape:',
-    '{"executiveSummary":"string","assumptions":["string"],"phases":[{"name":"string","scopeDescription":"string","timeline":"e.g. 2-3 weeks","feeStructure":"fixed_fee|fee_estimate|standard_hourly|discounted_hourly|success_fee"}],"precedentCitations":["string"]}',
-    'Keep phases between 2 and 6 concise items. Never include prices, costs, or fee numbers.',
+    '{"proposalName":"concise matter title","matterDescription":"short 5-14 word phrase for introduction","executiveSummary":"string","assumptions":["string"],"phases":[{"name":"string","scopeDescription":"string","timeline":"","feeStructure":"fixed_fee|fee_estimate|standard_hourly|discounted_hourly|success_fee"}],"precedentCitations":["string"]}',
+    'Rules:',
+    '- Suggest between 1 and 10 concise phases.',
+    '- Leave "timeline" as an empty string "" unless a specific timeline or deadline is explicitly stated in the brief/RFP.',
+    '- Never invent fees, hours, client facts, deadlines, or legal assurances.',
+    '- Keep "matterDescription" brief (a few words suitable for inserting into the introduction sentence).',
   ].join('\n');
 
   const raw = await runStructuredGemini(prompt, BASE_GOVERNANCE_INSTRUCTION);
@@ -150,7 +157,8 @@ export async function generateProposalDraftFromBrief(params: {
         .map((p) => ({
           name: noEmDash(String(p?.name ?? 'Phase')).slice(0, 120),
           scopeDescription: noEmDash(String(p?.scopeDescription ?? '')).slice(0, 1500),
-          timeline: noEmDash(String(p?.timeline ?? '2-4 weeks')).slice(0, 80),
+          // Leave timeline empty unless explicitly supplied
+          timeline: noEmDash(String(p?.timeline ?? '')).trim().slice(0, 80),
           feeStructure: (validFeeTypes.has(String(p?.feeStructure))
             ? String(p?.feeStructure)
             : 'fixed_fee') as ProposalDraftSuggestion['phases'][number]['feeStructure'],
@@ -158,6 +166,8 @@ export async function generateProposalDraftFromBrief(params: {
     : [];
 
   return {
+    proposalName: noEmDash(String(parsed.proposalName ?? params.title ?? '')).trim().slice(0, 140),
+    matterDescription: noEmDash(String(parsed.matterDescription ?? '')).trim().slice(0, 160),
     executiveSummary: noEmDash(String(parsed.executiveSummary ?? '')).slice(0, 2000),
     assumptions: Array.isArray(parsed.assumptions)
       ? parsed.assumptions.slice(0, 10).map((a) => noEmDash(String(a)).slice(0, 400)).filter(Boolean)
@@ -166,7 +176,7 @@ export async function generateProposalDraftFromBrief(params: {
     precedentCitations: Array.isArray(parsed.precedentCitations)
       ? parsed.precedentCitations.slice(0, 8).map((c) => noEmDash(String(c)).slice(0, 180)).filter(Boolean)
       : [],
-    reviewNotice: 'AI-generated draft - mandatory lawyer review required. No pricing or approvals were modified.',
+    reviewNotice: 'AI-generated draft - mandatory lawyer review required. No pricing, timelines, or approvals were invented.',
   };
 }
 

@@ -99,6 +99,7 @@ import {
 import { getElite3EPreviewReadiness } from './elite3eManager.ts';
 import { buildInitialGates } from './workflowHelpers.ts';
 import {
+  archiveKycDocumentReviewDb,
   deleteKycDocumentReviewDb,
   getKycDocumentBlobDb,
   getPortalSessionDb,
@@ -524,8 +525,16 @@ function sanitizeKycDocForRole(
   isReviewer: boolean
 ): KycDocumentReview {
   const { privateStorageKey: _priv, ...rest } = doc;
+  const maskedDocNo = isReviewer
+    ? rest.documentNumber
+    : rest.documentNumber
+      ? `****-${rest.documentNumber.replace(/[^A-Za-z0-9]/g, '').slice(-4).toUpperCase()}`
+      : rest.documentNumberLast4
+        ? `****-${rest.documentNumberLast4}`
+        : undefined;
   return {
     ...rest,
+    documentNumber: maskedDocNo,
     hasLocalPreview: Boolean(_priv || doc.sharepointDrivePath || doc.hasLocalPreview),
     complianceNotes: isReviewer ? rest.complianceNotes : undefined,
     extractedJson: isReviewer ? rest.extractedJson : undefined,
@@ -1313,24 +1322,26 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       });
     }
 
-    inMemoryKycDocs.delete(existing.id);
+    // Retention compliance (Phase 1): soft-archive instead of hard delete / file unlink
+    const archiveReason = String(req.body?.reason ?? `Archived by ${user.name}`).slice(0, 240);
+    const nowIso = new Date().toISOString();
+    const archivedDoc: KycDocumentReviewRow = {
+      ...existing,
+      isArchived: true,
+      archivedAt: nowIso,
+      archivedBy: user.name,
+      archiveReason,
+      updatedAt: nowIso,
+    };
+    inMemoryKycDocs.set(existing.id, archivedDoc);
     saveLocalKycDocsSnapshot();
 
     const pool = getActiveDbPool();
     if (pool) {
       try {
-        await deleteKycDocumentReviewDb(pool, target.id, existing.id);
+        await archiveKycDocumentReviewDb(pool, target.id, existing.id, user.name, archiveReason);
       } catch (err) {
-        console.error('[KYC Delete] Failed to delete document row from PostgreSQL:', (err as Error).message);
-      }
-    }
-
-    const localPath = resolvePrivateStorageFile(existing.privateStorageKey);
-    if (localPath) {
-      try {
-        fs.unlinkSync(localPath);
-      } catch {
-        // Ignore if already removed
+        console.error('[KYC Archive] Failed to soft-archive document row in PostgreSQL:', (err as Error).message);
       }
     }
 
@@ -1342,25 +1353,27 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
           !(f.fileName === existing.fileName && f.uploadedAt === existing.uploadedAt)
       );
     }
-    target.updatedAt = new Date().toISOString();
+    target.updatedAt = nowIso;
 
     try {
       await saveRequestDb(user, target);
     } catch (err) {
-      console.error('[KYC Delete] Failed to persist request to PostgreSQL:', (err as Error).message);
+      console.error('[KYC Archive] Failed to persist request to PostgreSQL:', (err as Error).message);
     }
     saveLocalRequestsSnapshot(state.requests);
 
     await recordAudit(req, user, {
-      action: 'KYC_DOCUMENT_DELETED',
+      action: 'KYC_DOCUMENT_ARCHIVED',
       objectType: 'KycDocumentReview',
       objectId: `${target.referenceNumber}:${existing.fileName}`,
       beforeValue: `docId=${existing.id} status=${existing.reviewStatus} source=${existing.source}`,
-      reason: `Removed by ${user.name}`,
+      afterValue: `isArchived=true archivedBy=${user.name}`,
+      reason: archiveReason,
     });
 
     res.json({
       ok: true,
+      archived: true,
       deletedId: existing.id,
       request: sanitizeRequestForRole(user, target),
     });

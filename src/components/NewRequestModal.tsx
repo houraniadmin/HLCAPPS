@@ -12,10 +12,19 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { apiRequest, BootstrapPayload } from '../lib/api';
 import { userHasRole } from '../lib/roles';
 import { Elite3EClientIntelStrip } from './Elite3EClientIntelStrip';
+import {
+  CategoryGuidedPanel,
+  type ProposedFieldUpdateEntry,
+  SyncedFieldLockToggle,
+} from './nbi-intake/CategoryGuidedPanel';
+import {
+  DynamicGatePreviewRail,
+  type LiveGatePreviewResult,
+} from './nbi-intake/DynamicGatePreviewRail';
 import {
   DynamicFormSectionConfig,
   Jurisdiction,
@@ -201,6 +210,200 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
 
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // Phase C: Backend-driven Control Plane launcher & live rule preview
+  interface LauncherCategoryItem {
+    id: string;
+    code: string;
+    name: string;
+    description: string;
+    icon: string;
+    activeVersionId: string;
+    versionLabel: string;
+    workflowVersion: string;
+    fieldCount: number;
+    enabledGateCount: number;
+  }
+  const [launcherCategories, setLauncherCategories] = useState<LauncherCategoryItem[] | null>(null);
+  const [launcherError, setLauncherError] = useState<string | null>(null);
+  const [dynamicValues, setDynamicValues] = useState<Record<string, unknown>>({});
+  const [proposedFieldUpdates, setProposedFieldUpdates] = useState<
+    Record<string, ProposedFieldUpdateEntry>
+  >({});
+  const [simulation, setSimulation] = useState<LiveGatePreviewResult | null>(null);
+  const [simLoading, setSimLoading] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setLauncherError(null);
+    apiRequest<{ ok: boolean; categories: LauncherCategoryItem[] }>(
+      '/api/nbi-control-plane/launcher',
+      data.activeUser.id
+    )
+      .then((res) => {
+        if (!active) return;
+        const list = res.categories ?? [];
+        setLauncherCategories(list);
+        if (list.length > 0 && !list.some((c) => c.code === requestType)) {
+          setRequestType(list[0].code as RequestType);
+        }
+      })
+      .catch((err: Error) => {
+        if (!active) return;
+        setLauncherError(err.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [data.activeUser.id]);
+
+  const activeLauncherCat = useMemo(
+    () => (launcherCategories ?? []).find((c) => c.code === requestType) ?? null,
+    [launcherCategories, requestType]
+  );
+
+  const clientContextMetrics = useMemo(() => {
+    const cleanClient = threeEClientNumber.trim().toLowerCase();
+    const matchedClient = cleanClient
+      ? (data.threeECatalog?.clients ?? []).find(
+          (c) => (c?.clientNumber ?? '').toLowerCase() === cleanClient
+        )
+      : undefined;
+    const activeWallsCount = cleanClient
+      ? data.ethicalWalls.filter(
+          (w) =>
+            w.status === 'active' &&
+            data.requests.some(
+              (r) =>
+                r.id === w.requestId &&
+                (r.threeEClientNumber ?? '').toLowerCase() === cleanClient
+            )
+        ).length
+      : undefined;
+    const derivedRiskBand =
+      countryRisk === 'high' || pepStatus === 'current_pep_or_family'
+        ? 'High'
+        : countryRisk === 'elevated' || ownershipComplexity !== 'simple'
+          ? 'Medium'
+          : 'Low';
+    return {
+      clientStatus: threeECreditHoldAlert?.status ?? matchedClient?.status,
+      overdueAr: threeECreditHoldAlert?.arBalanceAed,
+      unbilledWip: threeECreditHoldAlert?.unbilledWipAed,
+      trustBalance:
+        dynamicValues.trust_balance_aed !== undefined
+          ? Number(dynamicValues.trust_balance_aed)
+          : undefined,
+      riskBand: derivedRiskBand,
+      activeWallsCount,
+      linkedParty: cleanClient
+        ? data.parties.find((p) => (p.threeEPartyId ?? '').toLowerCase() === cleanClient)
+        : undefined,
+    };
+  }, [
+    threeEClientNumber,
+    threeECreditHoldAlert,
+    data.threeECatalog?.clients,
+    data.ethicalWalls,
+    data.requests,
+    data.parties,
+    countryRisk,
+    pepStatus,
+    ownershipComplexity,
+    dynamicValues.trust_balance_aed,
+  ]);
+
+  useEffect(() => {
+    if (!activeLauncherCat?.activeVersionId) {
+      setSimulation(null);
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setSimLoading(true);
+      apiRequest<{ ok: boolean; simulation: LiveGatePreviewResult }>(
+        `/api/nbi-control-plane/versions/${activeLauncherCat.activeVersionId}/simulate`,
+        data.activeUser.id,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            form: {
+              ...dynamicValues,
+              request_type: requestType,
+              jurisdiction,
+              client_type: clientType,
+              is_urgent: urgentOpeningRequested,
+              urgency_reason: urgentOpeningReason,
+              handles_escrow_or_client_funds:
+                Boolean(dynamicValues.handles_escrow_or_client_funds) ||
+                fundsType === 'client_money_or_unclear',
+            },
+            threeE: {
+              clientNumber: threeEClientNumber || undefined,
+              matterNumber: threeEMatterNumber || undefined,
+              riskBand: clientContextMetrics.riskBand,
+              kycExpired: Boolean(dynamicValues.kyc_expired),
+              trustBalance: Number(dynamicValues.trust_balance_aed ?? 0),
+            },
+            context: {
+              office,
+              practice,
+              riskBand: clientContextMetrics.riskBand,
+              showArabicFields,
+            },
+          }),
+        }
+      )
+        .then((res) => {
+          if (!active) return;
+          setSimulation(res.simulation ?? null);
+        })
+        .catch(() => {
+          if (!active) return;
+          setSimulation(null);
+        })
+        .finally(() => {
+          if (active) setSimLoading(false);
+        });
+    }, 220);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [
+    activeLauncherCat?.activeVersionId,
+    data.activeUser.id,
+    requestType,
+    jurisdiction,
+    clientType,
+    office,
+    practice,
+    fundsType,
+    urgentOpeningRequested,
+    urgentOpeningReason,
+    threeEClientNumber,
+    threeEMatterNumber,
+    clientContextMetrics.riskBand,
+    showArabicFields,
+    dynamicValues,
+  ]);
+
+  const hasHardBlock =
+    (simulation?.hardBlocks?.length ?? 0) > 0 ||
+    (requestType === 'matter_closure' && Number(dynamicValues.trust_balance_aed ?? 0) > 0);
+
+  function updateDynamicValue(key: string, value: unknown) {
+    setDynamicValues((prev) => ({ ...prev, [key]: value }));
+  }
+
+  function updateProposedField(fieldKey: string, next: ProposedFieldUpdateEntry | null) {
+    setProposedFieldUpdates((prev) => {
+      const copy = { ...prev };
+      if (!next) delete copy[fieldKey];
+      else copy[fieldKey] = next;
+      return copy;
+    });
+  }
 
   const partners = useMemo(
     () => data.personas.filter((p) => p.active !== false && userHasRole(p, 'responsible_partner')),
@@ -627,6 +830,18 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
           primaryJointConsentSigned,
           jointClientRecords: jointClientList.filter((j) => j.nameEn.trim()),
           dynamicFields,
+          categoryId: activeLauncherCat?.id,
+          categoryVersionId: activeLauncherCat?.activeVersionId,
+          dynamicValues,
+          proposedFieldUpdates:
+            Object.keys(proposedFieldUpdates).length > 0 ? proposedFieldUpdates : undefined,
+          threeEContext: {
+            riskBand: clientContextMetrics.riskBand,
+            trustBalance: Number(dynamicValues.trust_balance_aed ?? 0),
+            overdueAr: clientContextMetrics.overdueAr ?? 0,
+            unbilledWip: clientContextMetrics.unbilledWip ?? 0,
+            clientStatus: clientContextMetrics.clientStatus,
+          },
           briefDocuments: parsedDoc
             ? [{ ...parsedDoc, parsedSuggestions: pendingSuggestions }]
             : [],
@@ -707,6 +922,13 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
             </button>
           ))}
         </div>
+
+        <DynamicGatePreviewRail
+          versionLabel={activeLauncherCat?.versionLabel}
+          workflowVersion={activeLauncherCat?.workflowVersion ?? activeWf?.version}
+          simulation={simulation}
+          loading={simLoading}
+        />
 
         <div className="p-6 overflow-y-auto space-y-5 flex-1">
           {error && (
@@ -809,22 +1031,42 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Request Type (All 8 Lifecycle Types)
+                    Intake Category {activeLauncherCat ? `(${activeLauncherCat.workflowVersion} · ${activeLauncherCat.versionLabel})` : ''}
                   </label>
                   <select
                     value={requestType}
                     onChange={(e) => setRequestType(e.target.value as RequestType)}
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
                   >
-                    <option value="new_client">New Client</option>
-                    <option value="new_matter_existing_client">New Matter for Existing Client</option>
-                    <option value="new_party_added">New Party Added to Matter</option>
-                    <option value="change_scope_ownership">Change of Scope or Ownership</option>
-                    <option value="matter_reopening">Matter Reopening</option>
-                    <option value="lateral_hire_screening">Lateral Hire Screening</option>
-                    <option value="periodic_kyc_review">Periodic KYC Review</option>
-                    <option value="matter_closure">Matter Closure</option>
+                    {launcherCategories && launcherCategories.length > 0 ? (
+                      launcherCategories.map((cat) => (
+                        <option key={cat.id} value={cat.code}>
+                          {cat.name}
+                        </option>
+                      ))
+                    ) : (
+                      <>
+                        <option value="new_client">New Client</option>
+                        <option value="new_matter_existing_client">New Matter for Existing Client</option>
+                        <option value="new_party_added">New Party Added to Matter</option>
+                        <option value="change_scope_ownership">Change of Scope or Ownership</option>
+                        <option value="matter_reopening">Matter Reopening</option>
+                        <option value="lateral_hire_screening">Lateral Hire Screening</option>
+                        <option value="periodic_kyc_review">Periodic KYC Review</option>
+                        <option value="matter_closure">Matter Closure</option>
+                      </>
+                    )}
                   </select>
+                  {launcherError && (
+                    <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-400">
+                      Launcher sync fallback: {launcherError}
+                    </p>
+                  )}
+                  {launcherCategories && launcherCategories.length === 0 && (
+                    <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-400">
+                      No active categories are currently enabled for your role. Contact IT Admin or GC.
+                    </p>
+                  )}
                 </div>
 
                 <div>
@@ -1031,6 +1273,15 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                   </div>
                 </div>
               </div>
+
+              <CategoryGuidedPanel
+                requestType={requestType}
+                dynamicValues={dynamicValues}
+                onChangeValue={updateDynamicValue}
+                nbiArchiveCode={clientContextMetrics.linkedParty?.nbiArchiveCode}
+                creditHoldAr={clientContextMetrics.overdueAr}
+                creditHoldWip={clientContextMetrics.unbilledWip}
+              />
             </div>
           )}
 
@@ -1131,6 +1382,12 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                   clientNumber={threeEClientNumber || null}
                   entityNo={threeEPartyId || null}
                   compact
+                  clientStatus={clientContextMetrics.clientStatus}
+                  overdueAr={clientContextMetrics.overdueAr}
+                  unbilledWip={clientContextMetrics.unbilledWip}
+                  trustBalance={clientContextMetrics.trustBalance}
+                  riskBand={clientContextMetrics.riskBand}
+                  activeWallsCount={clientContextMetrics.activeWallsCount}
                 />
               )}
 
@@ -1142,10 +1399,24 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                   <input
                     type="text"
                     value={clientNameEn}
+                    readOnly={Boolean(threeEClientNumber && clientNameEn)}
                     onChange={(e) => setClientNameEn(e.target.value)}
                     placeholder="e.g. Al Noor Capital Partners LLC"
-                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    className={`w-full px-3 py-2 text-sm border rounded-md ${
+                      threeEClientNumber && clientNameEn
+                        ? 'bg-slate-100 dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                        : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800'
+                    }`}
                   />
+                  {threeEClientNumber && clientNameEn && (
+                    <SyncedFieldLockToggle
+                      fieldKey="client_name_en"
+                      label="Client Legal Name"
+                      currentValue={clientNameEn}
+                      proposedUpdate={proposedFieldUpdates.client_name_en}
+                      onChangeProposed={updateProposedField}
+                    />
+                  )}
                 </div>
                 {showArabicFields && (
                   <div>
@@ -1596,7 +1867,14 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                   </div>
                   <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Pinned versions: <span className="font-mono">{activeForm?.version} / {activeWf?.version}</span></span>
+                    <span>
+                      Pinned versions:{' '}
+                      <span className="font-mono">
+                        {activeLauncherCat
+                          ? `${activeLauncherCat.workflowVersion} / ${activeLauncherCat.versionLabel}`
+                          : `${activeForm?.version} / ${activeWf?.version}`}
+                      </span>
+                    </span>
                   </div>
                 </div>
               </div>
@@ -1682,12 +1960,12 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
             ) : (
               <button
                 type="button"
-                disabled={submitting || !g0Ready}
+                disabled={submitting || !g0Ready || hasHardBlock}
                 onClick={() => handleSubmit(true)}
                 className="px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] disabled:opacity-50 flex items-center gap-1.5"
               >
                 <Check className="w-3.5 h-3.5" />
-                <span>Validate G0 & Submit</span>
+                <span>{hasHardBlock ? 'Blocked by Policy' : 'Validate G0 & Submit'}</span>
               </button>
             )}
           </div>

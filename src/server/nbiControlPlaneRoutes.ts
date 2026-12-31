@@ -1,0 +1,594 @@
+import type { Express, Request, Response } from 'express';
+import { getUserRoles } from '../lib/roles.ts';
+import { canAccessFunction } from '../lib/accessControl.ts';
+import type { ComplianceSettings, IntakeRequest, Role, UserPersona } from '../types/domain.ts';
+import type { NbiCategoryStatus, NbiExternalSystem } from '../types/nbiControlPlane.ts';
+import { getCachedAccessMatrix } from './accessMatrixStore.ts';
+import { getActiveDbPool } from './db.ts';
+import {
+  approveAndPublishVersion,
+  buildCategoryPayloadForRequest,
+  canUserRolesInitiateCategory,
+  createCustomCategory,
+  createDraftVersionFromExisting,
+  findUnmappedRequiredColumns,
+  getNbiControlPlaneSnapshot,
+  rejectPendingVersion,
+  submitVersionForApproval,
+  syncExternalSystemColumns,
+  updateCategoryPermissions,
+  updateCategoryStatus,
+  updateDraftVersion,
+  upsertMasterFieldDefinition,
+} from './nbiControlPlaneStore.ts';
+import { evaluateCategoryVersion } from './nbiRuleEngine.ts';
+
+export interface NbiControlPlaneRouteDeps {
+  state: {
+    requests: IntakeRequest[];
+    complianceSettings: ComplianceSettings;
+  };
+  getActiveUser: (req: Request) => UserPersona;
+  recordAudit: (
+    req: Request | null,
+    actor: UserPersona,
+    params: {
+      action: string;
+      objectType: string;
+      objectId: string;
+      beforeValue?: string;
+      afterValue?: string;
+      reason?: string;
+      correlationId?: string;
+    }
+  ) => Promise<unknown> | void;
+}
+
+const VALID_STATUSES = new Set<NbiCategoryStatus>(['active', 'disabled_new_only', 'archived']);
+
+function isControlPlaneAdmin(actor: UserPersona): boolean {
+  return canAccessFunction(actor, 'manage_forms_workflows', getCachedAccessMatrix());
+}
+
+function resolveHttpErrorStatus(err: unknown): number {
+  const code = (err as { statusCode?: number })?.statusCode;
+  if (typeof code === 'number' && code >= 400 && code < 600) return code;
+  const msg = (err as Error)?.message?.toLowerCase() ?? '';
+  if (msg.includes('not found')) return 404;
+  if (msg.includes('maker-checker') || msg.includes('cannot approve')) return 403;
+  if (msg.includes('already exists') || msg.includes('only draft') || msg.includes('only pending')) return 409;
+  return 400;
+}
+
+function computeInFlightCounts(requests: IntakeRequest[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const r of requests) {
+    if (r.isArchived) continue;
+    if (r.state === 'Open' || r.sideState === 'Rejected' || r.sideState === 'Withdrawn') continue;
+    const key = r.requestType;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlaneRouteDeps): void {
+  const { state, getActiveUser, recordAudit } = deps;
+
+  // 1. Launcher endpoint: strictly returns ACTIVE categories the caller's role(s) may initiate
+  app.get('/api/nbi-control-plane/launcher', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    const roles = getUserRoles(actor);
+    const snap = getNbiControlPlaneSnapshot();
+    const showArabicFields = state.complianceSettings?.showArabicFields !== false;
+
+    const items = snap.categories
+      .filter((c) => c.status === 'active' && Boolean(c.activeVersionId))
+      .filter((c) =>
+        snap.permissions.some((p) => p.categoryId === c.id && roles.includes(p.role) && p.canInitiate)
+      )
+      .sort((a, b) => a.displayOrder - b.displayOrder)
+      .map((c) => {
+        const activeVer = snap.versions.find((v) => v.id === c.activeVersionId);
+        return {
+          id: c.id,
+          code: c.code,
+          name: c.name,
+          description: c.description,
+          icon: c.icon,
+          activeVersionId: c.activeVersionId,
+          versionLabel: activeVer?.versionLabel ?? 'v1.0',
+          workflowVersion: activeVer?.workflowVersion ?? 'wf-v2.2',
+          fieldCount: activeVer
+            ? activeVer.fields.filter((f) => {
+                const def = snap.fieldDefinitions.find((d) => d.id === f.fieldId);
+                return f.isVisible && !(def?.isArabicField && !showArabicFields);
+              }).length
+            : 0,
+          enabledGateCount: activeVer ? activeVer.gates.filter((g) => g.isEnabled).length : 0,
+        };
+      });
+
+    res.json({ ok: true, showArabicFields, categories: items });
+  });
+
+  // 2. Full admin category registry dashboard (with live in-flight request counts)
+  app.get('/api/nbi-control-plane/categories', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!actor || actor.role === 'none') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const snap = getNbiControlPlaneSnapshot();
+    const inFlight = computeInFlightCounts(state.requests);
+    const isAdmin = isControlPlaneAdmin(actor);
+    const roles = getUserRoles(actor);
+
+    const visibleCategories = snap.categories
+      .filter((c) => {
+        if (isAdmin) return true;
+        return snap.permissions.some((p) => p.categoryId === c.id && roles.includes(p.role) && p.canView);
+      })
+      .sort((a, b) => a.displayOrder - b.displayOrder)
+      .map((c) => {
+        const activeVer = snap.versions.find((v) => v.id === c.activeVersionId);
+        const pendingOrDraft = snap.versions.find(
+          (v) => v.categoryId === c.id && (v.status === 'draft' || v.status === 'pending_approval')
+        );
+        const unmappedRequired = activeVer ? findUnmappedRequiredColumns(activeVer.id).length : 0;
+        return {
+          ...c,
+          inFlightCount: inFlight.get(c.code) ?? 0,
+          publishedVersionLabel: activeVer?.versionLabel ?? null,
+          workflowVersion: activeVer?.workflowVersion ?? 'wf-v2.2',
+          draftStatus: pendingOrDraft?.status ?? null,
+          draftVersionId: pendingOrDraft?.id ?? null,
+          unmappedRequiredCount: unmappedRequired,
+        };
+      });
+
+    res.json({
+      ok: true,
+      canManage: isAdmin,
+      showArabicFields: state.complianceSettings?.showArabicFields !== false,
+      categories: visibleCategories,
+      updatedAt: snap.updatedAt,
+    });
+  });
+
+  // 3. Detailed single category view (all versions, permissions, master fields, external columns)
+  app.get('/api/nbi-control-plane/categories/:id', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!actor || actor.role === 'none') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const snap = getNbiControlPlaneSnapshot();
+    const cat = snap.categories.find((c) => c.id === req.params.id || c.code === req.params.id);
+    if (!cat) return res.status(404).json({ error: 'Intake category not found.' });
+
+    const roles = getUserRoles(actor);
+    const canView =
+      isControlPlaneAdmin(actor) ||
+      snap.permissions.some((p) => p.categoryId === cat.id && roles.includes(p.role) && p.canView);
+    if (!canView) {
+      return res.status(403).json({ error: 'Access denied to this intake category.' });
+    }
+
+    const versions = snap.versions
+      .filter((v) => v.categoryId === cat.id)
+      .sort((a, b) => b.versionNumber - a.versionNumber);
+    const permissions = snap.permissions.filter((p) => p.categoryId === cat.id);
+    const inFlightCount = computeInFlightCounts(state.requests).get(cat.code) ?? 0;
+
+    res.json({
+      ok: true,
+      canManage: isControlPlaneAdmin(actor),
+      showArabicFields: state.complianceSettings?.showArabicFields !== false,
+      category: { ...cat, inFlightCount },
+      versions,
+      permissions,
+      fieldDefinitions: snap.fieldDefinitions,
+      externalColumns: snap.externalColumns,
+    });
+  });
+
+  // 4. Check server-side initiation eligibility for a category
+  app.post('/api/nbi-control-plane/categories/:id/check-initiate', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    const allowed = canUserRolesInitiateCategory(req.params.id, getUserRoles(actor));
+    res.json({ ok: true, allowed });
+  });
+
+  // 5. Create custom intake category (Admin only)
+  app.post('/api/nbi-control-plane/categories', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may create categories.' });
+    }
+    const { code, name, description, icon } = (req.body ?? {}) as {
+      code?: string;
+      name?: string;
+      description?: string;
+      icon?: string;
+    };
+    if (!code || !name || String(name).trim().length < 3) {
+      return res.status(400).json({ error: 'Both category code and name (min 3 chars) are required.' });
+    }
+    try {
+      const created = await createCustomCategory(getActiveDbPool(), {
+        code: String(code),
+        name: String(name),
+        description: description ? String(description) : undefined,
+        icon: icon ? String(icon) : undefined,
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_CATEGORY_CREATED',
+        objectType: 'NbiIntakeCategory',
+        objectId: created.category.id,
+        afterValue: `${created.category.code} (${created.category.name})`,
+        reason: 'Created custom intake category via NBI Control Plane',
+      });
+      res.status(201).json({ ok: true, ...created });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 6. Toggle category status (active | disabled_new_only | archived) with mandatory audit reason
+  app.patch('/api/nbi-control-plane/categories/:id/status', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may change category status.' });
+    }
+    const { status, reason } = (req.body ?? {}) as { status?: string; reason?: string };
+    if (!status || !VALID_STATUSES.has(status as NbiCategoryStatus)) {
+      return res.status(400).json({ error: 'Status must be active, disabled_new_only, or archived.' });
+    }
+    const snap = getNbiControlPlaneSnapshot();
+    const existing = snap.categories.find((c) => c.id === req.params.id || c.code === req.params.id);
+    const prevStatus = existing?.status;
+
+    try {
+      const updated = await updateCategoryStatus(getActiveDbPool(), {
+        categoryId: req.params.id,
+        status: status as NbiCategoryStatus,
+        reason: String(reason ?? ''),
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_CATEGORY_STATUS_CHANGED',
+        objectType: 'NbiIntakeCategory',
+        objectId: updated.id,
+        beforeValue: prevStatus,
+        afterValue: updated.status,
+        reason: updated.disabledReason,
+      });
+      res.json({ ok: true, category: updated });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 7. Clone latest/published version into editable draft
+  app.post('/api/nbi-control-plane/categories/:id/versions/draft', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may draft versions.' });
+    }
+    const { sourceVersionId, notes } = (req.body ?? {}) as { sourceVersionId?: string; notes?: string };
+    try {
+      const version = await createDraftVersionFromExisting(getActiveDbPool(), {
+        categoryId: req.params.id,
+        sourceVersionId,
+        notes,
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_VERSION_DRAFT_OPENED',
+        objectType: 'NbiCategoryVersion',
+        objectId: version.id,
+        afterValue: `${version.categoryId} ${version.versionLabel} (${version.status})`,
+        reason: version.notes,
+      });
+      res.json({ ok: true, version });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 8. Save edits to a draft version (published/retired versions are immutable)
+  app.put('/api/nbi-control-plane/versions/:versionId', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may edit drafts.' });
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    try {
+      const updated = await updateDraftVersion(getActiveDbPool(), {
+        versionId: req.params.versionId,
+        patch: {
+          notes: typeof body.notes === 'string' ? body.notes : undefined,
+          fields: Array.isArray(body.fields) ? (body.fields as never[]) : undefined,
+          rules: Array.isArray(body.rules) ? (body.rules as never[]) : undefined,
+          gates: Array.isArray(body.gates) ? (body.gates as never[]) : undefined,
+          approvals: Array.isArray(body.approvals) ? (body.approvals as never[]) : undefined,
+          mappings: Array.isArray(body.mappings) ? (body.mappings as never[]) : undefined,
+        },
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_VERSION_DRAFT_SAVED',
+        objectType: 'NbiCategoryVersion',
+        objectId: updated.id,
+        afterValue: `fields=${updated.fields.length}, rules=${updated.rules.length}, gates=${updated.gates.length}, mappings=${updated.mappings.length}`,
+        reason: updated.notes,
+      });
+      res.json({ ok: true, version: updated });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 9. Submit draft for Maker-Checker approval
+  app.post('/api/nbi-control-plane/versions/:versionId/submit', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may submit drafts.' });
+    }
+    try {
+      const version = await submitVersionForApproval(getActiveDbPool(), {
+        versionId: req.params.versionId,
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_VERSION_SUBMITTED',
+        objectType: 'NbiCategoryVersion',
+        objectId: version.id,
+        afterValue: 'pending_approval',
+        reason: 'Submitted draft for Maker-Checker review',
+      });
+      res.json({ ok: true, version });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 10. Maker-Checker approve & publish (server enforces approved_by <> drafted_by)
+  app.post('/api/nbi-control-plane/versions/:versionId/approve-publish', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may publish versions.' });
+    }
+    try {
+      const result = await approveAndPublishVersion(getActiveDbPool(), {
+        versionId: req.params.versionId,
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_VERSION_PUBLISHED',
+        objectType: 'NbiCategoryVersion',
+        objectId: result.version.id,
+        afterValue: `published (${result.category.code} ${result.version.versionLabel})`,
+        reason: 'Independent Maker-Checker approval granted',
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 11. Return pending version to draft with reason
+  app.post('/api/nbi-control-plane/versions/:versionId/reject', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const { reason } = (req.body ?? {}) as { reason?: string };
+    try {
+      const version = await rejectPendingVersion(getActiveDbPool(), {
+        versionId: req.params.versionId,
+        reason: String(reason ?? ''),
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_VERSION_REJECTED_TO_DRAFT',
+        objectType: 'NbiCategoryVersion',
+        objectId: version.id,
+        afterValue: 'draft',
+        reason: version.rejectionReason,
+      });
+      res.json({ ok: true, version });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 12. Update category role permissions matrix
+  app.put('/api/nbi-control-plane/categories/:id/permissions', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may update role permissions.' });
+    }
+    const { rows } = (req.body ?? {}) as {
+      rows?: Array<{
+        role: Role;
+        canInitiate: boolean;
+        canView: boolean;
+        canEditDraft: boolean;
+        canSubmit: boolean;
+        canApprove: boolean;
+        canManageConfig: boolean;
+      }>;
+    };
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({ error: 'rows array is required.' });
+    }
+    try {
+      const permissions = await updateCategoryPermissions(getActiveDbPool(), {
+        categoryId: req.params.id,
+        rows,
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_CATEGORY_PERMISSIONS_UPDATED',
+        objectType: 'NbiCategoryPermission',
+        objectId: req.params.id,
+        afterValue: `${permissions.length} role permission row(s) saved`,
+        reason: 'Updated per-category RBAC permissions via Control Plane',
+      });
+      res.json({ ok: true, permissions });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 13. Master reusable field catalog
+  app.get('/api/nbi-control-plane/fields', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!actor || actor.role === 'none') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const snap = getNbiControlPlaneSnapshot();
+    const showArabicFields = state.complianceSettings?.showArabicFields !== false;
+    res.json({
+      ok: true,
+      showArabicFields,
+      fields: snap.fieldDefinitions,
+    });
+  });
+
+  app.post('/api/nbi-control-plane/fields', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may manage master fields.' });
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (!body.fieldKey || !body.labelEn || !body.fieldType) {
+      return res.status(400).json({ error: 'fieldKey, labelEn, and fieldType are required.' });
+    }
+    try {
+      const field = await upsertMasterFieldDefinition(getActiveDbPool(), {
+        field: {
+          fieldKey: String(body.fieldKey),
+          labelEn: String(body.labelEn),
+          labelAr: body.labelAr ? String(body.labelAr) : undefined,
+          fieldType: body.fieldType as never,
+          options: Array.isArray(body.options) ? (body.options as never[]) : [],
+          validation: body.validation && typeof body.validation === 'object' ? (body.validation as never) : {},
+          placeholder: body.placeholder ? String(body.placeholder) : undefined,
+          helpText: body.helpText ? String(body.helpText) : undefined,
+          isSensitivePii: Boolean(body.isSensitivePii),
+          isArabicField: Boolean(body.isArabicField),
+          sourceHint: body.sourceHint ? String(body.sourceHint) : undefined,
+          defaultThreeEColumn: body.defaultThreeEColumn ? String(body.defaultThreeEColumn) : undefined,
+          isActive: body.isActive !== false,
+        },
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_MASTER_FIELD_SAVED',
+        objectType: 'NbiFieldDefinition',
+        objectId: field.id,
+        afterValue: `${field.fieldKey} (${field.fieldType})`,
+        reason: 'Saved master reusable intake field definition',
+      });
+      res.json({ ok: true, field });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 14. External system columns registry & live sync
+  app.get('/api/nbi-control-plane/external-columns', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!actor || actor.role === 'none') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const systemFilter = typeof req.query.system === 'string' ? req.query.system.trim().toLowerCase() : '';
+    const snap = getNbiControlPlaneSnapshot();
+    const columns = systemFilter
+      ? snap.externalColumns.filter((c) => c.systemName === systemFilter)
+      : snap.externalColumns;
+    res.json({ ok: true, columns });
+  });
+
+  app.post('/api/nbi-control-plane/external-columns/sync', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    try {
+      const result = await syncExternalSystemColumns(getActiveDbPool(), {
+        id: actor.id,
+        name: actor.name,
+        role: actor.role,
+        practice: actor.practice,
+      });
+      await recordAudit(req, actor, {
+        action: 'NBI_EXTERNAL_COLUMNS_SYNCED',
+        objectType: 'ExternalSystemColumn',
+        objectId: 'ALL',
+        afterValue: `syncedCount=${result.syncedCount}`,
+        reason: 'Synced live Elite 3E & connector column metadata for Column Mapper',
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
+  // 15. Unmapped mandatory target columns report for a category version
+  app.get('/api/nbi-control-plane/versions/:versionId/unmapped-required', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!actor || actor.role === 'none') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const unmapped = findUnmappedRequiredColumns(req.params.versionId);
+    res.json({ ok: true, count: unmapped.length, unmapped });
+  });
+
+  // 16. Dry-Run Rule Engine Simulator
+  app.post('/api/nbi-control-plane/versions/:versionId/simulate', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!actor || actor.role === 'none') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const snap = getNbiControlPlaneSnapshot();
+    const version = snap.versions.find((v) => v.id === req.params.versionId);
+    if (!version) return res.status(404).json({ error: 'Category version not found.' });
+
+    const body = (req.body ?? {}) as {
+      form?: Record<string, unknown>;
+      threeE?: Record<string, unknown>;
+      context?: Record<string, unknown>;
+    };
+
+    const result = evaluateCategoryVersion(version, snap.fieldDefinitions, {
+      form: body.form && typeof body.form === 'object' ? body.form : {},
+      threeE: body.threeE && typeof body.threeE === 'object' ? body.threeE : {},
+      context: {
+        ...(body.context && typeof body.context === 'object' ? body.context : {}),
+        showArabicFields: state.complianceSettings?.showArabicFields !== false,
+        userRole: actor.role,
+        userRoles: getUserRoles(actor),
+      },
+    });
+
+    res.json({ ok: true, versionId: version.id, versionLabel: version.versionLabel, evaluation: result });
+  });
+
+  // 17. Preview mapped outbound payload for a version & external system (ready for G7 Phase D)
+  app.post('/api/nbi-control-plane/versions/:versionId/preview-payload', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const body = (req.body ?? {}) as { systemName?: NbiExternalSystem; values?: Record<string, unknown> };
+    const systemName = (body.systemName || 'elite_3e') as NbiExternalSystem;
+    const payload = buildCategoryPayloadForRequest(
+      req.params.versionId,
+      systemName,
+      body.values && typeof body.values === 'object' ? body.values : {}
+    );
+    res.json({ ok: true, systemName, payload });
+  });
+}

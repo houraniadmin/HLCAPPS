@@ -247,6 +247,15 @@ import { registerUserGroupRoutes } from './src/server/userGroupRoutes.ts';
 import { registerNexlRoutes } from './src/server/nexlRoutes.ts';
 import { registerProposalRoutes } from './src/server/proposalRoutes.ts';
 import { hydrateNexlStoreFromDb } from './src/server/nexlStore.ts';
+import { getUserRoles } from './src/lib/roles.ts';
+import {
+  canUserRolesInitiateCategory,
+  getNbiControlPlaneSnapshot,
+  getPublishedVersionForCategoryCode,
+  hydrateNbiControlPlane,
+} from './src/server/nbiControlPlaneStore.ts';
+import { evaluateCategoryVersion } from './src/server/nbiRuleEngine.ts';
+import { registerNbiControlPlaneRoutes } from './src/server/nbiControlPlaneRoutes.ts';
 import type {
   AccessRecertificationRecord,
   AuditEvent,
@@ -800,6 +809,9 @@ async function startServer() {
       );
       await hydrateAccessMatrix(getActiveDbPool()).catch((err) =>
         console.warn('[accessMatrix] boot warning:', (err as Error).message)
+      );
+      await hydrateNbiControlPlane(getActiveDbPool()).catch((err) =>
+        console.warn('[nbiControlPlane] boot warning:', (err as Error).message)
       );
       const persistedIntFinal = getCachedIntegrationSettings();
       if (persistedIntFinal.bridgerEnvironment) {
@@ -1738,6 +1750,93 @@ async function startServer() {
           return res.status(200).json(sanitizeRequestForRole(user, existingDup));
         }
       }
+
+      // Phase C: Server-side NBI Control Plane category enforcement & rule evaluation
+      const requestedCategoryCode = String(body.categoryId || body.requestType || 'new_client').trim();
+      const cpResolved = getPublishedVersionForCategoryCode(requestedCategoryCode);
+      if (cpResolved) {
+        if (cpResolved.category.status !== 'active') {
+          return res.status(403).json({
+            error: `Intake category "${cpResolved.category.name}" is currently ${cpResolved.category.status.replace(/_/g, ' ')} and cannot accept new requests.`,
+            code: 'CATEGORY_DISABLED',
+          });
+        }
+        const callerRoles = getUserRoles(user);
+        if (!canUserRolesInitiateCategory(cpResolved.category.id, callerRoles)) {
+          return res.status(403).json({
+            error: `Your role(s) are not permitted to initiate "${cpResolved.category.name}".`,
+            code: 'CATEGORY_FORBIDDEN',
+          });
+        }
+      }
+
+      const safeDynamicValues: Record<string, unknown> = {};
+      if (body.dynamicValues && typeof body.dynamicValues === 'object' && !Array.isArray(body.dynamicValues)) {
+        for (const [k, v] of Object.entries(body.dynamicValues as Record<string, unknown>)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          safeDynamicValues[k] = v;
+        }
+      }
+      const safeProposedUpdates: Record<string, { currentValue: unknown; proposedValue: unknown; reason?: string }> = {};
+      if (
+        body.proposedFieldUpdates &&
+        typeof body.proposedFieldUpdates === 'object' &&
+        !Array.isArray(body.proposedFieldUpdates)
+      ) {
+        for (const [k, v] of Object.entries(body.proposedFieldUpdates as Record<string, unknown>)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          if (v && typeof v === 'object' && !Array.isArray(v)) {
+            const entry = v as Record<string, unknown>;
+            safeProposedUpdates[k] = {
+              currentValue: entry.currentValue ?? null,
+              proposedValue: entry.proposedValue ?? null,
+              reason: entry.reason ? String(entry.reason) : undefined,
+            };
+          }
+        }
+      }
+
+      const threeEContextInput =
+        body.threeEContext && typeof body.threeEContext === 'object' && !Array.isArray(body.threeEContext)
+          ? (body.threeEContext as Record<string, unknown>)
+          : {};
+      const cpSnap = getNbiControlPlaneSnapshot();
+      const cpEvaluation = cpResolved
+        ? evaluateCategoryVersion(cpResolved.version, cpSnap.fieldDefinitions, {
+            form: {
+              ...safeDynamicValues,
+              request_type: cpResolved.category.code,
+              jurisdiction: body.jurisdiction ?? 'onshore',
+              client_type: body.clientType ?? 'private_company',
+              is_urgent: Boolean(body.urgentOpeningRequested),
+              urgency_reason: body.urgentOpeningReason ?? safeDynamicValues.urgency_reason ?? '',
+              handles_escrow_or_client_funds:
+                Boolean(safeDynamicValues.handles_escrow_or_client_funds) ||
+                body.fundsType === 'client_money_or_unclear',
+            },
+            threeE: {
+              clientNumber: body.threeEClientNumber ?? undefined,
+              matterNumber: body.threeEMatterNumber ?? undefined,
+              ...threeEContextInput,
+            },
+            context: {
+              office: body.office ?? user.office,
+              practice: body.practice ?? user.practice,
+              userRole: user.role,
+              userRoles: getUserRoles(user),
+              showArabicFields: state.complianceSettings.showArabicFields !== false,
+            },
+          })
+        : null;
+
+      if (Boolean(body.submitNow) && cpEvaluation && cpEvaluation.hardBlocks.length > 0) {
+        return res.status(409).json({
+          error: cpEvaluation.hardBlocks.map((hb) => `${hb.name}: ${hb.message}`).join(' | '),
+          code: 'POLICY_HARD_BLOCK',
+          hardBlocks: cpEvaluation.hardBlocks,
+        });
+      }
+
       const allocated = await allocateNextRequestIdentifiers(state.requests, state.parties);
       const newId = allocated.requestId;
       const refNo = allocated.referenceNumber;
@@ -1975,11 +2074,17 @@ async function startServer() {
       adversePartiesConfirmedNone: Boolean(body.adversePartiesConfirmedNone) || Boolean(body.adverseNameEn),
       parties: partyLinks,
       pinnedVersions: {
-        workflowVersion: activeWorkflow.version,
+        workflowVersion: cpResolved?.version.workflowVersion ?? activeWorkflow.version,
         riskModelVersion: model.version,
-        rulesVersion: 'v1.0',
+        rulesVersion: cpResolved?.version.versionLabel ?? 'v1.0',
         formVersion: activeForm.version,
       },
+      categoryId: cpResolved?.category.id,
+      categoryVersionId: cpResolved?.version.id,
+      dynamicValues: Object.keys(safeDynamicValues).length > 0 ? safeDynamicValues : undefined,
+      evaluatedRulesLog: cpEvaluation?.evaluatedRulesLog,
+      proposedFieldUpdates:
+        Object.keys(safeProposedUpdates).length > 0 ? safeProposedUpdates : undefined,
       gates: initialGates,
       scopeSummary: body.scopeSummary ? String(body.scopeSummary) : undefined,
       threeEClientNumber: body.threeEClientNumber
@@ -2081,6 +2186,26 @@ async function startServer() {
       submittedBy: user.name,
     });
 
+    // Apply Control Plane rule-driven gate skips / disabled states (preserving non-skippable floors)
+    if (cpEvaluation) {
+      for (const gate of newReq.gates) {
+        const evalGate = cpEvaluation.gates.find((eg) => eg.gateId === gate.gate);
+        if (evalGate && (evalGate.status === 'skipped' || evalGate.status === 'disabled')) {
+          if (gate.status !== 'passed') {
+            gate.status = 'skipped_na';
+            gate.exitCondition = evalGate.reason
+              ? `${gate.exitCondition} (N/A - ${evalGate.reason})`
+              : `${gate.exitCondition} (N/A - Rule-Skipped)`;
+          }
+        }
+      }
+      if (!cpEvaluation.fastTrackEligible && newReq.fastTrackActive) {
+        newReq.fastTrackActive = false;
+        newReq.fastTrackRevokedReason =
+          cpEvaluation.fastTrackReasons.join(' ') || 'Fast Track not eligible under pinned category rules.';
+      }
+    }
+
     // Revoke fast track immediately if risk is not Low
     const ftRevoke = shouldRevokeFastTrack(newReq, state.monitoringAlerts);
     if (ftRevoke) {
@@ -2136,6 +2261,22 @@ async function startServer() {
 
     const { action, reason } = req.body ?? {};
     const prevState = target.state;
+
+    // Compliance floor: matter_closure cannot advance while Trust Balance > 0.00 AED
+    if (
+      target.requestType === 'matter_closure' &&
+      action !== 'reject' &&
+      action !== 'withdraw' &&
+      action !== 'return_for_info'
+    ) {
+      const trustBal = Number(target.dynamicValues?.trust_balance_aed ?? 0);
+      if (Number.isFinite(trustBal) && trustBal > 0) {
+        return res.status(409).json({
+          error: `Matter closure hard-blocked: Trust Balance is AED ${trustBal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (must be 0.00 AED before closing).`,
+          code: 'POLICY_HARD_BLOCK',
+        });
+      }
+    }
 
     const activeWfForGate =
       state.workflowConfigs.find((w) => w.version === target.pinnedVersions.workflowVersion) ??
@@ -8033,6 +8174,12 @@ async function startServer() {
     },
   });
 
+  registerNbiControlPlaneRoutes(app, {
+    state,
+    getActiveUser,
+    recordAudit,
+  });
+
   app.post('/api/admin/requests/purge-seeded', async (req: Request, res: Response) => {
     const actor = getActiveUser(req);
     if (!canAccessFunction(actor, 'purge_intakes', getCachedAccessMatrix())) {
@@ -8325,147 +8472,131 @@ async function startServer() {
     const actor = getActiveUser(req);
     if (!canAccessFunction(actor, 'purge_intakes', getCachedAccessMatrix())) {
       return res.status(403).json({
-        error: 'Access denied. You do not have permission to delete all intake requests.',
+        error: 'Access denied. You do not have permission to archive or manage bulk intake retention.',
       });
     }
-    const pool = getActiveDbPool();
-    let deletedRequestsDb = 0;
-    let deletedWallsDb = 0;
-    let deletedMlroDb = 0;
-    let deletedRenewalsDb = 0;
-    let deletedBridgerDb = 0;
-    let dbSaved = false;
-    let dbError: string | null = null;
+    const { archiveOnly, reason } = (req.body ?? {}) as {
+      archiveOnly?: boolean;
+      reason?: string;
+    };
 
-    const isMissingTableErr = (err: unknown): boolean =>
-      Boolean(err && typeof err === 'object' && (err as { code?: string }).code === '42P01');
+    // Hard deletion is prohibited by migration 0030 retention triggers (UAE AML 5-year rolling retention + Legal Hold).
+    if (!archiveOnly) {
+      await recordAudit(req, actor, {
+        action: 'HARD_DELETE_PURGE_BLOCKED',
+        objectType: 'IntakeRequest',
+        objectId: 'ALL',
+        afterValue: '409 Conflict - retention compliance enforced',
+        reason: 'Attempted bulk hard delete blocked by no-hard-delete retention guardrail.',
+      });
+      return res.status(409).json({
+        error:
+          'Hard deletion of intake records is prohibited for UAE AML/CFT retention compliance (5-year rolling retention + Legal Hold). Pass { archiveOnly: true, reason: "..." } to soft-archive non-legal-hold requests.',
+        code: 'RETENTION_NO_HARD_DELETE',
+      });
+    }
+
+    const archiveReason = String(reason ?? '').trim();
+    if (archiveReason.length < 5) {
+      return res.status(400).json({
+        error: 'A clear archive reason (minimum 5 characters) is required for soft-archiving.',
+      });
+    }
+
+    const now = new Date().toISOString();
+    const pool = getActiveDbPool();
+    let archivedDb = 0;
+    let skippedLegalHoldDb = 0;
+    let dbSaved = false;
 
     if (pool) {
-      const client = await pool.connect().catch((err) => {
-        dbError = (err as Error).message;
-        return null;
-      });
+      const client = await pool.connect().catch(() => null);
       if (client) {
         try {
           await client.query('BEGIN');
           await client.query(
             `SELECT set_config('app.current_user_id', $1, true),
                     set_config('app.current_user_role', $2, true),
-                    set_config('app.current_user_practice', $3, true),
-                    set_config('app.allow_admin_intake_purge', 'true', true)`,
+                    set_config('app.current_user_practice', $3, true)`,
             [actor.id, actor.role, actor.practice]
           );
-          const execSafeDeleteAll = async (sql: string): Promise<number> => {
-            await client.query('SAVEPOINT sp_del_all');
-            try {
-              const r = await client.query(sql);
-              await client.query('RELEASE SAVEPOINT sp_del_all');
-              return r.rowCount ?? 0;
-            } catch (e) {
-              await client.query('ROLLBACK TO SAVEPOINT sp_del_all');
-              if (isMissingTableErr(e)) return 0;
-              throw e;
-            }
-          };
-          deletedBridgerDb = await execSafeDeleteAll(`DELETE FROM public.bridger_screening_runs`);
-          deletedRenewalsDb = await execSafeDeleteAll(`DELETE FROM public.document_renewal_requests`);
-          await execSafeDeleteAll(`DELETE FROM public.kyc_document_reviews`);
-          await execSafeDeleteAll(`DELETE FROM public.conflict_waivers`);
-          await execSafeDeleteAll(`DELETE FROM public.conflict_search_snapshots`);
-          await execSafeDeleteAll(`DELETE FROM public.client_portal_sessions`);
-          await execSafeDeleteAll(`DELETE FROM public.ocg_obligations`);
-          await execSafeDeleteAll(`DELETE FROM public.periodic_reviews`);
-          await execSafeDeleteAll(`DELETE FROM public.process_rule_evaluations`);
-          await execSafeDeleteAll(`DELETE FROM public.request_conditions`);
-          await execSafeDeleteAll(`DELETE FROM public.request_documents`);
-          await execSafeDeleteAll(`DELETE FROM public.request_parties`);
-          await execSafeDeleteAll(`DELETE FROM public.comments`);
-          await execSafeDeleteAll(`DELETE FROM public.documents`);
-          await execSafeDeleteAll(`DELETE FROM public.matter_parties`);
-          deletedMlroDb = await execSafeDeleteAll(`DELETE FROM public.mlro_restricted_cases`);
-          await execSafeDeleteAll(`DELETE FROM public.mlro_cases`);
-          await execSafeDeleteAll(`DELETE FROM public.monitoring_alerts`);
-          deletedWallsDb = await execSafeDeleteAll(`DELETE FROM public.ethical_walls`);
-          const rDel = await client.query(`DELETE FROM public.requests`);
-          deletedRequestsDb = rDel.rowCount ?? 0;
+          const archRes = await client.query(
+            `UPDATE public.requests
+                SET is_archived = TRUE,
+                    archived_at = $1::timestamptz,
+                    archived_by = $2,
+                    archive_reason = $3
+              WHERE COALESCE(is_archived, FALSE) = FALSE
+                AND COALESCE(legal_hold, FALSE) = FALSE`,
+            [now, actor.id, archiveReason]
+          );
+          archivedDb = archRes.rowCount ?? 0;
+          const holdRes = await client.query<{ cnt: string }>(
+            `SELECT COUNT(*)::text AS cnt
+               FROM public.requests
+              WHERE COALESCE(is_archived, FALSE) = FALSE
+                AND COALESCE(legal_hold, FALSE) = TRUE`
+          );
+          skippedLegalHoldDb = Number(holdRes.rows[0]?.cnt ?? 0);
           await client.query('COMMIT');
           dbSaved = true;
         } catch (err) {
           await client.query('ROLLBACK').catch(() => {});
-          dbError = (err as Error).message;
-          console.warn('[purge-all] PostgreSQL delete failed:', dbError);
+          console.warn('[purge-all/soft-archive] PostgreSQL update failed:', (err as Error).message);
+          return res.status(500).json({
+            error: `Soft-archive failed in PostgreSQL: ${(err as Error).message}`,
+            code: 'POSTGRESQL_ARCHIVE_FAILED',
+          });
         } finally {
           client.release();
         }
       }
     }
 
-    if ((pool && !dbSaved) || (isPostgresOnlyMode() && !dbSaved)) {
-      return res.status(pool ? 500 : 503).json({
-        error: `Could not delete all intakes from PostgreSQL: ${dbError || 'database disconnected'}`,
-        code: isPostgresOnlyMode() ? 'POSTGRESQL_REQUIRED' : 'POSTGRESQL_DELETE_FAILED',
+    if (isPostgresOnlyMode() && !dbSaved) {
+      return res.status(503).json({
+        error: 'PostgreSQL is required to soft-archive intake requests.',
+        code: 'POSTGRESQL_REQUIRED',
       });
     }
 
-    let remainingDb = 0;
-    if (pool && dbSaved) {
-      const cntRes = await pool
-        .query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM public.requests`)
-        .catch(() => null);
-      if (cntRes?.rows[0]) remainingDb = Number(cntRes.rows[0].cnt);
-      if (remainingDb > 0) {
-        return res.status(500).json({
-          error: `PostgreSQL still contains ${remainingDb} intake row(s) after delete (check DB role delete permissions or RLS policies on public.requests).`,
-          code: 'POSTGRESQL_DELETE_INCOMPLETE',
-        });
+    let archivedMem = 0;
+    let skippedLegalHoldMem = 0;
+    for (const r of state.requests) {
+      if (r.isArchived) continue;
+      if (r.legalHold) {
+        skippedLegalHoldMem += 1;
+        continue;
       }
+      r.isArchived = true;
+      r.archivedAt = now;
+      r.archivedBy = actor.id;
+      r.archiveReason = archiveReason;
+      archivedMem += 1;
     }
-
-    const removedMem = state.requests.length;
-    const removedWallsMem = state.ethicalWalls.length;
-    const removedMlroMem = state.mlroCases.length;
-    const removedRenewalsMem = state.documentRenewalRequests.length;
-
-    state.requests = [];
-    state.ethicalWalls = [];
-    state.mlroCases = [];
-    state.documentRenewalRequests = [];
-    state.monitoringAlerts = [];
-    phase567Extra.ocgObligations = [];
-    phase567Extra.periodicReviews = [];
-    phase567Extra.processRuleEvaluations = [];
 
     lastRequestsDbSyncAt = Date.now();
     if (!isPostgresOnlyMode()) {
-      saveLocalRequestsSnapshot([]);
-      saveLocalTable('requests', []);
-      saveLocalTable('ethical_walls', []);
-      saveLocalTable('mlro_cases', []);
-      saveLocalTable('document_renewal_requests', []);
-      saveLocalTable('monitoring_alerts', []);
-      saveLocalTable('ocg_obligations', []);
-      saveLocalTable('periodic_reviews', []);
-      saveLocalTable('process_rule_evaluations', []);
+      saveLocalRequestsSnapshot(state.requests);
+      saveLocalTable('requests', state.requests);
     }
 
     await recordAudit(req, actor, {
-      action: 'ALL_INTAKES_PURGED',
+      action: 'ALL_INTAKES_SOFT_ARCHIVED',
       objectType: 'IntakeRequest',
       objectId: 'ALL',
-      afterValue: `removedMem=${removedMem} deletedDb=${deletedRequestsDb} wallsRemoved=${Math.max(removedWallsMem, deletedWallsDb)} mlroRemoved=${Math.max(removedMlroMem, deletedMlroDb)} renewalsRemoved=${Math.max(removedRenewalsMem, deletedRenewalsDb)} bridgerRemoved=${deletedBridgerDb} remainingDb=${remainingDb}`,
-      reason: 'Administrator deleted all intake requests from PostgreSQL and active state for a fresh reset.',
+      afterValue: `archivedMem=${archivedMem} archivedDb=${archivedDb} skippedLegalHold=${Math.max(skippedLegalHoldMem, skippedLegalHoldDb)}`,
+      reason: archiveReason,
     });
 
     res.json({
       ok: true,
+      mode: 'soft_archive',
       dbSaved,
-      removedRequests: Math.max(removedMem, deletedRequestsDb),
-      removedWalls: Math.max(removedWallsMem, deletedWallsDb),
-      removedMlroCases: Math.max(removedMlroMem, deletedMlroDb),
-      removedRenewals: Math.max(removedRenewalsMem, deletedRenewalsDb),
-      removedBridgerRuns: deletedBridgerDb,
-      remainingRequests: remainingDb,
-      remainingPreview: [],
+      archivedRequests: Math.max(archivedMem, archivedDb),
+      skippedLegalHold: Math.max(skippedLegalHoldMem, skippedLegalHoldDb),
+      removedRequests: 0,
+      remainingRequests: state.requests.filter((r) => !r.isArchived).length,
     });
   });
 

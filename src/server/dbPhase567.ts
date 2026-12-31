@@ -15,6 +15,11 @@ import type {
   RiskModelVersion,
   UserPersona,
 } from '../types/domain.ts';
+import {
+  buildEncryptedIdEnvelope,
+  decryptFieldValue,
+  isEncryptedText,
+} from './cryptoVault.ts';
 
 export const DEFAULT_ENGAGEMENT_TEMPLATES: EngagementTemplate[] = [
   {
@@ -323,36 +328,8 @@ export async function runPhase567Migration(p: Pool) {
     console.warn('Migration 0023 warning (continuing with core DB):', (err as Error).message);
   }
 
-  // Idempotently allow transaction-scoped admin intake purge on append-only child triggers
-  try {
-    const fnCheck = await p.query<{ ok: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1
-           FROM pg_proc
-          WHERE pronamespace = 'public'::regnamespace
-            AND proname = 'fn_block_snapshot_mutation'
-            AND pg_get_functiondef(oid) ILIKE '%allow_admin_intake_purge%'
-       ) AND EXISTS (
-         SELECT 1
-           FROM pg_proc
-          WHERE pronamespace = 'public'::regnamespace
-            AND proname = 'fn_prevent_proc_eval_mutation'
-            AND pg_get_functiondef(oid) ILIKE '%allow_admin_intake_purge%'
-       ) AS ok`
-    );
-    if (!fnCheck.rows[0]?.ok) {
-      const mig24Path = path.resolve(
-        process.cwd(),
-        'supabase/migrations/0024_allow_admin_intake_purge_triggers.sql'
-      );
-      if (fs.existsSync(mig24Path)) {
-        await p.query(fs.readFileSync(mig24Path, 'utf8'));
-        console.info('[DB] Applied 0024_allow_admin_intake_purge_triggers.sql (admin purge trigger gate enabled).');
-      }
-    }
-  } catch (err) {
-    console.warn('Migration 0024 warning (continuing with core DB):', (err as Error).message);
-  }
+  // NOTE: Migration 0024 (admin intake purge bypass) has been superseded by
+  // Migration 0030 which enforces strict no-hard-delete retention guardrails.
 
   // Idempotently add global UI toggle for showing/hiding Arabic fields (default FALSE)
   try {
@@ -477,6 +454,69 @@ export async function runPhase567Migration(p: Pool) {
     }
   } catch (err) {
     console.warn('Migration 0029 warning (continuing with core DB):', (err as Error).message);
+  }
+
+  // Idempotently ensure migration 0030 (normalized intake tables, encrypted ID columns, retention policy & no-hard-delete triggers)
+  try {
+    const m30Check = await p.query<{ ok: boolean }>(`
+      SELECT (
+        to_regclass('public.client_individuals') IS NOT NULL
+        AND to_regclass('public.client_entities') IS NOT NULL
+        AND to_regclass('public.proposed_matters') IS NOT NULL
+        AND to_regclass('public.intake_screening_results') IS NOT NULL
+        AND to_regclass('public.intake_conflict_hits') IS NOT NULL
+        AND to_regclass('public.intake_risk_assessments') IS NOT NULL
+        AND to_regclass('public.intake_approvals') IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM pg_proc
+          WHERE pronamespace = 'public'::regnamespace
+            AND proname = 'fn_block_snapshot_mutation'
+            AND pg_get_functiondef(oid) NOT ILIKE '%allow_admin_intake_purge%'
+        )
+      ) AS ok
+    `);
+    if (!m30Check.rows[0]?.ok) {
+      const mig30Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0030_intake_schema_encryption_retention.sql'
+      );
+      if (fs.existsSync(mig30Path)) {
+        await p.query(fs.readFileSync(mig30Path, 'utf8'));
+        console.info('[DB] Applied 0030_intake_schema_encryption_retention.sql (normalized intake tables, encryption columns & retention guardrails).');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0030 warning (continuing with core DB):', (err as Error).message);
+  }
+
+  // Idempotently ensure migration 0031 (NBI Control Plane wf-v2.2, Maker-Checker constraint & Integration Column Mapper)
+  try {
+    const m31Check = await p.query<{ ok: boolean }>(`
+      SELECT (
+        to_regclass('public.nbi_intake_categories') IS NOT NULL
+        AND to_regclass('public.nbi_category_versions') IS NOT NULL
+        AND to_regclass('public.nbi_field_definitions') IS NOT NULL
+        AND to_regclass('public.nbi_category_fields') IS NOT NULL
+        AND to_regclass('public.nbi_category_rules') IS NOT NULL
+        AND to_regclass('public.nbi_category_gates') IS NOT NULL
+        AND to_regclass('public.nbi_category_approvals') IS NOT NULL
+        AND to_regclass('public.external_system_columns') IS NOT NULL
+        AND to_regclass('public.nbi_category_mappings') IS NOT NULL
+        AND to_regclass('public.nbi_category_permissions') IS NOT NULL
+      ) AS ok
+    `);
+    if (!m31Check.rows[0]?.ok) {
+      const mig31Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0031_nbi_control_plane.sql'
+      );
+      if (fs.existsSync(mig31Path)) {
+        await p.query(fs.readFileSync(mig31Path, 'utf8'));
+        console.info('[DB] Applied 0031_nbi_control_plane.sql (10 NBI Control Plane tables, Maker-Checker DB constraint, non-recursive RLS & audit triggers).');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0031 warning (continuing with core DB):', (err as Error).message);
   }
 
   // Idempotently ensure normalized NEXL CRM & BD tables, RLS, and delta checkpoint columns exist
@@ -956,6 +996,14 @@ export interface KycDocumentReviewRow extends KycDocumentReview {
 
 function mapKycDocRow(r: Record<string, unknown>): KycDocumentReviewRow {
   const privKey = r.private_storage_key ? String(r.private_storage_key) : undefined;
+  const encDocNo = r.document_number_enc ? String(r.document_number_enc) : null;
+  const legacyDocNo = r.document_number ? String(r.document_number) : null;
+  const decryptedDocNo = encDocNo
+    ? decryptFieldValue(encDocNo)
+    : legacyDocNo && isEncryptedText(legacyDocNo)
+      ? decryptFieldValue(legacyDocNo)
+      : legacyDocNo;
+  const docLast4 = r.document_number_last4 ? String(r.document_number_last4) : undefined;
   return {
     id: String(r.id),
     requestId: String(r.request_id),
@@ -976,7 +1024,8 @@ function mapKycDocRow(r: Record<string, unknown>): KycDocumentReviewRow {
     hasLocalPreview: Boolean(privKey || r.sharepoint_drive_path),
     docType: String(r.doc_type ?? 'other') as KycDocType,
     holderName: r.holder_name ? String(r.holder_name) : undefined,
-    documentNumber: r.document_number ? String(r.document_number) : undefined,
+    documentNumber: decryptedDocNo ?? undefined,
+    documentNumberLast4: docLast4,
     issueDate: r.issue_date ? String(r.issue_date) : undefined,
     expiryDate: r.expiry_date ? String(r.expiry_date) : undefined,
     issuingCountry: r.issuing_country ? String(r.issuing_country) : undefined,
@@ -993,14 +1042,29 @@ function mapKycDocRow(r: Record<string, unknown>): KycDocumentReviewRow {
     reviewedBy: r.reviewed_by ? String(r.reviewed_by) : undefined,
     reviewedAt: r.reviewed_at instanceof Date ? r.reviewed_at.toISOString() : r.reviewed_at ? String(r.reviewed_at) : undefined,
     updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at ?? ''),
+    version: r.version !== null && r.version !== undefined ? Number(r.version) : 1,
+    isArchived: Boolean(r.is_archived),
+    archivedAt: r.archived_at instanceof Date ? r.archived_at.toISOString() : r.archived_at ? String(r.archived_at) : undefined,
+    archivedBy: r.archived_by ? String(r.archived_by) : undefined,
+    archiveReason: r.archive_reason ? String(r.archive_reason) : undefined,
+    retentionUntil: r.retention_until instanceof Date ? r.retention_until.toISOString() : r.retention_until ? String(r.retention_until) : undefined,
   };
 }
 
-export async function listKycDocumentReviewsDb(p: Pool, requestId: string): Promise<KycDocumentReviewRow[]> {
-  const res = await p.query(
-    `SELECT * FROM public.kyc_document_reviews WHERE request_id = $1 ORDER BY uploaded_at DESC`,
-    [requestId]
-  );
+export async function listKycDocumentReviewsDb(
+  p: Pool,
+  requestId: string,
+  opts?: { includeArchived?: boolean }
+): Promise<KycDocumentReviewRow[]> {
+  const res = opts?.includeArchived
+    ? await p.query(
+        `SELECT * FROM public.kyc_document_reviews WHERE request_id = $1 ORDER BY uploaded_at DESC`,
+        [requestId]
+      )
+    : await p.query(
+        `SELECT * FROM public.kyc_document_reviews WHERE request_id = $1 AND COALESCE(is_archived, FALSE) = FALSE ORDER BY uploaded_at DESC`,
+        [requestId]
+      );
   return (res.rows as Array<Record<string, unknown>>).map(mapKycDocRow);
 }
 
@@ -1018,26 +1082,36 @@ export async function getKycDocumentReviewDb(
 }
 
 export async function upsertKycDocumentReviewDb(p: Pool, doc: KycDocumentReviewRow): Promise<void> {
+  const idEnv = buildEncryptedIdEnvelope(doc.documentNumber);
+  // Store masked value in legacy document_number when encryption is active to prevent plaintext leaks
+  const legacyColValue = idEnv.enc && isEncryptedText(idEnv.enc) ? idEnv.masked : (doc.documentNumber ?? null);
   await p.query(
     `INSERT INTO public.kyc_document_reviews (
        id, request_id, kyc_id, file_name, mime_type, size_bytes, sha256, source,
        private_storage_key, sharepoint_url, sharepoint_drive_path,
        nbi_archive_code, sharepoint_folder_path, sharepoint_item_id, uploaded_by_ea_id, archive_year,
-       doc_type, holder_name, document_number, issue_date, expiry_date, issuing_country,
+       doc_type, holder_name, document_number, document_number_enc, document_number_last4, document_number_hash,
+       issue_date, expiry_date, issuing_country,
        extraction_status, extraction_note, extracted_json,
-       review_status, compliance_notes, uploaded_by, uploaded_at, reviewed_by, reviewed_at, updated_at
+       review_status, compliance_notes, uploaded_by, uploaded_at, reviewed_by, reviewed_at,
+       version, is_archived, archived_at, archived_by, archive_reason, retention_until, updated_at
      ) VALUES (
        $1,$2,$3,$4,$5,$6,$7,$8,
        $9,$10,$11,
        $12,$13,$14,$15,$16,
        $17,$18,$19,$20,$21,$22,
-       $23,$24,$25::jsonb,
-       $26,$27,$28,$29,$30,$31, timezone('utc', now())
+       $23,$24,$25,
+       $26,$27,$28::jsonb,
+       $29,$30,$31,$32,$33,$34,
+       $35,$36,$37,$38,$39,$40, timezone('utc', now())
      )
      ON CONFLICT (id) DO UPDATE SET
        doc_type = EXCLUDED.doc_type,
        holder_name = EXCLUDED.holder_name,
        document_number = EXCLUDED.document_number,
+       document_number_enc = COALESCE(EXCLUDED.document_number_enc, public.kyc_document_reviews.document_number_enc),
+       document_number_last4 = COALESCE(EXCLUDED.document_number_last4, public.kyc_document_reviews.document_number_last4),
+       document_number_hash = COALESCE(EXCLUDED.document_number_hash, public.kyc_document_reviews.document_number_hash),
        issue_date = EXCLUDED.issue_date,
        expiry_date = EXCLUDED.expiry_date,
        issuing_country = EXCLUDED.issuing_country,
@@ -1055,6 +1129,8 @@ export async function upsertKycDocumentReviewDb(p: Pool, doc: KycDocumentReviewR
        sharepoint_item_id = COALESCE(EXCLUDED.sharepoint_item_id, public.kyc_document_reviews.sharepoint_item_id),
        uploaded_by_ea_id = COALESCE(public.kyc_document_reviews.uploaded_by_ea_id, EXCLUDED.uploaded_by_ea_id),
        archive_year = COALESCE(EXCLUDED.archive_year, public.kyc_document_reviews.archive_year),
+       version = COALESCE(EXCLUDED.version, public.kyc_document_reviews.version),
+       retention_until = COALESCE(EXCLUDED.retention_until, public.kyc_document_reviews.retention_until),
        updated_at = timezone('utc', now())`,
     [
       doc.id,
@@ -1075,7 +1151,10 @@ export async function upsertKycDocumentReviewDb(p: Pool, doc: KycDocumentReviewR
       doc.archiveYear ?? null,
       doc.docType,
       doc.holderName ?? null,
-      doc.documentNumber ?? null,
+      legacyColValue,
+      idEnv.enc,
+      idEnv.last4,
+      idEnv.hash,
       doc.issueDate ?? null,
       doc.expiryDate ?? null,
       doc.issuingCountry ?? null,
@@ -1088,6 +1167,12 @@ export async function upsertKycDocumentReviewDb(p: Pool, doc: KycDocumentReviewR
       doc.uploadedAt,
       doc.reviewedBy ?? null,
       doc.reviewedAt ?? null,
+      doc.version ?? 1,
+      Boolean(doc.isArchived),
+      doc.archivedAt ?? null,
+      doc.archivedBy ?? null,
+      doc.archiveReason ?? null,
+      doc.retentionUntil ?? null,
     ]
   );
 }
@@ -1141,16 +1226,34 @@ export async function getKycDocumentBlobDb(
   };
 }
 
-export async function deleteKycDocumentReviewDb(
+export async function archiveKycDocumentReviewDb(
   p: Pool,
   requestId: string,
-  docId: string
+  docId: string,
+  archivedBy: string,
+  reason = 'Archived by user'
 ): Promise<void> {
   await p.query(
-    `DELETE FROM public.kyc_document_reviews
+    `UPDATE public.kyc_document_reviews
+        SET is_archived = TRUE,
+            archived_at = timezone('utc', now()),
+            archived_by = $3,
+            archive_reason = $4,
+            updated_at = timezone('utc', now())
       WHERE request_id = $1 AND id = $2`,
-    [requestId, docId]
+    [requestId, docId, archivedBy, reason]
   );
 }
 
-
+/**
+ * Retained for backward compatibility; performs soft-archive instead of hard delete
+ * in compliance with Phase 1 retention guardrails.
+ */
+export async function deleteKycDocumentReviewDb(
+  p: Pool,
+  requestId: string,
+  docId: string,
+  archivedBy = 'System'
+): Promise<void> {
+  await archiveKycDocumentReviewDb(p, requestId, docId, archivedBy, 'Soft-archived via legacy remove endpoint');
+}

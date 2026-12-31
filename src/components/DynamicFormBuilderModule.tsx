@@ -1,5 +1,17 @@
-import { Clock, FileCode2, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Clock,
+  FileCode2,
+  GitBranch,
+  Plus,
+  RefreshCw,
+  Save,
+  Send,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { apiRequest, BootstrapPayload, formatGstDateTime } from '../lib/api';
 import { userHasAnyRole } from '../lib/roles';
 import {
@@ -9,6 +21,23 @@ import {
   Jurisdiction,
   RequestType,
 } from '../types/domain';
+import type {
+  ExternalSystemColumn,
+  NbiCategoryPermission,
+  NbiCategoryVersion,
+  NbiFieldDefinition,
+} from '../types/nbiControlPlane';
+import { CategoryRegistryDashboard } from './nbi-control-plane/CategoryRegistryDashboard';
+import { ControlPlaneEditorTabs, type EditorTabId } from './nbi-control-plane/ControlPlaneEditorTabs';
+import { DryRunSimulatorPanel } from './nbi-control-plane/DryRunSimulatorPanel';
+import {
+  formatCategoryStatusLabel,
+  formatVersionStatusLabel,
+  type CategoriesListResponse,
+  type CategoryDetailResponse,
+  type CategorySummaryItem,
+  type UnmappedRequiredResponse,
+} from './nbi-control-plane/types';
 
 interface DynamicFormBuilderModuleProps {
   data: BootstrapPayload;
@@ -34,44 +63,360 @@ const ALL_JURISDICTIONS: Array<[Jurisdiction, string]> = [
   ['other', 'Foreign / Other'],
 ];
 
+const EDITOR_TABS: Array<[EditorTabId, string]> = [
+  ['fields', 'Data Structure & Fields'],
+  ['rules', 'Conditions & Rules'],
+  ['gates', 'Workflow Gates & SLAs'],
+  ['approvals', 'Approvals & Governance'],
+  ['mappings', 'Integration Column Mapper'],
+  ['permissions', 'Access & Role Controls'],
+];
+
 export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilderModuleProps) {
+  const [viewMode, setViewMode] = useState<'control_plane' | 'legacy'>('control_plane');
+  const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; msg: string } | null>(null);
+
+  // ==================== NBI Control Plane State (wf-v2.2) ====================
+  const [categories, setCategories] = useState<CategorySummaryItem[]>([]);
+  const [cpCanManage, setCpCanManage] = useState(false);
+  const [cpShowArabic, setCpShowArabic] = useState(true);
+  const [cpLoading, setCpLoading] = useState(false);
+
+  const [selectedCatId, setSelectedCatId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<CategoryDetailResponse | null>(null);
+  const [selectedVerId, setSelectedVerId] = useState<string | null>(null);
+  const [draftCopy, setDraftCopy] = useState<NbiCategoryVersion | null>(null);
+  const [permCopy, setPermCopy] = useState<NbiCategoryPermission[]>([]);
+  const [unmappedCols, setUnmappedCols] = useState<ExternalSystemColumn[]>([]);
+  const [compareFields, setCompareFields] = useState<{
+    newClientKeys: Set<string>;
+    existingClientKeys: Set<string>;
+  } | null>(null);
+  const [editorTab, setEditorTab] = useState<EditorTabId>('fields');
+  const [cpBusy, setCpBusy] = useState(false);
+  const [showRejectModal, setShowRejectModal] = useState(false);
+  const [rejectReason, setRejectReason] = useState('');
+
+  const loadCategories = useCallback(async () => {
+    setCpLoading(true);
+    try {
+      const res = await apiRequest<CategoriesListResponse>(
+        '/api/nbi-control-plane/categories',
+        data.activeUser.id
+      );
+      setCategories(res.categories);
+      setCpCanManage(res.canManage);
+      setCpShowArabic(res.showArabicFields);
+    } catch (err) {
+      setFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setCpLoading(false);
+    }
+  }, [data.activeUser.id]);
+
+  const loadCategoryDetail = useCallback(
+    async (categoryId: string, preferredVerId?: string) => {
+      setCpLoading(true);
+      setFeedback(null);
+      try {
+        const res = await apiRequest<CategoryDetailResponse>(
+          `/api/nbi-control-plane/categories/${encodeURIComponent(categoryId)}`,
+          data.activeUser.id
+        );
+        setDetail(res);
+        setCpCanManage(res.canManage);
+        setCpShowArabic(res.showArabicFields);
+        setPermCopy(structuredClone(res.permissions));
+
+        const chosen =
+          (preferredVerId ? res.versions.find((v) => v.id === preferredVerId) : undefined) ??
+          res.versions.find((v) => v.status === 'draft' || v.status === 'pending_approval') ??
+          res.versions.find((v) => v.id === res.category.activeVersionId) ??
+          res.versions[0];
+
+        if (chosen) {
+          setSelectedVerId(chosen.id);
+          setDraftCopy(structuredClone(chosen));
+          apiRequest<UnmappedRequiredResponse>(
+            `/api/nbi-control-plane/versions/${encodeURIComponent(chosen.id)}/unmapped-required`,
+            data.activeUser.id
+          )
+            .then((u) => setUnmappedCols(u.unmapped))
+            .catch(() => setUnmappedCols([]));
+        } else {
+          setSelectedVerId(null);
+          setDraftCopy(null);
+          setUnmappedCols([]);
+        }
+
+        // Load side-by-side matrix when inspecting either core onboarding category
+        if (res.category.code === 'new_client' || res.category.code === 'new_matter_existing_client') {
+          const siblingCode =
+            res.category.code === 'new_client' ? 'new_matter_existing_client' : 'new_client';
+          apiRequest<CategoryDetailResponse>(
+            `/api/nbi-control-plane/categories/${siblingCode}`,
+            data.activeUser.id
+          )
+            .then((sib) => {
+              const sibActive =
+                sib.versions.find((v) => v.id === sib.category.activeVersionId) ?? sib.versions[0];
+              const selfKeys = new Set((chosen?.fields ?? []).map((f) => f.fieldKey));
+              const sibKeys = new Set((sibActive?.fields ?? []).map((f) => f.fieldKey));
+              setCompareFields(
+                res.category.code === 'new_client'
+                  ? { newClientKeys: selfKeys, existingClientKeys: sibKeys }
+                  : { newClientKeys: sibKeys, existingClientKeys: selfKeys }
+              );
+            })
+            .catch(() => setCompareFields(null));
+        } else {
+          setCompareFields(null);
+        }
+      } catch (err) {
+        setFeedback({ type: 'error', msg: (err as Error).message });
+      } finally {
+        setCpLoading(false);
+      }
+    },
+    [data.activeUser.id]
+  );
+
+  useEffect(() => {
+    void loadCategories();
+  }, [loadCategories]);
+
+  function openCategory(catId: string) {
+    setSelectedCatId(catId);
+    setEditorTab('fields');
+    void loadCategoryDetail(catId);
+  }
+
+  function backToRegistry() {
+    setSelectedCatId(null);
+    setDetail(null);
+    setDraftCopy(null);
+    setSelectedVerId(null);
+    void loadCategories();
+  }
+
+  function handleSelectVersion(verId: string) {
+    if (!detail) return;
+    const found = detail.versions.find((v) => v.id === verId);
+    if (!found) return;
+    setSelectedVerId(found.id);
+    setDraftCopy(structuredClone(found));
+    apiRequest<UnmappedRequiredResponse>(
+      `/api/nbi-control-plane/versions/${encodeURIComponent(found.id)}/unmapped-required`,
+      data.activeUser.id
+    )
+      .then((u) => setUnmappedCols(u.unmapped))
+      .catch(() => setUnmappedCols([]));
+  }
+
+  async function handleCloneDraft() {
+    if (!detail) return;
+    setCpBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
+        `/api/nbi-control-plane/categories/${encodeURIComponent(detail.category.id)}/versions/draft`,
+        data.activeUser.id,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            sourceVersionId: selectedVerId ?? undefined,
+          }),
+        }
+      );
+      await loadCategoryDetail(detail.category.id, res.version.id);
+      setFeedback({
+        type: 'success',
+        msg: `Opened editable draft ${res.version.versionLabel}. Published versions remain immutable for running requests.`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setCpBusy(false);
+    }
+  }
+
+  async function handleSaveDraft() {
+    if (!draftCopy) return;
+    setCpBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
+        `/api/nbi-control-plane/versions/${encodeURIComponent(draftCopy.id)}`,
+        data.activeUser.id,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            notes: draftCopy.notes,
+            fields: draftCopy.fields,
+            rules: draftCopy.rules,
+            gates: draftCopy.gates,
+            approvals: draftCopy.approvals,
+            mappings: draftCopy.mappings,
+          }),
+        }
+      );
+      setDraftCopy(structuredClone(res.version));
+      await loadCategoryDetail(res.version.categoryId, res.version.id);
+      setFeedback({ type: 'success', msg: `Saved draft ${res.version.versionLabel}.` });
+    } catch (err) {
+      setFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setCpBusy(false);
+    }
+  }
+
+  async function handleSubmitDraft() {
+    if (!draftCopy) return;
+    setCpBusy(true);
+    setFeedback(null);
+    try {
+      // Save latest unsaved edits first
+      await apiRequest(
+        `/api/nbi-control-plane/versions/${encodeURIComponent(draftCopy.id)}`,
+        data.activeUser.id,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            notes: draftCopy.notes,
+            fields: draftCopy.fields,
+            rules: draftCopy.rules,
+            gates: draftCopy.gates,
+            approvals: draftCopy.approvals,
+            mappings: draftCopy.mappings,
+          }),
+        }
+      );
+      const res = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
+        `/api/nbi-control-plane/versions/${encodeURIComponent(draftCopy.id)}/submit`,
+        data.activeUser.id,
+        { method: 'POST' }
+      );
+      await loadCategoryDetail(res.version.categoryId, res.version.id);
+      setFeedback({
+        type: 'success',
+        msg: `Submitted ${res.version.versionLabel} for independent Maker-Checker approval.`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setCpBusy(false);
+    }
+  }
+
+  async function handleApprovePublish() {
+    if (!draftCopy) return;
+    setCpBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
+        `/api/nbi-control-plane/versions/${encodeURIComponent(draftCopy.id)}/approve-publish`,
+        data.activeUser.id,
+        { method: 'POST' }
+      );
+      await loadCategoryDetail(res.version.categoryId, res.version.id);
+      setFeedback({
+        type: 'success',
+        msg: `Published ${res.version.versionLabel} via Maker-Checker approval. In-flight requests remain pinned to their original version.`,
+      });
+      onRefresh();
+    } catch (err) {
+      setFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setCpBusy(false);
+    }
+  }
+
+  async function handleRejectDraft() {
+    if (!draftCopy || rejectReason.trim().length < 5) return;
+    setCpBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; version: NbiCategoryVersion }>(
+        `/api/nbi-control-plane/versions/${encodeURIComponent(draftCopy.id)}/reject`,
+        data.activeUser.id,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: rejectReason.trim() }),
+        }
+      );
+      setShowRejectModal(false);
+      setRejectReason('');
+      await loadCategoryDetail(res.version.categoryId, res.version.id);
+      setFeedback({ type: 'success', msg: `Returned ${res.version.versionLabel} to draft.` });
+    } catch (err) {
+      setFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setCpBusy(false);
+    }
+  }
+
+  async function handleSavePermissions() {
+    if (!detail) return;
+    setCpBusy(true);
+    setFeedback(null);
+    try {
+      await apiRequest(
+        `/api/nbi-control-plane/categories/${encodeURIComponent(detail.category.id)}/permissions`,
+        data.activeUser.id,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            rows: permCopy.map((p) => ({
+              role: p.role,
+              canInitiate: p.canInitiate,
+              canView: p.canView,
+              canEditDraft: p.canEditDraft,
+              canSubmit: p.canSubmit,
+              canApprove: p.canApprove,
+              canManageConfig: p.canManageConfig,
+            })),
+          }),
+        }
+      );
+      setFeedback({ type: 'success', msg: 'Saved category role permissions.' });
+    } catch (err) {
+      setFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setCpBusy(false);
+    }
+  }
+
+  const isDraftEditable = Boolean(cpCanManage && draftCopy?.status === 'draft');
+  const isSameMaker = Boolean(draftCopy && draftCopy.draftedBy === data.activeUser.id);
+
+  // ==================== Legacy Form & Global SLAs State (Preserved) ====================
   const activeForm = data.formConfigs.find((f) => f.status === 'published') ?? data.formConfigs[0];
   const activeWf = data.workflowConfigs.find((w) => w.status === 'published') ?? data.workflowConfigs[0];
-
   const [formName, setFormName] = useState(activeForm?.name ?? 'Hourani Partners Master NBI Dynamic Form');
   const [formDesc, setFormDesc] = useState(activeForm?.description ?? '');
   const [sections, setSections] = useState<DynamicFormSectionConfig[]>(() =>
     structuredClone(activeForm?.sections ?? [])
   );
-
   const [newSectionTitle, setNewSectionTitle] = useState('');
   const [newSectionJur, setNewSectionJur] = useState<Jurisdiction | 'any'>('any');
   const [newSectionType, setNewSectionType] = useState<RequestType | 'any'>('any');
-  const [newFieldLabel, setNewFieldLabel] = useState('');
-
-  // Workflow SLA config editor
   const [gateSlas, setGateSlas] = useState<GateSlaRule[]>(() => structuredClone(activeWf?.gateSlas ?? []));
   const [recheckAgeLimitDays, setRecheckAgeLimitDays] = useState(activeWf?.recheckAgeLimitDays ?? 30);
   const [autoSuspendUrgent, setAutoSuspendUrgent] = useState(activeWf?.autoSuspendUrgentOpening ?? true);
+  const [legacyBusy, setLegacyBusy] = useState(false);
 
-  const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; msg: string } | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const canEdit = userHasAnyRole(data.activeUser, ['it_admin', 'compliance_mlro', 'general_counsel']);
+  const canEditLegacy = userHasAnyRole(data.activeUser, ['it_admin', 'compliance_mlro', 'general_counsel']);
 
   function addSection() {
     if (!newSectionTitle.trim()) return;
     const id = `sec-${Date.now().toString(36)}`;
-    const fieldKey = (newFieldLabel || newSectionTitle)
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '_')
-      .replace(/^_|_$/g, '');
+    const fieldKey = newSectionTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
     setSections((prev) => [
       ...prev,
       {
         id,
         title: newSectionTitle.trim(),
-        description: 'Custom admin-configured conditional section (no code deploy).',
+        description: 'Custom admin-configured conditional section.',
         order: prev.length + 1,
         condition: {
           ...(newSectionJur !== 'any' ? { jurisdictions: [newSectionJur] } : {}),
@@ -81,7 +426,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
           {
             id: `fld-${Date.now().toString(36)}`,
             key: fieldKey || 'custom_detail',
-            label: newFieldLabel.trim() || `${newSectionTitle.trim()} Details`,
+            label: `${newSectionTitle.trim()} Details`,
             type: 'text',
             required: false,
             placeholder: 'Enter compliance or matter details...',
@@ -90,56 +435,29 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
       },
     ]);
     setNewSectionTitle('');
-    setNewFieldLabel('');
-  }
-
-  function removeSection(sectionId: string) {
-    setSections((prev) => prev.filter((s) => s.id !== sectionId));
-  }
-
-  function toggleFieldRequired(sectionId: string, fieldId: string) {
-    setSections((prev) =>
-      prev.map((s) =>
-        s.id === sectionId
-          ? {
-              ...s,
-              fields: s.fields.map((f) => (f.id === fieldId ? { ...f, required: !f.required } : f)),
-            }
-          : s
-      )
-    );
   }
 
   async function publishFormConfig(status: 'draft' | 'published') {
     setFeedback(null);
-    setBusy(true);
+    setLegacyBusy(true);
     try {
       const nextVer = `form-v2.${data.formConfigs.length + 1}`;
       await apiRequest('/api/config/forms', data.activeUser.id, {
         method: 'POST',
-        body: JSON.stringify({
-          version: nextVer,
-          name: formName,
-          description: formDesc,
-          status,
-          sections,
-        }),
+        body: JSON.stringify({ version: nextVer, name: formName, description: formDesc, status, sections }),
       });
-      setFeedback({
-        type: 'success',
-        msg: `Saved ${nextVer} (${status}) to PostgreSQL. Running requests stay pinned to their original version.`,
-      });
+      setFeedback({ type: 'success', msg: `Saved ${nextVer} (${status}) to PostgreSQL.` });
       onRefresh();
     } catch (err) {
       setFeedback({ type: 'error', msg: (err as Error).message });
     } finally {
-      setBusy(false);
+      setLegacyBusy(false);
     }
   }
 
   async function promoteDraft(fc: FormConfigVersion) {
     setFeedback(null);
-    setBusy(true);
+    setLegacyBusy(true);
     try {
       await apiRequest('/api/config/forms', data.activeUser.id, {
         method: 'POST',
@@ -152,42 +470,35 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
           sections: fc.sections,
         }),
       });
-      setFeedback({
-        type: 'success',
-        msg: `Promoted ${fc.version} to Published. Prior running requests remain pinned to their original version.`,
-      });
+      setFeedback({ type: 'success', msg: `Promoted ${fc.version} to Published.` });
       onRefresh();
     } catch (err) {
       setFeedback({ type: 'error', msg: (err as Error).message });
     } finally {
-      setBusy(false);
+      setLegacyBusy(false);
     }
   }
 
   async function saveWorkflowSlas() {
     setFeedback(null);
-    setBusy(true);
+    setLegacyBusy(true);
     try {
       await apiRequest('/api/config/workflow-slas', data.activeUser.id, {
         method: 'POST',
-        body: JSON.stringify({
-          recheckAgeLimitDays,
-          autoSuspendUrgentOpening: autoSuspendUrgent,
-          gateSlas,
-        }),
+        body: JSON.stringify({ recheckAgeLimitDays, autoSuspendUrgentOpening: autoSuspendUrgent, gateSlas }),
       });
-      setFeedback({ type: 'success', msg: 'Updated G0–G8 SLA targets and G7 recheck age limit in PostgreSQL.' });
+      setFeedback({ type: 'success', msg: 'Updated G0-G8 SLA targets and G7 recheck age limit.' });
       onRefresh();
     } catch (err) {
       setFeedback({ type: 'error', msg: (err as Error).message });
     } finally {
-      setBusy(false);
+      setLegacyBusy(false);
     }
   }
 
   async function runUrgentSweep() {
     setFeedback(null);
-    setBusy(true);
+    setLegacyBusy(true);
     try {
       const res = await apiRequest<{ suspendedCount: number; suspendedRefs: string[] }>(
         '/api/workflow/check-urgent-expiries',
@@ -205,336 +516,623 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
     } catch (err) {
       setFeedback({ type: 'error', msg: (err as Error).message });
     } finally {
-      setBusy(false);
+      setLegacyBusy(false);
     }
   }
 
-  function updateGateSla(gate: string, field: 'defaultHours' | 'highRiskHours' | 'urgentHours', val: number) {
-    setGateSlas((prev) =>
-      prev.map((g) => (g.gate === gate ? { ...g, [field]: Math.max(1, val) } : g))
-    );
-  }
-
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
+      {/* Top workspace header & view switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+            NBI Control Plane
+          </h1>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Backend-driven intake categories, Maker-Checker versioning, declarative workflow rules, and live Elite 3E column mapping.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800/80 rounded-lg shrink-0">
+          <button
+            type="button"
+            onClick={() => setViewMode('control_plane')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              viewMode === 'control_plane'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            Intake Categories
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('legacy')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              viewMode === 'legacy'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            Legacy Form & Global SLAs
+          </button>
+        </div>
+      </div>
+
       {feedback && (
         <div
-          className={`p-3 rounded-md border text-xs ${
+          className={`p-3 rounded-md border text-xs flex items-center justify-between gap-3 ${
             feedback.type === 'error'
               ? 'bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-900 text-red-700 dark:text-red-300'
               : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-900 text-emerald-800 dark:text-emerald-300'
           }`}
         >
-          {feedback.msg}
+          <span>{feedback.msg}</span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="p-0.5 opacity-70 hover:opacity-100"
+            aria-label="Dismiss notification"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
-      {!canEdit && (
-        <div className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-md text-xs text-amber-800 dark:text-amber-300">
-          Read-only preview for role <strong>{data.activeUser.roleLabel}</strong>. Switch to IT Admin, Compliance/MLRO, or General Counsel to publish form or SLA updates.
-        </div>
+      {/* ==================== CONTROL PLANE VIEW ==================== */}
+      {viewMode === 'control_plane' && !selectedCatId && (
+        <CategoryRegistryDashboard
+          userId={data.activeUser.id}
+          categories={categories}
+          canManage={cpCanManage}
+          loading={cpLoading}
+          onRefresh={() => void loadCategories()}
+          onOpenCategory={openCategory}
+          onFeedback={setFeedback}
+        />
       )}
 
-      {/* Versioned Dynamic Form Builder */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-              <FileCode2 className="w-4 h-4 text-[#1E3A5F] dark:text-sky-400" />
-              <span>Versioned Dynamic Form Builder (Zero Code Deploy)</span>
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Active published version: <span className="font-mono font-semibold">{activeForm?.version}</span> · {data.formConfigs.length} version(s) stored in PostgreSQL · Updated {formatGstDateTime(activeForm?.updatedAt)}
-            </p>
+      {viewMode === 'control_plane' && selectedCatId && detail && draftCopy && (
+        <div className="space-y-5">
+          {/* Category Detail Header & Maker-Checker Publish Bar */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-1">
+                <button
+                  type="button"
+                  onClick={backToRegistry}
+                  className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 mb-1"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>All Intake Categories</span>
+                </button>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  {detail.category.name}
+                </h2>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                  <span className="font-mono">{detail.category.code}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{formatCategoryStatusLabel(detail.category.status)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">{detail.category.inFlightCount} in-flight</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Version {draftCopy.versionLabel} ({formatVersionStatusLabel(draftCopy.status)})</span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Select version"
+                  value={selectedVerId ?? ''}
+                  onChange={(e) => handleSelectVersion(e.target.value)}
+                  className="px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
+                >
+                  {detail.versions.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.versionLabel} - {formatVersionStatusLabel(v.status)}
+                    </option>
+                  ))}
+                </select>
+
+                {cpCanManage && draftCopy.status !== 'draft' && draftCopy.status !== 'pending_approval' && (
+                  <button
+                    type="button"
+                    disabled={cpBusy}
+                    onClick={handleCloneDraft}
+                    className="px-3.5 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <GitBranch className="w-3.5 h-3.5" />
+                    <span>Clone to Draft</span>
+                  </button>
+                )}
+
+                {isDraftEditable && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={cpBusy}
+                      onClick={handleSaveDraft}
+                      className="px-3.5 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>Save Draft</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cpBusy}
+                      onClick={handleSubmitDraft}
+                      className="px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Submit for Approval</span>
+                    </button>
+                  </>
+                )}
+
+                {cpCanManage && draftCopy.status === 'pending_approval' && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={cpBusy}
+                      onClick={() => setShowRejectModal(true)}
+                      className="px-3.5 py-2 text-xs font-medium border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 rounded-md hover:bg-red-50 dark:hover:bg-red-950/30 whitespace-nowrap shrink-0"
+                    >
+                      Return to Draft
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cpBusy || isSameMaker}
+                      title={
+                        isSameMaker
+                          ? 'Maker-Checker rule: a different administrator must approve and publish this draft.'
+                          : 'Approve and publish this version'
+                      }
+                      onClick={handleApprovePublish}
+                      className="px-4 py-2 text-xs font-medium bg-emerald-700 text-white rounded-md hover:bg-emerald-800 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Approve & Publish</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {draftCopy.status === 'pending_approval' && isSameMaker && (
+              <div className="p-2.5 rounded-md border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300">
+                Maker-Checker control active: you drafted this version ({draftCopy.draftedByName}). An independent administrator must click Approve & Publish.
+              </div>
+            )}
+
+            {draftCopy.rejectionReason && draftCopy.status === 'draft' && (
+              <div className="p-2.5 rounded-md border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300">
+                Returned to draft: {draftCopy.rejectionReason}
+              </div>
+            )}
+
+            {/* Version notes */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs pt-2 border-t border-slate-200 dark:border-slate-800">
+              <div className="md:col-span-2">
+                <label className="block text-[11px] text-slate-500 mb-1">Version change notes</label>
+                <input
+                  type="text"
+                  disabled={!isDraftEditable}
+                  value={draftCopy.notes}
+                  onChange={(e) => setDraftCopy((prev) => (prev ? { ...prev, notes: e.target.value } : prev))}
+                  placeholder="Describe what changed in this version..."
+                  className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                />
+              </div>
+              <div className="text-[11px] text-slate-500 flex flex-col justify-end">
+                <div>Drafted by: {draftCopy.draftedByName || draftCopy.draftedBy}</div>
+                <div>
+                  {draftCopy.approvedByName
+                    ? `Approved by: ${draftCopy.approvedByName} · ${formatGstDateTime(draftCopy.approvedAt)}`
+                    : `Updated: ${formatGstDateTime(draftCopy.updatedAt)}`}
+                </div>
+              </div>
+            </div>
           </div>
-          {canEdit && (
-            <div className="flex items-center gap-2">
+
+          {/* 6-Tab Editor Bar */}
+          <div className="border-b border-slate-200 dark:border-slate-800 overflow-x-auto">
+            <nav className="flex items-center gap-1 min-w-max" aria-label="Control plane editor tabs">
+              {EDITOR_TABS.map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setEditorTab(id)}
+                  className={`px-3.5 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    editorTab === id
+                      ? 'border-[#1E3A5F] text-[#1E3A5F] dark:border-sky-400 dark:text-sky-400'
+                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </nav>
+          </div>
+
+          <ControlPlaneEditorTabs
+            userId={data.activeUser.id}
+            activeTab={editorTab}
+            categoryId={detail.category.id}
+            categoryCode={detail.category.code}
+            draft={draftCopy}
+            isEditable={isDraftEditable}
+            canManage={cpCanManage}
+            showArabicFields={cpShowArabic}
+            fieldDefinitions={detail.fieldDefinitions}
+            externalColumns={detail.externalColumns}
+            unmappedRequired={unmappedCols}
+            permissions={permCopy}
+            compareFields={compareFields}
+            onDraftChange={(updater) => setDraftCopy((prev) => (prev ? updater(prev) : prev))}
+            onPermissionsChange={setPermCopy}
+            onFieldCatalogCreated={(field: NbiFieldDefinition) =>
+              setDetail((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      fieldDefinitions: [
+                        ...prev.fieldDefinitions.filter((f) => f.id !== field.id),
+                        field,
+                      ],
+                    }
+                  : prev
+              )
+            }
+            onExternalColumnsSynced={(cols) =>
+              setDetail((prev) => (prev ? { ...prev, externalColumns: cols } : prev))
+            }
+            onSavePermissions={() => void handleSavePermissions()}
+            onFeedback={setFeedback}
+          />
+
+          <DryRunSimulatorPanel
+            userId={data.activeUser.id}
+            versionId={draftCopy.id}
+            versionLabel={draftCopy.versionLabel}
+            categoryCode={detail.category.code}
+          />
+        </div>
+      )}
+
+      {/* Reject to Draft Modal */}
+      {showRejectModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Return Version to Draft
+              </h3>
               <button
                 type="button"
-                disabled={busy}
-                onClick={() => publishFormConfig('draft')}
-                className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800"
+                onClick={() => setShowRejectModal(false)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+                aria-label="Close modal"
               >
-                Save Draft Version
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => publishFormConfig('published')}
-                className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] flex items-center gap-1.5"
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span>Publish New Version</span>
+                <X className="w-4 h-4" />
               </button>
             </div>
-          )}
-        </div>
-
-        {data.formConfigs.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
-            <span className="text-slate-500 font-medium">Versions:</span>
-            {data.formConfigs.map((fc) => (
-              <div
-                key={fc.id}
-                className="flex items-center gap-1.5 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+            <label className="block space-y-1 text-xs">
+              <span className="font-medium text-slate-700 dark:text-slate-300">
+                Reason for returning (min 5 characters)
+              </span>
+              <textarea
+                rows={3}
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+                placeholder="Explain required changes before approval..."
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+              />
+            </label>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowRejectModal(false)}
+                className="px-4 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md"
               >
-                <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">{fc.version}</span>
-                <span className={fc.status === 'published' ? 'text-emerald-700 dark:text-emerald-400' : fc.status === 'draft' ? 'text-amber-700 dark:text-amber-400' : 'text-slate-500'}>
-                  {fc.status}
-                </span>
-                {canEdit && fc.status === 'draft' && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => promoteDraft(fc)}
-                    className="ml-1 px-1.5 py-0.5 bg-[#1E3A5F] text-white rounded hover:bg-[#162b47]"
-                  >
-                    Publish
-                  </button>
-                )}
-              </div>
-            ))}
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={cpBusy || rejectReason.trim().length < 5}
+                onClick={handleRejectDraft}
+                className="px-4 py-2 text-xs font-medium bg-red-700 text-white rounded-md hover:bg-red-800 disabled:opacity-50"
+              >
+                Return to Draft
+              </button>
+            </div>
           </div>
-        )}
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <input
-            type="text"
-            value={formName}
-            disabled={!canEdit}
-            onChange={(e) => setFormName(e.target.value)}
-            className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-          />
-          <input
-            type="text"
-            value={formDesc}
-            disabled={!canEdit}
-            onChange={(e) => setFormDesc(e.target.value)}
-            className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-          />
         </div>
+      )}
 
-        <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md">
-          {sections.map((sec) => (
-            <div key={sec.id} className="p-3.5 space-y-2">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div>
-                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">{sec.title}</div>
-                  <div className="text-[11px] text-slate-500">{sec.description}</div>
-                  <div className="mt-1 flex flex-wrap gap-2 text-[10px] font-mono text-sky-700 dark:text-sky-400">
-                    {sec.condition?.requestTypes?.length ? (
-                      <span>Types: {sec.condition.requestTypes.join(', ')}</span>
-                    ) : null}
-                    {sec.condition?.jurisdictions?.length ? (
-                      <span>Jurisdictions: {sec.condition.jurisdictions.join(', ')}</span>
-                    ) : null}
-                    {sec.condition?.practices?.length ? (
-                      <span>Practices: {sec.condition.practices.join(', ')}</span>
-                    ) : null}
-                    {sec.condition?.clientTypes?.length ? (
-                      <span>Client Types: {sec.condition.clientTypes.join(', ')}</span>
-                    ) : null}
-                    {sec.condition?.riskBands?.length ? (
-                      <span>Risk: {sec.condition.riskBands.join(', ')}</span>
-                    ) : null}
-                  </div>
-                </div>
-                {canEdit && (
+      {/* ==================== LEGACY FORM & GLOBAL SLAs VIEW (PRESERVED) ==================== */}
+      {viewMode === 'legacy' && (
+        <div className="space-y-6">
+          {!canEditLegacy && (
+            <div className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-md text-xs text-amber-800 dark:text-amber-300">
+              Read-only preview for role <strong>{data.activeUser.roleLabel}</strong>. Switch to IT Admin, Compliance/MLRO, or General Counsel to publish form or SLA updates.
+            </div>
+          )}
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <FileCode2 className="w-4 h-4 text-[#1E3A5F] dark:text-sky-400" />
+                  <span>Legacy Versioned Form Builder</span>
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Active published version: <span className="font-mono font-semibold">{activeForm?.version}</span> · {data.formConfigs.length} version(s) · Updated {formatGstDateTime(activeForm?.updatedAt)}
+                </p>
+              </div>
+              {canEditLegacy && (
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => removeSection(sec.id)}
-                    className="p-1 text-slate-400 hover:text-red-600"
-                    title="Remove section"
+                    disabled={legacyBusy}
+                    onClick={() => publishFormConfig('draft')}
+                    className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-md"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    Save Draft Version
                   </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                {sec.fields.map((fld) => (
-                  <div
-                    key={fld.id}
-                    className="flex items-center justify-between px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded text-xs"
+                  <button
+                    type="button"
+                    disabled={legacyBusy}
+                    onClick={() => publishFormConfig('published')}
+                    className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded-md flex items-center gap-1.5"
                   >
-                    <div className="min-w-0">
-                      <span className="font-medium text-slate-800 dark:text-slate-200">{fld.label}</span>
-                      <span className="ml-2 font-mono text-[10px] text-slate-400">({fld.type})</span>
-                    </div>
-                    <label className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-400 shrink-0 ml-2">
-                      <input
-                        type="checkbox"
-                        disabled={!canEdit}
-                        checked={fld.required}
-                        onChange={() => toggleFieldRequired(sec.id, fld.id)}
-                      />
-                      <span>Required</span>
-                    </label>
+                    <Save className="w-3.5 h-3.5" />
+                    <span>Publish New Version</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {data.formConfigs.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="text-slate-500 font-medium">Versions:</span>
+                {data.formConfigs.map((fc) => (
+                  <div
+                    key={fc.id}
+                    className="flex items-center gap-1.5 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                  >
+                    <span className="font-mono font-semibold">{fc.version}</span>
+                    <span className={fc.status === 'published' ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500'}>
+                      {fc.status}
+                    </span>
+                    {canEditLegacy && fc.status === 'draft' && (
+                      <button
+                        type="button"
+                        disabled={legacyBusy}
+                        onClick={() => promoteDraft(fc)}
+                        className="ml-1 px-1.5 py-0.5 bg-[#1E3A5F] text-white rounded"
+                      >
+                        Publish
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <input
+                type="text"
+                value={formName}
+                disabled={!canEditLegacy}
+                onChange={(e) => setFormName(e.target.value)}
+                className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+              />
+              <input
+                type="text"
+                value={formDesc}
+                disabled={!canEditLegacy}
+                onChange={(e) => setFormDesc(e.target.value)}
+                className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+              />
             </div>
-          ))}
-        </div>
 
-        {canEdit && (
-          <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md grid grid-cols-1 md:grid-cols-5 gap-2 items-center">
-            <input
-              type="text"
-              value={newSectionTitle}
-              onChange={(e) => setNewSectionTitle(e.target.value)}
-              placeholder="New conditional section title..."
-              className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded md:col-span-2"
-            />
-            <select
-              value={newSectionJur}
-              onChange={(e) => setNewSectionJur(e.target.value as Jurisdiction | 'any')}
-              className="px-2 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
-            >
-              <option value="any">Any Jurisdiction</option>
-              {ALL_JURISDICTIONS.map(([k, lbl]) => (
-                <option key={k} value={k}>{lbl}</option>
+            <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md">
+              {sections.map((sec) => (
+                <div key={sec.id} className="p-3.5 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold">{sec.title}</div>
+                      <div className="text-[11px] text-slate-500">{sec.description}</div>
+                    </div>
+                    {canEditLegacy && (
+                      <button
+                        type="button"
+                        onClick={() => setSections((prev) => prev.filter((s) => s.id !== sec.id))}
+                        className="p-1 text-slate-400 hover:text-red-600"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
               ))}
-            </select>
-            <select
-              value={newSectionType}
-              onChange={(e) => setNewSectionType(e.target.value as RequestType | 'any')}
-              className="px-2 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
-            >
-              <option value="any">Any Request Type</option>
-              {ALL_REQUEST_TYPES.map(([k, lbl]) => (
-                <option key={k} value={k}>{lbl}</option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={addSection}
-              disabled={!newSectionTitle.trim()}
-              className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded flex items-center justify-center gap-1"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Section</span>
-            </button>
-          </div>
-        )}
-      </div>
+            </div>
 
-      {/* Configurable G0-G8 SLA Matrix & Urgent Opening Rules */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-              <Clock className="w-4 h-4 text-[#1E3A5F] dark:text-sky-400" />
-              <span>Workflow Gates (G0–G8) SLA Configuration & Auto-Recheck Rules</span>
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Pinned workflow version: <span className="font-mono font-semibold">{activeWf?.version}</span> · Business-hour SLA targets by risk & urgency.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={runUrgentSweep}
-              className="px-3 py-1.5 text-xs font-medium border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 rounded-md flex items-center gap-1.5"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Check Urgent Expiries</span>
-            </button>
-            {canEdit && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={saveWorkflowSlas}
-                className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded-md flex items-center gap-1.5"
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span>Save SLA Config</span>
-              </button>
+            {canEditLegacy && (
+              <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md grid grid-cols-1 md:grid-cols-5 gap-2">
+                <input
+                  type="text"
+                  value={newSectionTitle}
+                  onChange={(e) => setNewSectionTitle(e.target.value)}
+                  placeholder="New conditional section title..."
+                  className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded md:col-span-2"
+                />
+                <select
+                  value={newSectionJur}
+                  onChange={(e) => setNewSectionJur(e.target.value as Jurisdiction | 'any')}
+                  className="px-2 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                >
+                  <option value="any">Any Jurisdiction</option>
+                  {ALL_JURISDICTIONS.map(([k, lbl]) => (
+                    <option key={k} value={k}>{lbl}</option>
+                  ))}
+                </select>
+                <select
+                  value={newSectionType}
+                  onChange={(e) => setNewSectionType(e.target.value as RequestType | 'any')}
+                  className="px-2 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                >
+                  <option value="any">Any Request Type</option>
+                  {ALL_REQUEST_TYPES.map(([k, lbl]) => (
+                    <option key={k} value={k}>{lbl}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={addSection}
+                  disabled={!newSectionTitle.trim()}
+                  className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded flex items-center justify-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Section</span>
+                </button>
+              </div>
             )}
           </div>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-6 p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md text-xs">
-          <label className="flex items-center gap-2">
-            <span className="text-slate-600 dark:text-slate-300 font-medium">G7 Auto-Recheck Age Limit (days):</span>
-            <input
-              type="number"
-              min={1}
-              max={180}
-              disabled={!canEdit}
-              value={recheckAgeLimitDays}
-              onChange={(e) => setRecheckAgeLimitDays(Number(e.target.value) || 30)}
-              className="w-20 px-2 py-1 font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
-            />
-          </label>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              disabled={!canEdit}
-              checked={autoSuspendUrgent}
-              onChange={(e) => setAutoSuspendUrgent(e.target.checked)}
-            />
-            <span className="text-slate-700 dark:text-slate-300">Auto-suspend overdue Urgent Opening matters & block 3E billing</span>
-          </label>
-        </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold flex items-center gap-1.5">
+                  <Clock className="w-4 h-4 text-[#1E3A5F] dark:text-sky-400" />
+                  <span>Global Workflow Gates (G0-G8) SLA Configuration</span>
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Pinned workflow version: <span className="font-mono font-semibold">{activeWf?.version}</span>
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={legacyBusy}
+                  onClick={runUrgentSweep}
+                  className="px-3 py-1.5 text-xs font-medium border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 rounded-md flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Check Urgent Expiries</span>
+                </button>
+                {canEditLegacy && (
+                  <button
+                    type="button"
+                    disabled={legacyBusy}
+                    onClick={saveWorkflowSlas}
+                    className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded-md flex items-center gap-1.5"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>Save SLA Config</span>
+                  </button>
+                )}
+              </div>
+            </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                <th className="py-2 pr-3">Gate</th>
-                <th className="py-2 pr-3">Owner Role</th>
-                <th className="py-2 pr-3">Exit Condition</th>
-                <th className="py-2 px-2 text-right">Default (hrs)</th>
-                <th className="py-2 px-2 text-right">High Risk (hrs)</th>
-                <th className="py-2 pl-2 text-right">Urgent (hrs)</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-              {gateSlas.map((g) => (
-                <tr key={g.gate}>
-                  <td className="py-2.5 pr-3 font-mono font-semibold whitespace-nowrap">
-                    {g.gate} · {g.name}
-                  </td>
-                  <td className="py-2.5 pr-3 text-slate-600 dark:text-slate-300 whitespace-nowrap">{g.ownerRole}</td>
-                  <td className="py-2.5 pr-3 text-slate-500 max-w-md">{g.exitCondition}</td>
-                  <td className="py-2 px-2 text-right">
-                    <input
-                      type="number"
-                      min={1}
-                      disabled={!canEdit}
-                      value={g.defaultHours}
-                      onChange={(e) => updateGateSla(g.gate, 'defaultHours', Number(e.target.value))}
-                      className="w-16 px-1.5 py-1 text-right font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                    />
-                  </td>
-                  <td className="py-2 px-2 text-right">
-                    <input
-                      type="number"
-                      min={1}
-                      disabled={!canEdit}
-                      value={g.highRiskHours}
-                      onChange={(e) => updateGateSla(g.gate, 'highRiskHours', Number(e.target.value))}
-                      className="w-16 px-1.5 py-1 text-right font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                    />
-                  </td>
-                  <td className="py-2 pl-2 text-right">
-                    <input
-                      type="number"
-                      min={1}
-                      disabled={!canEdit}
-                      value={g.urgentHours}
-                      onChange={(e) => updateGateSla(g.gate, 'urgentHours', Number(e.target.value))}
-                      className="w-16 px-1.5 py-1 text-right font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                    />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+            <div className="flex flex-wrap items-center gap-6 p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md text-xs">
+              <label className="flex items-center gap-2">
+                <span className="font-medium">G7 Auto-Recheck Age Limit (days):</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={180}
+                  disabled={!canEditLegacy}
+                  value={recheckAgeLimitDays}
+                  onChange={(e) => setRecheckAgeLimitDays(Number(e.target.value) || 30)}
+                  className="w-20 px-2 py-1 font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                />
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!canEditLegacy}
+                  checked={autoSuspendUrgent}
+                  onChange={(e) => setAutoSuspendUrgent(e.target.checked)}
+                />
+                <span>Auto-suspend overdue Urgent Opening matters & block 3E billing</span>
+              </label>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <th className="py-2 pr-3">Gate</th>
+                    <th className="py-2 pr-3">Owner Role</th>
+                    <th className="py-2 pr-3">Exit Condition</th>
+                    <th className="py-2 px-2 text-right">Default (hrs)</th>
+                    <th className="py-2 px-2 text-right">High Risk (hrs)</th>
+                    <th className="py-2 pl-2 text-right">Urgent (hrs)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {gateSlas.map((g) => (
+                    <tr key={g.gate}>
+                      <td className="py-2 pr-3 font-mono font-semibold whitespace-nowrap">{g.gate} · {g.name}</td>
+                      <td className="py-2 pr-3 whitespace-nowrap">{g.ownerRole}</td>
+                      <td className="py-2 pr-3 text-slate-500 max-w-md">{g.exitCondition}</td>
+                      <td className="py-2 px-2 text-right">
+                        <input
+                          type="number"
+                          min={1}
+                          disabled={!canEditLegacy}
+                          value={g.defaultHours}
+                          onChange={(e) =>
+                            setGateSlas((prev) =>
+                              prev.map((row) =>
+                                row.gate === g.gate ? { ...row, defaultHours: Math.max(1, Number(e.target.value)) } : row
+                              )
+                            )
+                          }
+                          className="w-16 px-1.5 py-1 text-right font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                        />
+                      </td>
+                      <td className="py-2 px-2 text-right">
+                        <input
+                          type="number"
+                          min={1}
+                          disabled={!canEditLegacy}
+                          value={g.highRiskHours}
+                          onChange={(e) =>
+                            setGateSlas((prev) =>
+                              prev.map((row) =>
+                                row.gate === g.gate ? { ...row, highRiskHours: Math.max(1, Number(e.target.value)) } : row
+                              )
+                            )
+                          }
+                          className="w-16 px-1.5 py-1 text-right font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                        />
+                      </td>
+                      <td className="py-2 pl-2 text-right">
+                        <input
+                          type="number"
+                          min={1}
+                          disabled={!canEditLegacy}
+                          value={g.urgentHours}
+                          onChange={(e) =>
+                            setGateSlas((prev) =>
+                              prev.map((row) =>
+                                row.gate === g.gate ? { ...row, urgentHours: Math.max(1, Number(e.target.value)) } : row
+                              )
+                            )
+                          }
+                          className="w-16 px-1.5 py-1 text-right font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                        />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

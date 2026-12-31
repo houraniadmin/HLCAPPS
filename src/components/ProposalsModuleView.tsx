@@ -653,6 +653,28 @@ export function ProposalsModuleView({
     error?: string;
   } | null>(null);
   const [spAssetsBusy, setSpAssetsBusy] = useState(false);
+  const [midCatalog, setMidCatalog] = useState<{
+    ok: boolean;
+    fileName: string;
+    totalSlides: number;
+    covers: Array<{ slideNumber: number; label: string; layoutName: string }>;
+    aboutUs: Array<{ slideNumber: number; label: string; layoutName: string }>;
+    practiceAreas: Array<{ slideNumber: number; label: string; layoutName: string }>;
+    optionalServices: Array<{ slideNumber: number; label: string; layoutName: string }>;
+    biographies: Array<{
+      key: string;
+      name: string;
+      roleTitle: string;
+      seniorityRank: number;
+      halfPageSlide?: number;
+      fullPageSlides: number[];
+      preview: string;
+    }>;
+    error?: string;
+  } | null>(null);
+  const [midCatalogBusy, setMidCatalogBusy] = useState(false);
+  const [midPracticeSearch, setMidPracticeSearch] = useState('');
+  const [midBioSearch, setMidBioSearch] = useState('');
   const [pptxProgress, setPptxProgress] = useState<{
     active: boolean;
     percent: number;
@@ -1250,6 +1272,8 @@ export function ProposalsModuleView({
     try {
       const res = await apiRequest<{
         draft: {
+          proposalName?: string;
+          matterDescription?: string;
           executiveSummary: string;
           assumptions: string[];
           phases: Array<{ name: string; scopeDescription: string; timeline: string; feeStructure: FeeStructure }>;
@@ -1270,7 +1294,29 @@ export function ProposalsModuleView({
         }),
       });
       const d = res.draft;
+      const nextMatterDesc = (d.matterDescription || '').trim().slice(0, 160);
+      const currentDetails = (activeProposal.clientDetails ?? {}) as Record<string, unknown>;
+      const currentLab =
+        currentDetails.proposalLab && typeof currentDetails.proposalLab === 'object'
+          ? (currentDetails.proposalLab as Record<string, unknown>)
+          : {};
+      const shouldUpdateTitle =
+        Boolean(d.proposalName?.trim()) &&
+        (!activeProposal.title.trim() || /^untitled/i.test(activeProposal.title.trim()) || activeProposal.title.trim() === 'Legal Proposal');
       mutateProposal({
+        ...(shouldUpdateTitle ? { title: d.proposalName!.trim() } : {}),
+        ...(nextMatterDesc
+          ? {
+              clientDetails: {
+                ...currentDetails,
+                matterDescription: nextMatterDesc,
+                proposalLab: {
+                  ...currentLab,
+                  matterDescription: nextMatterDesc,
+                },
+              },
+            }
+          : {}),
         executiveSummary: d.executiveSummary || activeProposal.executiveSummary,
         assumptions: d.assumptions.length > 0 ? d.assumptions : activeProposal.assumptions,
         phases:
@@ -1281,7 +1327,7 @@ export function ProposalsModuleView({
                 name: ph.name,
                 scopeDescription: ph.scopeDescription,
                 assumptions: '',
-                timeline: ph.timeline,
+                timeline: (ph.timeline || '').trim(),
                 feeStructure: ph.feeStructure,
                 discountPct: ph.feeStructure === 'discounted_hourly' ? DEFAULT_HOURLY_DISCOUNT_PCT : 0,
                 quotedFee: 0,
@@ -1402,9 +1448,79 @@ export function ProposalsModuleView({
       savedSlot0 && (allKnownIds.size === 0 || allKnownIds.has(savedSlot0))
         ? savedSlot0
         : autoFirstPartner;
+    const rawMid =
+      raw.midSelections && typeof raw.midSelections === 'object'
+        ? (raw.midSelections as Record<string, unknown>)
+        : {};
+    const jurText = `${p.jurisdiction || ''} ${p.office || ''}`.toLowerCase();
+    const defaultCover = midCatalog?.covers?.length
+      ? (jurText.includes('saudi') || jurText.includes('ksa') || jurText.includes('riyadh') || jurText.includes('khobar') || jurText.includes('jeddah')
+          ? midCatalog.covers.find((c) => /ksa/i.test(c.label))?.slideNumber
+          : jurText.includes('uae') || jurText.includes('dubai') || jurText.includes('abu dhabi') || jurText.includes('adgm') || jurText.includes('difc')
+            ? midCatalog.covers.find((c) => /uae/i.test(c.label))?.slideNumber
+            : midCatalog.covers.find((c) => /generic/i.test(c.label))?.slideNumber) ?? midCatalog.covers[0].slideNumber
+      : 1;
+    const defaultAbout = midCatalog?.aboutUs?.map((a) => a.slideNumber) ?? [23, 24, 25, 26];
+    const practiceNorm = (p.practiceArea || '').toLowerCase();
+    const practiceTokens = practiceNorm.split(/[^a-z0-9]+/).filter((t) => t.length >= 4);
+    const autoPracticeSlides =
+      midCatalog?.practiceAreas?.length && practiceTokens.length > 0
+        ? midCatalog.practiceAreas
+            .filter((ps) => {
+              const lbl = ps.label.toLowerCase();
+              return practiceTokens.some((tok) => lbl.includes(tok));
+            })
+            .slice(0, 6)
+            .map((ps) => ps.slideNumber)
+        : [];
+    const resolvePartnerNameById = (id: string) =>
+      mergedPartnerOptions.platform.find((u) => u.id === id)?.name ??
+      mergedPartnerOptions.extra3e.find((u) => u.id === id || u.elite3ePartnerId === id)?.name ??
+      '';
+    const selectedPartnerNames = [slot0, rawSlots[1] ?? '', rawSlots[2] ?? '']
+      .filter(Boolean)
+      .map(resolvePartnerNameById)
+      .filter(Boolean)
+      .map((n) => n.toLowerCase());
+    const autoBioKeys =
+      midCatalog?.biographies?.length && selectedPartnerNames.length > 0
+        ? midCatalog.biographies
+            .filter((b) =>
+              selectedPartnerNames.some((pn) => {
+                const bn = b.name.toLowerCase();
+                return bn === pn || bn.split(/\s+/)[0] === pn.split(/\s+/)[0];
+              })
+            )
+            .map((b) => b.key)
+        : [];
+
+    const parseNumArr = (val: unknown): number[] | null =>
+      Array.isArray(val) ? val.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0) : null;
+
+    const midSelections = {
+      coverSlide: Number.isFinite(Number(rawMid.coverSlide)) && Number(rawMid.coverSlide) > 0
+        ? Number(rawMid.coverSlide)
+        : defaultCover,
+      aboutUsSlides: parseNumArr(rawMid.aboutUsSlides) ?? defaultAbout,
+      practiceSlides: parseNumArr(rawMid.practiceSlides) ?? autoPracticeSlides,
+      optionalServiceSlides: parseNumArr(rawMid.optionalServiceSlides) ?? [],
+      bioKeys: Array.isArray(rawMid.bioKeys)
+        ? rawMid.bioKeys.map((x) => String(x)).filter(Boolean)
+        : autoBioKeys,
+      bioStyle: (rawMid.bioStyle === 'full' ? 'full' : 'half') as 'half' | 'full',
+    };
+
+    const matterDescription =
+      typeof raw.matterDescription === 'string'
+        ? raw.matterDescription
+        : typeof details.matterDescription === 'string'
+          ? details.matterDescription
+          : '';
+
     return {
       format: fmt,
       dealTitle: typeof raw.dealTitle === 'string' ? raw.dealTitle : '',
+      matterDescription,
       proposalDate:
         typeof raw.proposalDate === 'string' && raw.proposalDate.trim()
           ? raw.proposalDate
@@ -1421,6 +1537,7 @@ export function ProposalsModuleView({
       includeHourlyRates: raw.includeHourlyRates !== false,
       includeCostsAndExpenses: raw.includeCostsAndExpenses !== false,
       includeAssumptions: raw.includeAssumptions !== false,
+      midSelections,
     };
   }
 
@@ -1433,6 +1550,7 @@ export function ProposalsModuleView({
     mutateProposal({
       clientDetails: {
         ...(activeProposal.clientDetails ?? {}),
+        ...(patch.matterDescription !== undefined ? { matterDescription: patch.matterDescription } : {}),
         proposalLab: nextLab,
       },
     });
@@ -1453,7 +1571,7 @@ export function ProposalsModuleView({
       } catch (err) {
         setSpAssets({
           ok: false,
-          folderPath: 'Proposal Templates & Toolkit/Precedent Proposals/Assets-Do Not Touch',
+          folderPath: 'public/assets/proposals/templates',
           contactCards: [],
           templates: [],
           error: (err as Error).message,
@@ -1465,11 +1583,60 @@ export function ProposalsModuleView({
     [activeUserId]
   );
 
+  const loadMidCatalog = useCallback(
+    async (forceRefresh = false) => {
+      setMidCatalogBusy(true);
+      try {
+        const res = await apiRequest<{
+          ok: boolean;
+          fileName: string;
+          totalSlides: number;
+          covers: Array<{ slideNumber: number; label: string; layoutName: string }>;
+          aboutUs: Array<{ slideNumber: number; label: string; layoutName: string }>;
+          practiceAreas: Array<{ slideNumber: number; label: string; layoutName: string }>;
+          optionalServices: Array<{ slideNumber: number; label: string; layoutName: string }>;
+          biographies: Array<{
+            key: string;
+            name: string;
+            roleTitle: string;
+            seniorityRank: number;
+            halfPageSlide?: number;
+            fullPageSlides: number[];
+            preview: string;
+          }>;
+          error?: string;
+        }>(`/api/proposals/mid-template-catalog${forceRefresh ? '?refresh=true' : ''}`, activeUserId);
+        setMidCatalog(res);
+      } catch (err) {
+        setMidCatalog({
+          ok: false,
+          fileName: 'mid_form_template_optional_services.pptx',
+          totalSlides: 0,
+          covers: [],
+          aboutUs: [],
+          practiceAreas: [],
+          optionalServices: [],
+          biographies: [],
+          error: (err as Error).message,
+        });
+      } finally {
+        setMidCatalogBusy(false);
+      }
+    },
+    [activeUserId]
+  );
+
   useEffect(() => {
     if (subTab === 'editor' && stage === 'export' && !spAssets && !spAssetsBusy) {
       void loadSpAssets(false);
     }
   }, [subTab, stage, spAssets, spAssetsBusy, loadSpAssets]);
+
+  useEffect(() => {
+    if (subTab === 'editor' && stage === 'export' && !midCatalog && !midCatalogBusy) {
+      void loadMidCatalog(false);
+    }
+  }, [subTab, stage, midCatalog, midCatalogBusy, loadMidCatalog]);
 
   function findSpCardMatch(partnerId: string): string | null {
     if (!partnerId || !spAssets?.ok || spAssets.contactCards.length === 0) return null;
@@ -1567,7 +1734,7 @@ export function ProposalsModuleView({
       } else if (elapsedSec < 3.5) {
         nextPct = Math.min(48, Math.round(20 + (elapsedSec - 1.2) * 12));
         nextStep = 1;
-        nextLabel = 'Loading partner contact cards from SharePoint...';
+        nextLabel = 'Loading bundled contact cards & branded template...';
       } else if (elapsedSec < 7.0) {
         nextPct = Math.min(76, Math.round(48 + (elapsedSec - 3.5) * 8));
         nextStep = 2;
@@ -1633,13 +1800,13 @@ export function ProposalsModuleView({
       );
       const cardNote =
         res.embeddedContactCards && res.embeddedContactCards.length > 0
-          ? ` Embedded ${res.embeddedContactCards.length} SharePoint contact card${res.embeddedContactCards.length === 1 ? '' : 's'}.`
+          ? ` Embedded ${res.embeddedContactCards.length} contact card${res.embeddedContactCards.length === 1 ? '' : 's'}.`
           : '';
       const tplNote =
         res.templateSource === 'sharepoint'
           ? ` Built from SharePoint template (${res.templateFileName || formatLabel}).`
           : res.templateSource === 'local'
-          ? ` Built from ${res.templateFileName || formatLabel}.`
+          ? ` Built from app template (${res.templateFileName || formatLabel}).`
           : '';
       setFeedback({
         type: 'info',
@@ -3236,6 +3403,39 @@ export function ProposalsModuleView({
               </div>
 
               <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-slate-500">
+                    Short Matter Description (inserted into the PPT Introduction)
+                  </label>
+                  <span className="text-[10px] font-mono text-slate-400">
+                    {String((activeProposal.clientDetails as Record<string, unknown> | undefined)?.matterDescription ?? '').length}/160
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  maxLength={160}
+                  value={String((activeProposal.clientDetails as Record<string, unknown> | undefined)?.matterDescription ?? '')}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const curDetails = (activeProposal.clientDetails ?? {}) as Record<string, unknown>;
+                    const curLab =
+                      curDetails.proposalLab && typeof curDetails.proposalLab === 'object'
+                        ? (curDetails.proposalLab as Record<string, unknown>)
+                        : {};
+                    mutateProposal({
+                      clientDetails: {
+                        ...curDetails,
+                        matterDescription: val,
+                        proposalLab: { ...curLab, matterDescription: val },
+                      },
+                    });
+                  }}
+                  placeholder="e.g. corporate governance and commercial advisory for a UAE subsidiary"
+                  className="w-full px-2.5 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+
+              <div>
                 <label className="block text-[11px] text-slate-500 mb-1">Executive Summary</label>
                 <textarea
                   value={activeProposal.executiveSummary}
@@ -3537,9 +3737,9 @@ export function ProposalsModuleView({
                             onChange={(e) => updateProposalLab({ format: e.target.value as 'short' | 'mid' })}
                             className="w-full px-2.5 py-2 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                           >
-                            <option value="short">Short Form (Cover, Scope, Editable Fees, Payment Schedule)</option>
-                            <option value="mid">Mid Form (adds Executive Summary &amp; Partner Bio Cards)</option>
-                            <option value="long" disabled>Long Form (pending approved template)</option>
+                            <option value="short">Short Form (Branded intro, scope/fee table, assumptions, rates)</option>
+                            <option value="mid">Mid Form (Covers, About us, credentials, biographies, optional services)</option>
+                            <option value="long" disabled>Long Form (template not yet available)</option>
                           </select>
                         </div>
                       </div>
@@ -3612,7 +3812,7 @@ export function ProposalsModuleView({
                                 {(() => {
                                   const matchedCard = findSpCardMatch(lab.partnerSlots[slotIdx] ?? '');
                                   return matchedCard ? (
-                                    <span className="text-emerald-700 dark:text-emerald-400 font-medium truncate" title={`SharePoint card: ${matchedCard}`}>
+                                    <span className="text-emerald-700 dark:text-emerald-400 font-medium truncate" title={`Contact card: ${matchedCard}`}>
                                       Card ready
                                     </span>
                                   ) : null;
@@ -3624,10 +3824,10 @@ export function ProposalsModuleView({
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
                           <span>
                             {spAssetsBusy
-                              ? 'Checking SharePoint Assets-Do Not Touch...'
+                              ? 'Checking bundled templates and contact cards...'
                               : spAssets?.ok
-                                ? `SharePoint Assets: ${spAssets.contactCards.length} contact card${spAssets.contactCards.length === 1 ? '' : 's'}, ${spAssets.templates.length} PPTX template${spAssets.templates.length === 1 ? '' : 's'}`
-                                : 'SharePoint Assets-Do Not Touch will sync automatically when connected (using built-in cards as fallback).'}
+                                ? `Bundled app assets: ${spAssets.contactCards.length} contact card${spAssets.contactCards.length === 1 ? '' : 's'}, ${spAssets.templates.length} PPTX template${spAssets.templates.length === 1 ? '' : 's'}`
+                                : 'Bundled templates and contact cards unavailable - SharePoint fallback will be used when connected.'}
                           </span>
                           <button
                             type="button"
@@ -3716,6 +3916,246 @@ export function ProposalsModuleView({
                           </label>
                         </div>
                       </div>
+
+                      {/* Mid Form Slide Selectors */}
+                      {lab.format === 'mid' && (
+                        <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50 space-y-4">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="text-[11px] font-semibold uppercase tracking-wide text-[#1E3A5F] dark:text-sky-300">
+                              Mid Form Template Slides
+                            </div>
+                            {midCatalogBusy && (
+                              <span className="text-[10px] text-slate-500">Reading template catalog...</span>
+                            )}
+                          </div>
+
+                          {!midCatalog?.ok && !midCatalogBusy ? (
+                            <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                              {midCatalog?.error || 'Could not load mid_form_template_optional_services.pptx catalog.'}
+                            </div>
+                          ) : midCatalog?.ok ? (
+                            <div className="space-y-4">
+                              {/* Cover */}
+                              <div>
+                                <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
+                                  Cover slide
+                                </label>
+                                <select
+                                  value={lab.midSelections.coverSlide}
+                                  onChange={(e) =>
+                                    updateProposalLab({
+                                      midSelections: {
+                                        ...lab.midSelections,
+                                        coverSlide: Number(e.target.value) || 1,
+                                      },
+                                    })
+                                  }
+                                  className="w-full px-2.5 py-2 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                                >
+                                  {midCatalog.covers.map((cv) => (
+                                    <option key={cv.slideNumber} value={cv.slideNumber}>
+                                      {cv.label} (S{cv.slideNumber})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              {/* About Us */}
+                              <div className="space-y-1.5">
+                                <div className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                                  About us slides ({lab.midSelections.aboutUsSlides.length} selected)
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                  {midCatalog.aboutUs.map((ab) => {
+                                    const checked = lab.midSelections.aboutUsSlides.includes(ab.slideNumber);
+                                    return (
+                                      <label key={ab.slideNumber} className="inline-flex items-center gap-2 text-[11px] cursor-pointer select-none">
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={(e) => {
+                                            const next = e.target.checked
+                                              ? [...lab.midSelections.aboutUsSlides, ab.slideNumber]
+                                              : lab.midSelections.aboutUsSlides.filter((n) => n !== ab.slideNumber);
+                                            updateProposalLab({
+                                              midSelections: { ...lab.midSelections, aboutUsSlides: next },
+                                            });
+                                          }}
+                                          className="rounded border-slate-300 text-[#1E3A5F]"
+                                        />
+                                        <span className="truncate">{ab.label}</span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+
+                              {/* Practice Areas & Credentials */}
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                                    Practice areas &amp; credentials ({lab.midSelections.practiceSlides.length} selected)
+                                  </span>
+                                  {lab.midSelections.practiceSlides.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateProposalLab({
+                                          midSelections: { ...lab.midSelections, practiceSlides: [] },
+                                        })
+                                      }
+                                      className="text-[10px] text-slate-500 hover:text-rose-600 underline"
+                                    >
+                                      Clear
+                                    </button>
+                                  )}
+                                </div>
+                                <input
+                                  type="text"
+                                  value={midPracticeSearch}
+                                  onChange={(e) => setMidPracticeSearch(e.target.value)}
+                                  placeholder="Search practice & credentials slides..."
+                                  className="w-full px-2.5 py-1.5 text-[11px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                                />
+                                <div className="max-h-36 overflow-y-auto rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                  {midCatalog.practiceAreas
+                                    .filter((pa) =>
+                                      !midPracticeSearch.trim() ||
+                                      pa.label.toLowerCase().includes(midPracticeSearch.trim().toLowerCase())
+                                    )
+                                    .map((pa) => {
+                                      const checked = lab.midSelections.practiceSlides.includes(pa.slideNumber);
+                                      return (
+                                        <label key={pa.slideNumber} className="inline-flex items-center gap-2 text-[11px] cursor-pointer select-none">
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onChange={(e) => {
+                                              const next = e.target.checked
+                                                ? [...lab.midSelections.practiceSlides, pa.slideNumber]
+                                                : lab.midSelections.practiceSlides.filter((n) => n !== pa.slideNumber);
+                                              updateProposalLab({
+                                                midSelections: { ...lab.midSelections, practiceSlides: next },
+                                              });
+                                            }}
+                                            className="rounded border-slate-300 text-[#1E3A5F]"
+                                          />
+                                          <span className="truncate" title={pa.label}>{pa.label}</span>
+                                        </label>
+                                      );
+                                    })}
+                                </div>
+                              </div>
+
+                              {/* Biographies (strictly sorted by seniority) */}
+                              <div className="space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                                    Biographies - sorted by seniority ({lab.midSelections.bioKeys.length} selected)
+                                  </span>
+                                  <div className="inline-flex items-center gap-2 text-[10px]">
+                                    <label className="inline-flex items-center gap-1 cursor-pointer">
+                                      <input
+                                        type="radio"
+                                        name="midBioStyle"
+                                        checked={lab.midSelections.bioStyle === 'half'}
+                                        onChange={() =>
+                                          updateProposalLab({
+                                            midSelections: { ...lab.midSelections, bioStyle: 'half' },
+                                          })
+                                        }
+                                      />
+                                      Half page
+                                    </label>
+                                    <label className="inline-flex items-center gap-1 cursor-pointer">
+                                      <input
+                                        type="radio"
+                                        name="midBioStyle"
+                                        checked={lab.midSelections.bioStyle === 'full'}
+                                        onChange={() =>
+                                          updateProposalLab({
+                                            midSelections: { ...lab.midSelections, bioStyle: 'full' },
+                                          })
+                                        }
+                                      />
+                                      Full page
+                                    </label>
+                                  </div>
+                                </div>
+                                <input
+                                  type="text"
+                                  value={midBioSearch}
+                                  onChange={(e) => setMidBioSearch(e.target.value)}
+                                  placeholder="Search lawyer biographies..."
+                                  className="w-full px-2.5 py-1.5 text-[11px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                                />
+                                <div className="max-h-40 overflow-y-auto rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                  {midCatalog.biographies
+                                    .filter((bio) =>
+                                      !midBioSearch.trim() ||
+                                      `${bio.name} ${bio.roleTitle}`.toLowerCase().includes(midBioSearch.trim().toLowerCase())
+                                    )
+                                    .map((bio) => {
+                                      const checked = lab.midSelections.bioKeys.includes(bio.key);
+                                      return (
+                                        <label key={bio.key} className="inline-flex items-center gap-2 text-[11px] cursor-pointer select-none">
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onChange={(e) => {
+                                              const next = e.target.checked
+                                                ? [...lab.midSelections.bioKeys, bio.key]
+                                                : lab.midSelections.bioKeys.filter((k) => k !== bio.key);
+                                              updateProposalLab({
+                                                midSelections: { ...lab.midSelections, bioKeys: next },
+                                              });
+                                            }}
+                                            className="rounded border-slate-300 text-[#1E3A5F]"
+                                          />
+                                          <span className="truncate">
+                                            {bio.name} <span className="text-[10px] text-slate-400">({bio.roleTitle})</span>
+                                          </span>
+                                        </label>
+                                      );
+                                    })}
+                                </div>
+                              </div>
+
+                              {/* Optional Services */}
+                              {midCatalog.optionalServices.length > 0 && (
+                                <div className="space-y-1.5">
+                                  <div className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                                    Optional services
+                                  </div>
+                                  <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                                    {midCatalog.optionalServices.map((os) => {
+                                      const checked = lab.midSelections.optionalServiceSlides.includes(os.slideNumber);
+                                      return (
+                                        <label key={os.slideNumber} className="inline-flex items-center gap-2 text-[11px] cursor-pointer select-none">
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onChange={(e) => {
+                                              const next = e.target.checked
+                                                ? [...lab.midSelections.optionalServiceSlides, os.slideNumber]
+                                                : lab.midSelections.optionalServiceSlides.filter((n) => n !== os.slideNumber);
+                                              updateProposalLab({
+                                                midSelections: { ...lab.midSelections, optionalServiceSlides: next },
+                                              });
+                                            }}
+                                            className="rounded border-slate-300 text-[#1E3A5F]"
+                                          />
+                                          <span>{os.label}</span>
+                                        </label>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          ) : null}
+                        </div>
+                      )}
 
                       {/* SharePoint Toggle + Action Button */}
                       <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">

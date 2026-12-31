@@ -8,6 +8,9 @@ import {
 export const DEFAULT_PROPOSAL_ASSETS_SP_FOLDER =
   'Proposal Templates & Toolkit/Precedent Proposals/Assets-Do Not Touch';
 
+const LOCAL_CONTACT_CARDS_DIR = 'public/assets/contact-cards';
+const LOCAL_TEMPLATES_DIR = 'public/assets/proposals/templates';
+
 export interface SharePointProposalAssetItem {
   id: string;
   name: string;
@@ -186,17 +189,121 @@ export async function listSharePointProposalAssets(opts?: {
   return manifest;
 }
 
+async function listLocalAssetsByKind(): Promise<{
+  contactCards: SharePointProposalAssetItem[];
+  templates: SharePointProposalAssetItem[];
+}> {
+  const contactCards: SharePointProposalAssetItem[] = [];
+  const templates: SharePointProposalAssetItem[] = [];
+
+  try {
+    const dir = path.resolve(process.cwd(), LOCAL_CONTACT_CARDS_DIR);
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      const lower = ent.name.toLowerCase();
+      if (!/\.(png|jpg|jpeg|webp)$/i.test(lower)) continue;
+      const st = await fs.stat(path.join(dir, ent.name));
+      contactCards.push({
+        id: `local-card:${ent.name}`,
+        name: ent.name,
+        kind: 'contact_card',
+        drivePath: `${LOCAL_CONTACT_CARDS_DIR}/${ent.name}`,
+        sizeBytes: st.size,
+        mimeType: lower.endsWith('.jpg') || lower.endsWith('.jpeg') ? 'image/jpeg' : lower.endsWith('.webp') ? 'image/webp' : 'image/png',
+      });
+    }
+  } catch {
+    // local folder absent
+  }
+
+  try {
+    const dir = path.resolve(process.cwd(), LOCAL_TEMPLATES_DIR);
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      if (!ent.name.toLowerCase().endsWith('.pptx')) continue;
+      const st = await fs.stat(path.join(dir, ent.name));
+      templates.push({
+        id: `local-tpl:${ent.name}`,
+        name: ent.name,
+        kind: 'template',
+        drivePath: `${LOCAL_TEMPLATES_DIR}/${ent.name}`,
+        sizeBytes: st.size,
+        mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      });
+    }
+  } catch {
+    // local folder absent
+  }
+
+  return {
+    contactCards: contactCards.sort((a, b) => a.name.localeCompare(b.name)),
+    templates: templates.sort((a, b) => a.name.localeCompare(b.name)),
+  };
+}
+
+export async function listLocalProposalAssetsManifest(): Promise<SharePointAssetsManifest> {
+  const local = await listLocalAssetsByKind();
+  return {
+    ok: local.contactCards.length > 0 || local.templates.length > 0,
+    folderPath: 'public/assets (app assets)',
+    contactCards: local.contactCards,
+    templates: local.templates,
+    otherImages: [],
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
 export async function fetchPartnerContactCardDataUri(
   partnerName: string,
   manifest?: SharePointAssetsManifest
 ): Promise<{ dataUri: string; fileName: string } | null> {
-  const activeManifest = manifest ?? (await listSharePointProposalAssets());
-  if (!activeManifest.ok || activeManifest.contactCards.length === 0) return null;
+  const now = Date.now();
+
+  // 1. Always check bundled app assets in public/assets/contact-cards/ first!
+  const localAssets = await listLocalAssetsByKind();
+  if (localAssets.contactCards.length > 0) {
+    const localMatch = matchPartnerNameToAsset(partnerName, localAssets.contactCards);
+    if (localMatch) {
+      const cachedLocal = cachedImageData.get(localMatch.drivePath);
+      if (cachedLocal && cachedLocal.expiresAt > now) {
+        return { dataUri: cachedLocal.dataUri, fileName: cachedLocal.name };
+      }
+      try {
+        const fullPath = path.resolve(process.cwd(), localMatch.drivePath);
+        const buf = await fs.readFile(fullPath);
+        if (buf.length > 0) {
+          const lower = localMatch.name.toLowerCase();
+          const mime =
+            lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+              ? 'image/jpeg'
+              : lower.endsWith('.webp')
+                ? 'image/webp'
+                : 'image/png';
+          const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : 'png';
+          const dataUri = `data:${mime};base64,${buf.toString('base64')}`;
+          cachedImageData.set(localMatch.drivePath, {
+            expiresAt: now + IMAGE_TTL_MS,
+            dataUri,
+            ext,
+            name: localMatch.name,
+          });
+          return { dataUri, fileName: localMatch.name };
+        }
+      } catch {
+        // fall through to SharePoint
+      }
+    }
+  }
+
+  // 2. Optional fallback to SharePoint Assets-Do Not Touch if not present locally
+  const activeManifest = manifest ?? (await listSharePointProposalAssets().catch(() => null));
+  if (!activeManifest || !activeManifest.ok || activeManifest.contactCards.length === 0) return null;
 
   const matched = matchPartnerNameToAsset(partnerName, activeManifest.contactCards);
-  if (!matched) return null;
+  if (!matched || matched.drivePath.startsWith('public/assets/')) return null;
 
-  const now = Date.now();
   const cached = cachedImageData.get(matched.drivePath);
   if (cached && cached.expiresAt > now) {
     return { dataUri: cached.dataUri, fileName: cached.name };
@@ -256,35 +363,14 @@ export async function fetchProposalTemplateBuffer(
     return { buffer: existingCache.buffer, fileName: existingCache.fileName, source: existingCache.source };
   }
 
-  // 1. Prefer authentic SharePoint template in Assets-Do Not Touch (supports up to 50 MB for Mid form)
-  try {
-    const activeManifest = manifest ?? (await listSharePointProposalAssets());
-    if (activeManifest.ok && activeManifest.templates.length > 0) {
-      const matched = matchTemplateAsset(format, activeManifest.templates);
-      if (matched) {
-        const dl = await downloadFileFromSharePointPath(matched.drivePath, { maxBytes: 50 * 1024 * 1024 });
-        if (dl.ok && dl.buffer && dl.buffer.length > 0) {
-          cachedTemplateData.set(cacheKey, {
-            expiresAt: now + TEMPLATE_TTL_MS,
-            buffer: dl.buffer,
-            fileName: matched.name,
-            source: 'sharepoint',
-          });
-          return { buffer: dl.buffer, fileName: matched.name, source: 'sharepoint' };
-        }
-      }
-    }
-  } catch {
-    // Fall through to bundled local template
-  }
-
-  // 2. Fallback to bundled Hourani A4 PowerPoint template in public/assets/proposals/templates/
+  // 1. Always use bundled app asset templates in public/assets/proposals/templates/ first (per spec!)
   const candidates =
     format === 'mid'
       ? [
           'public/assets/proposals/templates/mid_form_template_optional_services.pptx',
+          'public/assets/proposals/templates/mid_form_template_bios_updated-1.pptx',
+          'public/assets/proposals/templates/mid_form_template_bios_updated.pptx',
           'public/assets/proposals/templates/mid_form_template.pptx',
-          'public/assets/proposals/templates/short_form_template.pptx',
         ]
       : ['public/assets/proposals/templates/short_form_template.pptx'];
 
@@ -305,6 +391,28 @@ export async function fetchProposalTemplateBuffer(
     } catch {
       // try next candidate
     }
+  }
+
+  // 2. Fallback to SharePoint Assets-Do Not Touch only if local template file is missing
+  try {
+    const activeManifest = manifest ?? (await listSharePointProposalAssets());
+    if (activeManifest.ok && activeManifest.templates.length > 0) {
+      const matched = matchTemplateAsset(format, activeManifest.templates);
+      if (matched) {
+        const dl = await downloadFileFromSharePointPath(matched.drivePath, { maxBytes: 50 * 1024 * 1024 });
+        if (dl.ok && dl.buffer && dl.buffer.length > 0) {
+          cachedTemplateData.set(cacheKey, {
+            expiresAt: now + TEMPLATE_TTL_MS,
+            buffer: dl.buffer,
+            fileName: matched.name,
+            source: 'sharepoint',
+          });
+          return { buffer: dl.buffer, fileName: matched.name, source: 'sharepoint' };
+        }
+      }
+    }
+  } catch {
+    // non-fatal
   }
 
   return null;

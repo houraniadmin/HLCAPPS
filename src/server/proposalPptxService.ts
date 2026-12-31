@@ -4,9 +4,11 @@ import {
   type ProposalCalculationResult,
   type ProposalCurrency,
 } from '../lib/pricingEngine.ts';
+import type { MidTemplateCatalog } from './midTemplateCatalog.ts';
 import {
   buildVersionedProposalFileName,
   populateProposalTemplatePptx,
+  type MidFormSelections,
 } from './proposalTemplateService.ts';
 
 export type ProposalPptxFormat = 'short' | 'mid' | 'long';
@@ -28,6 +30,7 @@ export interface ProposalPptxInput {
   jurisdiction: string;
   office: string;
   currency: ProposalCurrency;
+  matterDescription?: string;
   executiveSummary: string;
   assumptions: string[];
   requestingPartner: {
@@ -40,9 +43,12 @@ export interface ProposalPptxInput {
     phaseOrder: number;
     name: string;
     scopeDescription: string;
+    assumptions?: string;
     timeline: string;
     feeStructure: string;
     discountPct: number;
+    successFeeDescription?: string;
+    successFeeTriggerPct?: number;
   }>;
   calc: ProposalCalculationResult;
   includePartnerBio?: boolean;
@@ -65,6 +71,8 @@ export interface ProposalPptxInput {
   templateBuffer?: Buffer | null;
   templateFileName?: string;
   templateSource?: 'sharepoint' | 'local';
+  midSelections?: MidFormSelections;
+  midCatalog?: MidTemplateCatalog | null;
 }
 
 function feeStructureLabel(fs: string, discountPct: number): string {

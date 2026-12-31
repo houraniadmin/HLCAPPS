@@ -116,6 +116,94 @@ function decryptBufferWithKeys(payload: Buffer, keys: Buffer[]): Buffer {
   throw lastErr instanceof Error ? lastErr : new Error('Decryption failed.');
 }
 
+// ---------------------------------------------------------------------------
+// Field-Level Encryption, Blind-Index Hashing & Role-Based Masking (PII / IDs)
+// ---------------------------------------------------------------------------
+
+export const SENSITIVE_ID_VIEW_ROLES = new Set<string>([
+  'kyc_analyst',
+  'compliance_mlro',
+  'general_counsel',
+  'conflicts_counsel',
+]);
+
+export function canRoleViewSensitiveIds(roleOrRoles: string | string[] | undefined): boolean {
+  if (!roleOrRoles) return false;
+  const list = Array.isArray(roleOrRoles) ? roleOrRoles : [roleOrRoles];
+  return list.some((r) => SENSITIVE_ID_VIEW_ROLES.has(String(r)));
+}
+
+export function maskIdentifierValue(raw: string | null | undefined, last4Hint?: string | null): string | undefined {
+  const hint = (last4Hint ?? '').trim();
+  const str = (raw ?? '').trim();
+  if (!str && !hint) return undefined;
+  if (str.startsWith('***')) return str;
+  const plain = isEncryptedText(str) ? '' : str;
+  const tail = hint || (plain.length >= 4 ? plain.slice(-4) : plain);
+  if (!tail) return '****';
+  if (plain.length <= 4 && !hint) return '****';
+  return `****-${tail}`;
+}
+
+export function extractLast4(raw: string | null | undefined): string | null {
+  const clean = (raw ?? '').trim();
+  if (!clean || isEncryptedText(clean) || clean.startsWith('****')) return null;
+  const alnum = clean.replace(/[^A-Za-z0-9]/g, '');
+  if (!alnum) return null;
+  return alnum.slice(-4).toUpperCase();
+}
+
+export function hashIdentifierValue(raw: string | null | undefined): string | null {
+  const clean = (raw ?? '').trim();
+  if (!clean || isEncryptedText(clean) || clean.startsWith('****')) return null;
+  const normalized = clean.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!normalized) return null;
+  const key = getActiveKey();
+  if (key) {
+    return crypto.createHmac('sha256', key).update(`hlc-id-v1:${normalized}`, 'utf8').digest('hex');
+  }
+  return crypto.createHash('sha256').update(`hlc-id-v1:${normalized}`, 'utf8').digest('hex');
+}
+
+export function encryptFieldValue(plaintext: string | null | undefined): string | null {
+  const clean = (plaintext ?? '').trim();
+  if (!clean) return null;
+  if (isEncryptedText(clean)) return clean;
+  return encryptText(clean);
+}
+
+export function decryptFieldValue(stored: string | null | undefined): string | null {
+  const clean = (stored ?? '').trim();
+  if (!clean) return null;
+  if (!isEncryptedText(clean)) return clean;
+  try {
+    return decryptText(clean).plaintext;
+  } catch {
+    return null;
+  }
+}
+
+export interface EncryptedIdEnvelope {
+  enc: string | null;
+  last4: string | null;
+  hash: string | null;
+  masked: string | null;
+}
+
+export function buildEncryptedIdEnvelope(raw: string | null | undefined): EncryptedIdEnvelope {
+  const clean = (raw ?? '').trim();
+  if (!clean || clean.startsWith('****')) {
+    return { enc: null, last4: null, hash: null, masked: clean || null };
+  }
+  const plain = isEncryptedText(clean) ? decryptFieldValue(clean) : clean;
+  const last4 = extractLast4(plain);
+  const hash = hashIdentifierValue(plain);
+  const enc = isEncryptedText(clean) ? clean : encryptFieldValue(plain);
+  const masked = maskIdentifierValue(plain, last4) ?? null;
+  return { enc, last4, hash, masked };
+}
+
+
 function isEncryptedBuffer(buf: Buffer): boolean {
   return buf.length >= BIN_MAGIC.length && buf.subarray(0, BIN_MAGIC.length).equals(BIN_MAGIC);
 }

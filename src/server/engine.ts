@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { userHasAnyRole, userHasRole } from '../lib/roles.ts';
+import { canRoleViewSensitiveIds, maskIdentifierValue } from './cryptoVault.ts';
 import type {
   AuditEvent,
   BreakGlassRequest,
@@ -879,6 +880,23 @@ export function canUserAccessRequest(
   return false;
 }
 
+export function sanitizePartyForRole(user: UserPersona, party: PartyRecord): PartyRecord {
+  const canViewIds = canRoleViewSensitiveIds(user.roles?.length ? user.roles : [user.role]);
+  if (canViewIds) return party;
+  const ids = party.identifiers ?? {};
+  return {
+    ...party,
+    identifiers: {
+      ...ids,
+      emiratesIdOrNationalId: maskIdentifierValue(ids.emiratesIdOrNationalId),
+      emiratesId: maskIdentifierValue(ids.emiratesId),
+      passportNumber: maskIdentifierValue(ids.passportNumber),
+      tradeLicenseOrPassport: maskIdentifierValue(ids.tradeLicenseOrPassport),
+      tradeLicense: maskIdentifierValue(ids.tradeLicense),
+    },
+  };
+}
+
 export function sanitizeRequestForRole(
   user: UserPersona,
   request: IntakeRequest,
@@ -888,6 +906,8 @@ export function sanitizeRequestForRole(
   const isMlro = userHasRole(user, 'compliance_mlro') || mlroOverride;
   const isKycOrCompliance =
     isMlro || userHasAnyRole(user, ['kyc_analyst', 'read_only_auditor']);
+  const canViewIds =
+    mlroOverride || canRoleViewSensitiveIds(user.roles?.length ? user.roles : [user.role]);
 
   return {
     ...request,
@@ -906,6 +926,18 @@ export function sanitizeRequestForRole(
               ? '[Compliance Screening Match - Details Restricted]'
               : m.matchedName,
           })),
+      ...(canViewIds
+        ? {}
+        : {
+            uaePassRef: k.uaePassRef ? maskIdentifierValue(k.uaePassRef) : k.uaePassRef,
+            externalPortalToken: undefined,
+            eddNotes: k.eddNotes
+              ? k.eddNotes.replace(/\b\d{3}-\d{4}-\d{7}-\d\b/g, '784-****-*******-*')
+              : k.eddNotes,
+            sofExtractionSummary: k.sofExtractionSummary
+              ? k.sofExtractionSummary.replace(/\b\d{3}-\d{4}-\d{7}-\d\b/g, '784-****-*******-*')
+              : k.sofExtractionSummary,
+          }),
     })),
   };
 }

@@ -11,6 +11,9 @@ try {
   // Ignore on runtimes that do not support setDefaultResultOrder
 }
 import {
+  buildEncryptedIdEnvelope,
+  decryptFieldValue,
+  isEncryptedText,
   readEncryptedTextFile,
   redactAllSecrets,
   resolvePrivateStorageRoot,
@@ -822,7 +825,7 @@ async function loadHydratedPhase1State(p: Pool) {
     safeQuery('ethical_wall_members', 'SELECT m.*, u.name AS user_name FROM public.ethical_wall_members m LEFT JOIN public.users u ON u.id = m.user_id'),
     safeQuery('break_glass_requests', 'SELECT * FROM public.break_glass_requests ORDER BY created_at DESC'),
     safeQuery('access_recertifications', 'SELECT * FROM public.access_recertifications ORDER BY id ASC'),
-    p.query('SELECT id, requester_id, payload_jsonb, claimed_by_user_id, claimed_by_name, claimed_at FROM public.requests ORDER BY created_at DESC'),
+    p.query('SELECT * FROM public.requests ORDER BY created_at DESC'),
     safeQuery('audit_events', 'SELECT * FROM public.audit_events ORDER BY sequence ASC'),
     p.query('SELECT * FROM public.users ORDER BY created_at ASC, id ASC'),
     safeQuery('parties', 'SELECT * FROM public.parties ORDER BY id ASC'),
@@ -845,6 +848,26 @@ async function loadHydratedPhase1State(p: Pool) {
         urgentOpeningHoursCap: Number(settingsRow.urgent_opening_hours_cap),
         strictMlroIsolation: Boolean(settingsRow.strict_mlro_isolation),
         showArabicFields: Boolean(settingsRow.show_arabic_fields),
+        intakeRetentionYears:
+          settingsRow.intake_retention_years !== null && settingsRow.intake_retention_years !== undefined
+            ? Number(settingsRow.intake_retention_years)
+            : 5,
+        eddRetentionYears:
+          settingsRow.edd_retention_years !== null && settingsRow.edd_retention_years !== undefined
+            ? Number(settingsRow.edd_retention_years)
+            : 7,
+        auditRetentionYears:
+          settingsRow.audit_retention_years !== null && settingsRow.audit_retention_years !== undefined
+            ? Number(settingsRow.audit_retention_years)
+            : 10,
+        rejectedIntakeRetentionYears:
+          settingsRow.rejected_intake_retention_years !== null && settingsRow.rejected_intake_retention_years !== undefined
+            ? Number(settingsRow.rejected_intake_retention_years)
+            : 5,
+        allowSoftArchiveOnly:
+          settingsRow.allow_soft_archive_only !== undefined
+            ? Boolean(settingsRow.allow_soft_archive_only)
+            : true,
         updatedBy: settingsRow.updated_by,
         updatedAt: new Date(settingsRow.updated_at).toISOString(),
       }
@@ -969,6 +992,24 @@ async function loadHydratedPhase1State(p: Pool) {
         hydratedReq.claimedByName = claimed.claimedByName;
         hydratedReq.claimedAt = claimed.claimedAt;
       }
+      if (c.submitted_at) hydratedReq.submittedAt = new Date(c.submitted_at).toISOString();
+      if (c.urgency_reason) hydratedReq.urgencyReason = String(c.urgency_reason);
+      if (c.is_archived !== undefined) hydratedReq.isArchived = Boolean(c.is_archived);
+      if (c.archived_at) hydratedReq.archivedAt = new Date(c.archived_at).toISOString();
+      if (c.archived_by) hydratedReq.archivedBy = String(c.archived_by);
+      if (c.archive_reason) hydratedReq.archiveReason = String(c.archive_reason);
+      if (c.retention_until) hydratedReq.retentionUntil = new Date(c.retention_until).toISOString();
+      if (c.retention_years !== undefined && c.retention_years !== null) {
+        hydratedReq.retentionYears = Number(c.retention_years);
+      }
+      if (c.category_id) hydratedReq.categoryId = String(c.category_id);
+      if (c.category_version_id) hydratedReq.categoryVersionId = String(c.category_version_id);
+      if (c.dynamic_values && typeof c.dynamic_values === 'object' && !Array.isArray(c.dynamic_values)) {
+        hydratedReq.dynamicValues = c.dynamic_values as Record<string, unknown>;
+      }
+      if (Array.isArray(c.evaluated_rules_log)) {
+        hydratedReq.evaluatedRulesLog = c.evaluated_rules_log as IntakeRequest['evaluatedRulesLog'];
+      }
       requests.push(hydratedReq);
     }
   }
@@ -998,8 +1039,29 @@ async function loadHydratedPhase1State(p: Pool) {
     hash: a.event_hash,
   }));
 
+  const resolveDecryptedId = (encVal: unknown, legacyVal: unknown, fallback?: string): string | undefined => {
+    const enc = encVal ? String(encVal) : null;
+    if (enc) {
+      const dec = decryptFieldValue(enc);
+      if (dec) return dec;
+    }
+    const leg = legacyVal ? String(legacyVal) : null;
+    if (leg) {
+      if (isEncryptedText(leg)) {
+        const dec = decryptFieldValue(leg);
+        if (dec) return dec;
+      } else if (!leg.startsWith('****')) {
+        return leg;
+      }
+    }
+    return fallback;
+  };
+
   const parties: PartyRecord[] = partiesRes.rows.map((row) => {
     const payload = (row.payload_jsonb ?? {}) as Partial<PartyRecord>;
+    const emiratesId = resolveDecryptedId(row.emirates_id_enc, row.emirates_id, payload.identifiers?.emiratesId);
+    const passportNumber = resolveDecryptedId(row.passport_number_enc, row.passport_number, payload.identifiers?.passportNumber);
+    const tradeLicense = resolveDecryptedId(row.trade_license_enc, row.trade_license, payload.identifiers?.tradeLicense);
     return {
       ...payload,
       id: row.id,
@@ -1014,15 +1076,15 @@ async function loadHydratedPhase1State(p: Pool) {
       clientType: (row.client_type ?? payload.clientType ?? 'private_company') as PartyRecord['clientType'],
       identifiers: {
         ...(payload.identifiers ?? {}),
-        emiratesId: row.emirates_id ?? payload.identifiers?.emiratesId,
-        passportNumber: row.passport_number ?? payload.identifiers?.passportNumber,
-        tradeLicense: row.trade_license ?? payload.identifiers?.tradeLicense,
+        emiratesId,
+        passportNumber,
+        tradeLicense,
         lei: row.lei ?? payload.identifiers?.lei,
         duns: row.duns ?? payload.identifiers?.duns,
         issuingJurisdiction: row.issuing_jurisdiction ?? payload.identifiers?.issuingJurisdiction,
         tradeLicenseOrPassport:
-          row.trade_license ?? row.passport_number ?? payload.identifiers?.tradeLicenseOrPassport,
-        emiratesIdOrNationalId: row.emirates_id ?? payload.identifiers?.emiratesIdOrNationalId,
+          tradeLicense ?? passportNumber ?? payload.identifiers?.tradeLicenseOrPassport,
+        emiratesIdOrNationalId: emiratesId ?? payload.identifiers?.emiratesIdOrNationalId,
       },
       country: row.country,
       nationalityOrIncorporation: row.nationality_or_incorporation ?? payload.nationalityOrIncorporation ?? row.country,
@@ -1040,6 +1102,14 @@ async function loadHydratedPhase1State(p: Pool) {
       sharePointFolderPath: row.sharepoint_folder_path ?? payload.sharePointFolderPath ?? undefined,
       sharePointItemId: row.sharepoint_item_id ?? payload.sharePointItemId ?? undefined,
       sharePointFolderUrl: payload.sharePointFolderUrl ?? undefined,
+      registeredAddress: row.registered_address ?? payload.registeredAddress ?? undefined,
+      email: row.email ?? payload.email ?? undefined,
+      phone: row.phone ?? payload.phone ?? undefined,
+      billingAddress: row.billing_address ?? payload.billingAddress ?? undefined,
+      billingContact: row.billing_contact ?? payload.billingContact ?? undefined,
+      groupParentName: row.group_parent_name ?? payload.groupParentName ?? undefined,
+      groupParentPartyId: row.group_parent_party_id ?? payload.groupParentPartyId ?? undefined,
+      referralSource: row.referral_source ?? payload.referralSource ?? undefined,
     };
   });
 
@@ -1064,6 +1134,11 @@ async function loadHydratedPhase1State(p: Pool) {
     reviewerName: r.reviewer_name ?? undefined,
     reviewedAt: r.reviewed_at ? new Date(r.reviewed_at).toISOString() : undefined,
     pepStatus: r.pep_status,
+    requestId: r.request_id ?? undefined,
+    partyType: r.party_type ?? undefined,
+    controlBasis: r.control_basis ?? undefined,
+    isActive: r.is_active !== undefined ? Boolean(r.is_active) : !Boolean(r.is_historical),
+    supersededAt: r.superseded_at ? new Date(r.superseded_at).toISOString() : undefined,
   }));
 
   const dedupReviews: DuplicatePartyCandidate[] = dedupRes.rows.map((d) => ({
@@ -1358,6 +1433,28 @@ export async function saveComplianceSettingsDb(actor: UserPersona, settings: Com
         settings.updatedAt,
       ]
     );
+    await client.query('SAVEPOINT sp_ret_settings');
+    try {
+      await client.query(
+        `UPDATE public.compliance_settings
+         SET intake_retention_years = COALESCE($1, intake_retention_years),
+             edd_retention_years = COALESCE($2, edd_retention_years),
+             audit_retention_years = COALESCE($3, audit_retention_years),
+             rejected_intake_retention_years = COALESCE($4, rejected_intake_retention_years),
+             allow_soft_archive_only = COALESCE($5, allow_soft_archive_only)
+         WHERE id = 'default'`,
+        [
+          settings.intakeRetentionYears ?? null,
+          settings.eddRetentionYears ?? null,
+          settings.auditRetentionYears ?? null,
+          settings.rejectedIntakeRetentionYears ?? null,
+          settings.allowSoftArchiveOnly ?? null,
+        ]
+      );
+      await client.query('RELEASE SAVEPOINT sp_ret_settings');
+    } catch {
+      await client.query('ROLLBACK TO SAVEPOINT sp_ret_settings');
+    }
   });
 }
 
@@ -1554,6 +1651,88 @@ export async function saveRequestDb(actor: UserPersona, r: IntakeRequest) {
         ]
       );
     }
+
+    // Phase 1 dual-write: normalized request retention/archive fields + proposed_matters
+    await client.query('SAVEPOINT sp_p1_req');
+    try {
+      await client.query(
+        `UPDATE public.requests
+         SET submitted_at = COALESCE($2, submitted_at),
+             urgency_reason = COALESCE($3, urgency_reason),
+             is_archived = COALESCE($4, is_archived),
+             archived_at = COALESCE($5, archived_at),
+             archived_by = COALESCE($6, archived_by),
+             archive_reason = COALESCE($7, archive_reason),
+             legal_hold = COALESCE($8, legal_hold),
+             retention_years = COALESCE($9, retention_years),
+             retention_until = COALESCE($10, retention_until)
+         WHERE id = $1`,
+        [
+          r.id,
+          r.submittedAt ?? (r.state !== 'Draft' ? r.createdAt : null),
+          r.urgencyReason ?? r.urgentOpeningReason ?? null,
+          Boolean(r.isArchived),
+          r.archivedAt ?? null,
+          r.archivedBy ?? null,
+          r.archiveReason ?? null,
+          Boolean(r.legalHold),
+          r.retentionYears ?? 5,
+          r.retentionUntil ?? null,
+        ]
+      );
+      await client.query(
+        `INSERT INTO public.proposed_matters (
+           request_id, description, practice_area, service_type, jurisdiction,
+           estimated_value, currency, fee_arrangement, updated_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8, timezone('utc', now()))
+         ON CONFLICT (request_id) DO UPDATE SET
+           description = COALESCE(EXCLUDED.description, public.proposed_matters.description),
+           practice_area = EXCLUDED.practice_area,
+           service_type = EXCLUDED.service_type,
+           jurisdiction = EXCLUDED.jurisdiction,
+           estimated_value = EXCLUDED.estimated_value,
+           currency = EXCLUDED.currency,
+           fee_arrangement = COALESCE(EXCLUDED.fee_arrangement, public.proposed_matters.fee_arrangement),
+           updated_at = timezone('utc', now())`,
+        [
+          r.id,
+          r.scopeSummary ?? r.title,
+          r.practice,
+          r.requestType,
+          r.jurisdiction,
+          Number.isFinite(r.estimatedFeeAed) ? r.estimatedFeeAed : null,
+          r.engagement?.billingCurrency ?? 'AED',
+          r.engagement?.feeArrangement ?? null,
+        ]
+      );
+      await client.query('RELEASE SAVEPOINT sp_p1_req');
+    } catch {
+      await client.query('ROLLBACK TO SAVEPOINT sp_p1_req');
+    }
+
+    // Phase C dual-write: Control Plane pinned category/version, dynamic_values, evaluated_rules_log
+    await client.query('SAVEPOINT sp_p3_cp_req');
+    try {
+      await client.query(
+        `UPDATE public.requests
+         SET category_id = COALESCE($2, category_id),
+             category_version_id = COALESCE($3, category_version_id),
+             dynamic_values = COALESCE($4::jsonb, dynamic_values),
+             evaluated_rules_log = COALESCE($5::jsonb, evaluated_rules_log)
+         WHERE id = $1`,
+        [
+          r.id,
+          r.categoryId ?? null,
+          r.categoryVersionId ?? null,
+          r.dynamicValues ? JSON.stringify(r.dynamicValues) : null,
+          r.evaluatedRulesLog ? JSON.stringify(r.evaluatedRulesLog) : null,
+        ]
+      );
+      await client.query('RELEASE SAVEPOINT sp_p3_cp_req');
+    } catch {
+      await client.query('ROLLBACK TO SAVEPOINT sp_p3_cp_req');
+    }
   });
 }
 
@@ -1709,6 +1888,36 @@ export async function runRlsSelfTestDb(personas: UserPersona[]) {
 
 export async function upsertPartyDb(actor: UserPersona, pt: PartyRecord) {
   if (!dbConnected) return;
+  const rawEid = pt.identifiers.emiratesId ?? pt.identifiers.emiratesIdOrNationalId ?? null;
+  const rawPass = pt.identifiers.passportNumber ?? null;
+  const rawTl = pt.identifiers.tradeLicense ?? pt.identifiers.tradeLicenseOrPassport ?? null;
+  const eidEnv = buildEncryptedIdEnvelope(rawEid);
+  const passEnv = buildEncryptedIdEnvelope(rawPass);
+  const tlEnv = buildEncryptedIdEnvelope(rawTl);
+
+  // Store masked values in legacy columns when encryption is active so plaintext IDs don't leak
+  const legEid = eidEnv.enc && isEncryptedText(eidEnv.enc) ? eidEnv.masked : rawEid;
+  const legPass = passEnv.enc && isEncryptedText(passEnv.enc) ? passEnv.masked : rawPass;
+  const legTl = tlEnv.enc && isEncryptedText(tlEnv.enc) ? tlEnv.masked : rawTl;
+
+  // Redact plaintext IDs from payload_jsonb when encryption is active
+  const payloadCopy: PartyRecord =
+    (eidEnv.enc && isEncryptedText(eidEnv.enc)) ||
+    (passEnv.enc && isEncryptedText(passEnv.enc)) ||
+    (tlEnv.enc && isEncryptedText(tlEnv.enc))
+      ? {
+          ...pt,
+          identifiers: {
+            ...pt.identifiers,
+            emiratesId: legEid ?? undefined,
+            emiratesIdOrNationalId: legEid ?? undefined,
+            passportNumber: legPass ?? undefined,
+            tradeLicense: legTl ?? undefined,
+            tradeLicenseOrPassport: legTl ?? legPass ?? undefined,
+          },
+        }
+      : pt;
+
   await withRlsContext(actor, async (client) => {
     await client.query(
       `INSERT INTO public.parties (
@@ -1757,9 +1966,9 @@ export async function upsertPartyDb(actor: UserPersona, pt: PartyRecord) {
         pt.formerNames ?? [],
         pt.aliases ?? [],
         pt.transliterationVariants ?? [],
-        pt.identifiers.emiratesId ?? pt.identifiers.emiratesIdOrNationalId ?? null,
-        pt.identifiers.passportNumber ?? null,
-        pt.identifiers.tradeLicense ?? pt.identifiers.tradeLicenseOrPassport ?? null,
+        legEid,
+        legPass,
+        legTl,
         pt.identifiers.lei ?? null,
         pt.identifiers.duns ?? null,
         pt.identifiers.issuingJurisdiction ?? null,
@@ -1767,10 +1976,59 @@ export async function upsertPartyDb(actor: UserPersona, pt: PartyRecord) {
         pt.mergedIntoPartyId ?? null,
         pt.source,
         pt.lastUpdatedBy,
-        JSON.stringify(pt),
+        JSON.stringify(payloadCopy),
         pt.lastUpdatedAt,
       ]
     );
+
+    // Phase 1 dual-write: contact/billing/group/referral + encrypted ID columns
+    await client.query('SAVEPOINT sp_p1_party');
+    try {
+      await client.query(
+        `UPDATE public.parties
+         SET registered_address = COALESCE($2, registered_address),
+             email = COALESCE($3, email),
+             phone = COALESCE($4, phone),
+             billing_address = COALESCE($5, billing_address),
+             billing_contact = COALESCE($6, billing_contact),
+             group_parent_name = COALESCE($7, group_parent_name),
+             group_parent_party_id = COALESCE($8, group_parent_party_id),
+             referral_source = COALESCE($9, referral_source),
+             emirates_id_enc = COALESCE($10, emirates_id_enc),
+             emirates_id_last4 = COALESCE($11, emirates_id_last4),
+             emirates_id_hash = COALESCE($12, emirates_id_hash),
+             passport_number_enc = COALESCE($13, passport_number_enc),
+             passport_number_last4 = COALESCE($14, passport_number_last4),
+             passport_number_hash = COALESCE($15, passport_number_hash),
+             trade_license_enc = COALESCE($16, trade_license_enc),
+             trade_license_last4 = COALESCE($17, trade_license_last4),
+             trade_license_hash = COALESCE($18, trade_license_hash)
+         WHERE id = $1`,
+        [
+          pt.id,
+          pt.registeredAddress ?? null,
+          pt.email ?? null,
+          pt.phone ?? null,
+          pt.billingAddress ?? null,
+          pt.billingContact ?? null,
+          pt.groupParentName ?? null,
+          pt.groupParentPartyId ?? null,
+          pt.referralSource ?? null,
+          eidEnv.enc,
+          eidEnv.last4,
+          eidEnv.hash,
+          passEnv.enc,
+          passEnv.last4,
+          passEnv.hash,
+          tlEnv.enc,
+          tlEnv.last4,
+          tlEnv.hash,
+        ]
+      );
+      await client.query('RELEASE SAVEPOINT sp_p1_party');
+    } catch {
+      await client.query('ROLLBACK TO SAVEPOINT sp_p1_party');
+    }
   });
 }
 
@@ -1828,6 +2086,29 @@ export async function insertPartyRelationshipDb(
         rel.pepStatus,
       ]
     );
+    await client.query('SAVEPOINT sp_p1_rel');
+    try {
+      await client.query(
+        `UPDATE public.party_relationships
+         SET request_id = COALESCE($2, request_id),
+             party_type = COALESCE($3, party_type),
+             control_basis = COALESCE($4, control_basis),
+             is_active = COALESCE($5, is_active),
+             superseded_at = COALESCE($6, superseded_at)
+         WHERE id = $1`,
+        [
+          rel.id,
+          rel.requestId ?? null,
+          rel.partyType ?? null,
+          rel.controlBasis ?? null,
+          rel.isActive ?? !rel.isHistorical,
+          rel.supersededAt ?? null,
+        ]
+      );
+      await client.query('RELEASE SAVEPOINT sp_p1_rel');
+    } catch {
+      await client.query('ROLLBACK TO SAVEPOINT sp_p1_rel');
+    }
   });
 }
 
@@ -2274,6 +2555,14 @@ export async function loadRequestsFromDb(): Promise<IntakeRequest[] | null> {
           hydratedReq.claimedByUserId = String(c.claimed_by_user_id);
           hydratedReq.claimedByName = c.claimed_by_name ? String(c.claimed_by_name) : undefined;
           hydratedReq.claimedAt = c.claimed_at ? new Date(c.claimed_at).toISOString() : undefined;
+        }
+        if (c.category_id) hydratedReq.categoryId = String(c.category_id);
+        if (c.category_version_id) hydratedReq.categoryVersionId = String(c.category_version_id);
+        if (c.dynamic_values && typeof c.dynamic_values === 'object' && !Array.isArray(c.dynamic_values)) {
+          hydratedReq.dynamicValues = c.dynamic_values as Record<string, unknown>;
+        }
+        if (Array.isArray(c.evaluated_rules_log)) {
+          hydratedReq.evaluatedRulesLog = c.evaluated_rules_log as IntakeRequest['evaluatedRulesLog'];
         }
         out.push(hydratedReq);
       }

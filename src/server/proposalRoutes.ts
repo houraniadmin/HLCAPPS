@@ -51,10 +51,12 @@ import {
   generateProposalPptxBuffer,
   type ProposalPptxFormat,
 } from './proposalPptxService.ts';
+import { getMidTemplateCatalog } from './midTemplateCatalog.ts';
 import {
   DEFAULT_PROPOSAL_ASSETS_SP_FOLDER,
   fetchPartnerContactCardDataUri,
   fetchProposalTemplateBuffer,
+  listLocalProposalAssetsManifest,
   listSharePointProposalAssets,
 } from './proposalAssetsService.ts';
 import {
@@ -2470,9 +2472,25 @@ export function registerProposalRoutes(app: Express, deps: ProposalRouteDeps) {
       if (!canUserAccessProposal(actor, full.row, full.contributors)) {
         return res.status(403).json({ error: 'Access denied.' });
       }
+      if (!String(full.row.client_name ?? '').trim()) {
+        return res.status(400).json({ error: 'Client name is required before exporting PowerPoint.' });
+      }
+      if (full.phases.length === 0) {
+        return res.status(400).json({ error: 'Add at least one phase before exporting PowerPoint.' });
+      }
       if (full.phases.some((p) => !p.timeline.trim())) {
         return res.status(400).json({ error: 'Every phase requires an approximate timeline before exporting.' });
       }
+      for (const ph of full.phases) {
+        if (ph.feeStructure === 'success_fee') {
+          if (!String(ph.successFeeDescription ?? '').trim() || !(Number(ph.successFeeTriggerPct) > 0)) {
+            return res.status(400).json({
+              error: `Success fee phase "${ph.name}" must include percentage, defined basis, and payment trigger before exporting.`,
+            });
+          }
+        }
+      }
+      const vis = getVisibilityContext(actor);
       const rateCards = await loadRateCards(pool);
       const riskMatrix = await getProposalRiskMatrix(pool);
       const currency = String(full.row.currency) as ProposalCurrency;
@@ -2482,8 +2500,15 @@ export function registerProposalRoutes(app: Express, deps: ProposalRouteDeps) {
         riskAnswers: (full.row.risk_answers_jsonb as RiskAnswerMap) ?? {},
         riskMatrix,
         rateCards,
-        isPartnerViewer: true,
+        isPartnerViewer: vis.hasFullCalculator,
       });
+      if (!vis.hasFullCalculator && !calc.limitedThresholdMet) {
+        return res.status(400).json({
+          error:
+            'Limited-view resourcing requirement not met: add at least 2 fee earners with 2+ hours each before exporting.',
+        });
+      }
+      // Note: Partner and Pricing Committee approvals are advisory and never block export!
       const partnerUser = deps.state.personas.find((u) => u.id === String(full.row.requesting_partner_id));
       const partnerCard = rateCards.find(
         (r) => r.entryKind === 'individual' && r.userId === String(full.row.requesting_partner_id)
@@ -2579,27 +2604,31 @@ export function registerProposalRoutes(app: Express, deps: ProposalRouteDeps) {
         });
       }
 
-      // Resolve authentic partner contact card PNG/JPG images and matching PPTX template from SharePoint Assets-Do Not Touch
+      // Resolve authentic partner contact card PNG/JPG images and matching PPTX template from bundled app assets first
       const embeddedCardFiles: string[] = [];
       let loadedTemplate: { buffer: Buffer; fileName: string; source: 'sharepoint' | 'local' } | null = null;
       try {
-        const spAssets = await listSharePointProposalAssets({
-          folderPath: DEFAULT_PROPOSAL_ASSETS_SP_FOLDER,
-        });
-        if (spAssets.ok && spAssets.contactCards.length > 0) {
-          for (const pc of partnerContacts) {
-            const cardImg = await fetchPartnerContactCardDataUri(pc.name, spAssets);
-            if (cardImg) {
-              pc.cardImageDataUri = cardImg.dataUri;
-              embeddedCardFiles.push(cardImg.fileName);
-            }
+        for (const pc of partnerContacts) {
+          const cardImg = await fetchPartnerContactCardDataUri(pc.name);
+          if (cardImg) {
+            pc.cardImageDataUri = cardImg.dataUri;
+            embeddedCardFiles.push(cardImg.fileName);
           }
         }
-        loadedTemplate = await fetchProposalTemplateBuffer(format, spAssets.ok ? spAssets : undefined);
+        loadedTemplate = await fetchProposalTemplateBuffer(format);
       } catch {
-        // Non-fatal: still load local template fallback cleanly
         loadedTemplate = await fetchProposalTemplateBuffer(format).catch(() => null);
       }
+      const midCatalog = format === 'mid' ? await getMidTemplateCatalog().catch(() => null) : null;
+      const matterDescription = String(
+        incomingLab.matterDescription ?? existingDetails.matterDescription ?? storedLab.matterDescription ?? ''
+      )
+        .trim()
+        .slice(0, 180);
+      const midSelections =
+        lab.midSelections && typeof lab.midSelections === 'object'
+          ? (lab.midSelections as Record<string, unknown>)
+          : undefined;
 
       // Compute next sequential version (v1, v2, v3...) from existing export records for this proposal
       const verRes = await pool.query<{ file_name: string }>(
@@ -2612,7 +2641,6 @@ export function registerProposalRoutes(app: Express, deps: ProposalRouteDeps) {
         if (m) {
           maxExistingVer = Math.max(maxExistingVer, Number(m[1]) || 0);
         } else {
-          // Legacy unversioned export still counts as at least v1
           maxExistingVer = Math.max(maxExistingVer, 1);
         }
       }
@@ -2621,9 +2649,11 @@ export function registerProposalRoutes(app: Express, deps: ProposalRouteDeps) {
       // Persist latest Proposal Lab preferences on client_details_jsonb
       const updatedDetails = {
         ...existingDetails,
+        matterDescription,
         proposalLab: {
           format,
           dealTitle,
+          matterDescription,
           proposalDate,
           partnerSlots: [rawSlots[0] ?? '', rawSlots[1] ?? '', rawSlots[2] ?? ''],
           firstPaymentPct,
@@ -2631,6 +2661,7 @@ export function registerProposalRoutes(app: Express, deps: ProposalRouteDeps) {
           includeHourlyRates,
           includeCostsAndExpenses,
           includeAssumptions,
+          ...(midSelections ? { midSelections } : {}),
         },
       };
       await pool.query(
@@ -2653,6 +2684,7 @@ export function registerProposalRoutes(app: Express, deps: ProposalRouteDeps) {
         jurisdiction: String(full.row.jurisdiction),
         office: String(full.row.office),
         currency,
+        matterDescription,
         executiveSummary: String(full.row.executive_summary || ''),
         assumptions: Array.isArray(full.row.assumptions_jsonb)
           ? (full.row.assumptions_jsonb as string[])
@@ -2679,17 +2711,29 @@ export function registerProposalRoutes(app: Express, deps: ProposalRouteDeps) {
         templateBuffer: loadedTemplate?.buffer ?? null,
         templateFileName: loadedTemplate?.fileName,
         templateSource: loadedTemplate?.source,
+        midSelections: midSelections as {
+          coverSlide?: number;
+          aboutUsSlides?: number[];
+          practiceSlides?: number[];
+          optionalServiceSlides?: number[];
+          bioKeys?: string[];
+          bioStyle?: 'half' | 'full';
+        } | undefined,
+        midCatalog,
       });
 
       let destination: 'sharepoint' | 'local_download' = 'local_download';
       let spResult: { itemId?: string; webUrl?: string; folderPath?: string; error?: string } | null = null;
-      const safePractice = String(full.row.practice_area || 'General').replace(/[\\/:*?"<>|#%]/g, '_').trim() || 'General';
+      const rawPractice = String(full.row.practice_area || '').trim();
+      const safePractice = rawPractice.replace(/[\\/:*?"<>|#%]/g, '_').trim();
       const cfg = await getProposalIntegrationConfig(pool);
-      // Save directly under the corresponding practice Precedent Proposals folder (no extra reference subfolder)
-      const targetFolder = `/${cfg.sharePointBaseFolder}/${safePractice}`;
+      // Save directly under the corresponding practice Precedent Proposals folder (preserves '&', e.g., Corporate & Commercial)
+      const targetFolder = safePractice ? `/${cfg.sharePointBaseFolder}/${safePractice}` : null;
 
       if (saveToSharePoint) {
-        if (cfg.sharePointEnabled && cfg.sharePointSaveEnabled && cfg.sharePointConfigured) {
+        if (!safePractice) {
+          spResult = { error: 'No practice area selected; downloaded locally instead of saving to SharePoint.' };
+        } else if (cfg.sharePointEnabled && cfg.sharePointSaveEnabled && cfg.sharePointConfigured && targetFolder) {
           const upload = await uploadProposalFileToSharePoint({
             folderPath: targetFolder,
             fileName,
@@ -2885,12 +2929,31 @@ export function registerProposalRoutes(app: Express, deps: ProposalRouteDeps) {
       return res.status(403).json({ error: 'Access denied to proposal assets.' });
     }
     try {
+      const localManifest = await listLocalProposalAssetsManifest();
+      if (localManifest.ok) {
+        return res.json(localManifest);
+      }
       const forceRefresh = String(req.query.refresh ?? 'false').toLowerCase() === 'true';
       const manifest = await listSharePointProposalAssets({
         folderPath: DEFAULT_PROPOSAL_ASSETS_SP_FOLDER,
         forceRefresh,
       });
       res.json(manifest);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/proposals/mid-template-catalog', async (req: Request, res: Response) => {
+    const actor = deps.getActiveUser(req);
+    const matrix = getCachedAccessMatrix();
+    if (!canAccessPage(actor, 'proposals', matrix) && !canAccessPage(actor, 'proposal_admin', matrix)) {
+      return res.status(403).json({ error: 'Access denied to Mid form template catalog.' });
+    }
+    try {
+      const forceRefresh = String(req.query.refresh ?? 'false').toLowerCase() === 'true';
+      const catalog = await getMidTemplateCatalog(forceRefresh);
+      res.json(catalog);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }

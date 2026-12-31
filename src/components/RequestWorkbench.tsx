@@ -204,6 +204,9 @@ export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPorta
               </span>
             )}
             {' '}· Pinned Workflow: <span className="font-mono">{request.pinnedVersions.workflowVersion}</span>
+            {request.categoryVersionId && (
+              <span> · Category Rule Ver: <span className="font-mono">{request.pinnedVersions.rulesVersion}</span></span>
+            )}
             {' '}· Risk Model: <span className="font-mono">{request.pinnedVersions.riskModelVersion}</span>
           </div>
         </div>
@@ -792,7 +795,38 @@ export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPorta
                 <dt className="text-slate-500">Pinned Form / WF</dt>
                 <dd className="font-mono">{request.pinnedVersions.formVersion ?? 'form-v2.1'} / {request.pinnedVersions.workflowVersion}</dd>
               </div>
+              {request.categoryVersionId && (
+                <div className="flex justify-between">
+                  <dt className="text-slate-500">Category Version</dt>
+                  <dd className="font-mono">
+                    {request.pinnedVersions.rulesVersion} ({request.evaluatedRulesLog?.filter((r) => r.matched).length ?? 0} rules matched)
+                  </dd>
+                </div>
+              )}
             </dl>
+
+            {request.proposedFieldUpdates && Object.keys(request.proposedFieldUpdates).length > 0 && (
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5 text-xs">
+                <div className="font-semibold text-amber-800 dark:text-amber-300">
+                  Proposed 3E Master Updates (Pending G7)
+                </div>
+                {Object.entries(request.proposedFieldUpdates).map(([fieldKey, entry]) => (
+                  <div
+                    key={fieldKey}
+                    className="p-2 rounded border border-amber-200 dark:border-amber-900 bg-amber-50/50 dark:bg-amber-950/20 text-[11px]"
+                  >
+                    <div className="font-mono text-slate-500 dark:text-slate-400">{fieldKey}</div>
+                    <div>
+                      <span className="line-through text-slate-500 mr-1.5">{String(entry.currentValue ?? '-')}</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100">{String(entry.proposedValue ?? '-')}</span>
+                    </div>
+                    {entry.reason && (
+                      <div className="text-slate-600 dark:text-slate-400 mt-0.5">Reason: {entry.reason}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
 
             {request.jointClients && request.jointClientConsents && request.jointClientConsents.length > 0 && (
               <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">

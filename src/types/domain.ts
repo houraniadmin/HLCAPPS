@@ -133,6 +133,15 @@ export interface PartyRecord {
   sharePointFolderPath?: string;
   sharePointItemId?: string;
   sharePointFolderUrl?: string;
+  // Phase 1 normalized client intake extensions
+  registeredAddress?: string;
+  email?: string;
+  phone?: string;
+  billingAddress?: string;
+  billingContact?: string;
+  groupParentName?: string;
+  groupParentPartyId?: string;
+  referralSource?: string;
 }
 
 export type PartyRelationshipRole =
@@ -141,7 +150,11 @@ export type PartyRelationshipRole =
   | 'shareholder'
   | 'director'
   | 'beneficial_owner'
-  | 'senior_managing_official';
+  | 'senior_managing_official'
+  | 'owner'
+  | 'signatory'
+  | 'affiliate'
+  | 'adverse_party';
 
 export type VerificationSource =
   | 'DED'
@@ -173,6 +186,12 @@ export interface PartyRelationship {
   reviewerName?: string;
   reviewedAt?: string;
   pepStatus: 'none' | 'former_or_associate_low' | 'current_pep_or_family';
+  // Phase 1 extensions
+  requestId?: string;
+  partyType?: 'individual' | 'company' | 'trust' | 'government' | 'other';
+  controlBasis?: string;
+  isActive?: boolean;
+  supersededAt?: string;
 }
 
 export interface DuplicatePartyCandidate {
@@ -517,6 +536,14 @@ export interface KycDocumentReview {
   reviewedBy?: string;
   reviewedAt?: string;
   updatedAt: string;
+  // Phase 1 retention & ID protection metadata
+  documentNumberLast4?: string;
+  version?: number;
+  isArchived?: boolean;
+  archivedAt?: string;
+  archivedBy?: string;
+  archiveReason?: string;
+  retentionUntil?: string;
 }
 
 export interface RiskOption {
@@ -783,6 +810,35 @@ export interface IntakeRequest {
     summary: string;
     reopenedGates: GateId[];
   }>;
+  // Phase 1 normalized intake & soft-archive fields
+  submittedAt?: string;
+  urgencyReason?: string;
+  isArchived?: boolean;
+  archivedAt?: string;
+  archivedBy?: string;
+  archiveReason?: string;
+  retentionUntil?: string;
+  // Phase C (wf-v2.2) Control Plane pinning & rule trace
+  categoryId?: string;
+  categoryVersionId?: string;
+  dynamicValues?: Record<string, unknown>;
+  evaluatedRulesLog?: Array<{
+    ruleId: string;
+    ruleKey: string;
+    name: string;
+    ruleType: string;
+    matched: boolean;
+    summary: string;
+    evaluatedAt: string;
+  }>;
+  proposedFieldUpdates?: Record<
+    string,
+    {
+      currentValue: unknown;
+      proposedValue: unknown;
+      reason?: string;
+    }
+  >;
 }
 
 export interface MlroRestrictedCase {
@@ -1059,6 +1115,12 @@ export interface ComplianceSettings {
   sanctionsAutoSyncEnabled?: boolean;
   sanctionsAutoSyncHourGst?: number;
   sanctionsFeedUrls?: SanctionsFeedUrls;
+  // Phase 1 configurable retention policy (years)
+  intakeRetentionYears?: number;
+  eddRetentionYears?: number;
+  auditRetentionYears?: number;
+  rejectedIntakeRetentionYears?: number;
+  allowSoftArchiveOnly?: boolean;
   updatedBy: string;
   updatedAt: string;
 }
