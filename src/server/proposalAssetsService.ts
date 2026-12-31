@@ -8,8 +8,8 @@ import {
 export const DEFAULT_PROPOSAL_ASSETS_SP_FOLDER =
   'Proposal Templates & Toolkit/Precedent Proposals/Assets-Do Not Touch';
 
-const LOCAL_CONTACT_CARDS_DIR = 'public/assets/contact-cards';
-const LOCAL_TEMPLATES_DIR = 'public/assets/proposals/templates';
+const LOCAL_CONTACT_CARDS_DIR = 'server-assets/contact-cards';
+const LOCAL_TEMPLATES_DIR = 'server-assets/proposals/templates';
 
 export interface SharePointProposalAssetItem {
   id: string;
@@ -247,7 +247,7 @@ export async function listLocalProposalAssetsManifest(): Promise<SharePointAsset
   const local = await listLocalAssetsByKind();
   return {
     ok: local.contactCards.length > 0 || local.templates.length > 0,
-    folderPath: 'public/assets (app assets)',
+    folderPath: 'server-assets (app assets)',
     contactCards: local.contactCards,
     templates: local.templates,
     otherImages: [],
@@ -261,7 +261,7 @@ export async function fetchPartnerContactCardDataUri(
 ): Promise<{ dataUri: string; fileName: string } | null> {
   const now = Date.now();
 
-  // 1. Always check bundled app assets in public/assets/contact-cards/ first!
+  // 1. Always check bundled server-side assets in server-assets/contact-cards/ first!
   const localAssets = await listLocalAssetsByKind();
   if (localAssets.contactCards.length > 0) {
     const localMatch = matchPartnerNameToAsset(partnerName, localAssets.contactCards);
@@ -302,7 +302,7 @@ export async function fetchPartnerContactCardDataUri(
   if (!activeManifest || !activeManifest.ok || activeManifest.contactCards.length === 0) return null;
 
   const matched = matchPartnerNameToAsset(partnerName, activeManifest.contactCards);
-  if (!matched || matched.drivePath.startsWith('public/assets/')) return null;
+  if (!matched || matched.drivePath.startsWith('server-assets/') || matched.drivePath.startsWith('public/assets/')) return null;
 
   const cached = cachedImageData.get(matched.drivePath);
   if (cached && cached.expiresAt > now) {
@@ -363,16 +363,17 @@ export async function fetchProposalTemplateBuffer(
     return { buffer: existingCache.buffer, fileName: existingCache.fileName, source: existingCache.source };
   }
 
-  // 1. Always use bundled app asset templates in public/assets/proposals/templates/ first (per spec!)
+  // 1. Always use bundled server-side templates in server-assets/proposals/templates/ first
   const candidates =
     format === 'mid'
       ? [
+          'server-assets/proposals/templates/mid_form_template_optional_services.pptx',
           'public/assets/proposals/templates/mid_form_template_optional_services.pptx',
-          'public/assets/proposals/templates/mid_form_template_bios_updated-1.pptx',
-          'public/assets/proposals/templates/mid_form_template_bios_updated.pptx',
-          'public/assets/proposals/templates/mid_form_template.pptx',
         ]
-      : ['public/assets/proposals/templates/short_form_template.pptx'];
+      : [
+          'server-assets/proposals/templates/short_form_template.pptx',
+          'public/assets/proposals/templates/short_form_template.pptx',
+        ];
 
   for (const relPath of candidates) {
     try {

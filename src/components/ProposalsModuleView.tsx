@@ -1571,7 +1571,7 @@ export function ProposalsModuleView({
       } catch (err) {
         setSpAssets({
           ok: false,
-          folderPath: 'public/assets/proposals/templates',
+          folderPath: 'server-assets/proposals/templates',
           contactCards: [],
           templates: [],
           error: (err as Error).message,

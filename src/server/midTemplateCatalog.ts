@@ -96,8 +96,8 @@ function extractPersonKeyFromBio(fullText: string): { key: string; name: string 
   return null;
 }
 
-export const MID_TEMPLATE_LOCAL_PATH = 'public/assets/proposals/templates/mid_form_template_optional_services.pptx';
-export const SHORT_TEMPLATE_LOCAL_PATH = 'public/assets/proposals/templates/short_form_template.pptx';
+export const MID_TEMPLATE_LOCAL_PATH = 'server-assets/proposals/templates/mid_form_template_optional_services.pptx';
+export const SHORT_TEMPLATE_LOCAL_PATH = 'server-assets/proposals/templates/short_form_template.pptx';
 
 // Canonical distinctive labels matching the full name for known partners in the Mid template
 const BIO_NAME_ENRICHMENT: Record<string, string> = {
