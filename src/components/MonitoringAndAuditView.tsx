@@ -1716,12 +1716,12 @@ export function MonitoringAndAuditView({ data, onRefresh }: MonitoringAndAuditVi
                 </div>
                 <button
                   type="button"
-                  disabled={iManageProbeBusy}
+                  disabled={iManageProbeBusy || data.iManageConfig.mode === 'deactivated'}
                   onClick={probeIManageCloud}
-                  className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded flex items-center gap-1.5 whitespace-nowrap"
+                  className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${iManageProbeBusy ? 'animate-spin' : ''}`} />
-                  <span>Test Connection</span>
+                  <span>{data.iManageConfig.mode === 'deactivated' ? 'Deactivated' : 'Test Connection'}</span>
                 </button>
               </div>
 
@@ -1733,13 +1733,17 @@ export function MonitoringAndAuditView({ data, onRefresh }: MonitoringAndAuditVi
                       ? 'text-emerald-700 dark:text-emerald-400'
                       : data.iManageConfig.mode === 'invalid_url'
                         ? 'text-red-600'
-                        : 'text-amber-700 dark:text-amber-400'
+                        : data.iManageConfig.mode === 'deactivated'
+                          ? 'text-slate-500 dark:text-slate-400'
+                          : 'text-amber-700 dark:text-amber-400'
                   }`}>
                     {data.iManageConfig.mode === 'ready_for_live_api'
                       ? 'LIVE API READY'
                       : data.iManageConfig.mode === 'invalid_url'
                         ? 'INVALID URL'
-                        : 'MOCKED SANDBOX'}
+                        : data.iManageConfig.mode === 'deactivated'
+                          ? 'DEACTIVATED (DEFERRED)'
+                          : 'MOCKED SANDBOX'}
                   </div>
                 </div>
                 <div>
@@ -1919,21 +1923,35 @@ export function MonitoringAndAuditView({ data, onRefresh }: MonitoringAndAuditVi
                 ['entraIdAvailable', 'Entra ID SSO'],
               ] as Array<[keyof BootstrapPayload['vendorStatus'], string]>
             ).map(([key, label]) => {
+              const iManageDeactivated = key === 'iManageAvailable' && data.iManageConfig?.mode === 'deactivated';
               const online = data.vendorStatus[key];
               return (
                 <button
                   key={key}
                   type="button"
+                  disabled={iManageDeactivated}
                   onClick={() => toggleVendor(key)}
                   className={`p-4 rounded-lg border text-left transition-colors ${
-                    online
-                      ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
-                      : 'bg-red-50 dark:bg-red-950/30 border-red-300 dark:border-red-900'
+                    iManageDeactivated
+                      ? 'bg-slate-50 dark:bg-slate-900/50 border-slate-200 dark:border-slate-800 opacity-80 cursor-not-allowed'
+                      : online
+                        ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                        : 'bg-red-50 dark:bg-red-950/30 border-red-300 dark:border-red-900'
                   }`}
                 >
                   <div className="text-xs font-medium text-slate-900 dark:text-slate-100">{label}</div>
-                  <div className={`mt-1 text-xs font-mono ${online ? 'text-emerald-600' : 'text-red-600 font-semibold'}`}>
-                    {online ? 'Mock Online (Click to Fail)' : 'Outage Active (Fail-Closed)'}
+                  <div className={`mt-1 text-xs font-mono ${
+                    iManageDeactivated
+                      ? 'text-slate-500 dark:text-slate-400'
+                      : online
+                        ? 'text-emerald-600'
+                        : 'text-red-600 font-semibold'
+                  }`}>
+                    {iManageDeactivated
+                      ? 'Deactivated (Non-Blocking)'
+                      : online
+                        ? 'Mock Online (Click to Fail)'
+                        : 'Outage Active (Fail-Closed)'}
                   </div>
                 </button>
               );
@@ -1947,7 +1965,11 @@ export function MonitoringAndAuditView({ data, onRefresh }: MonitoringAndAuditVi
                 <span>Idempotent Integration Outbox & Reconciliation</span>
               </h3>
               <div className="text-xs font-mono text-slate-500">
-                Open Matters: {data.reconciliation.openMattersCount} · 3E Synced: {data.reconciliation.reconciled3ECount} · iManage Synced: {data.reconciliation.reconciledIManageCount} · Held Jobs: {data.reconciliation.heldJobsCount}
+                Open Matters: {data.reconciliation.openMattersCount} · 3E Synced: {data.reconciliation.reconciled3ECount} · iManage:{' '}
+                {data.iManageConfig?.mode === 'deactivated'
+                  ? 'Deactivated'
+                  : `Synced ${data.reconciliation.reconciledIManageCount}`}{' '}
+                · Held Jobs: {data.reconciliation.heldJobsCount}
               </div>
             </div>
             <div className="overflow-x-auto">

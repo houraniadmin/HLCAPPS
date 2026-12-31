@@ -317,11 +317,17 @@ export function Phase6ApprovalsEngagementPanel({ data, request, busy, runAction 
           <div>
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
               <Layers className="w-4 h-4" />
-              <span>Gate G7 Orchestration (iManage Wall-First · SharePoint Sites.Selected · 3E Idempotent) & Evidence Pack</span>
+              <span>
+                {data.iManageConfig?.mode === 'deactivated'
+                  ? 'Gate G7 Orchestration (SharePoint Sites.Selected · 3E Idempotent · iManage Deferred) & Evidence Pack'
+                  : 'Gate G7 Orchestration (iManage Wall-First · SharePoint Sites.Selected · 3E Idempotent) & Evidence Pack'}
+              </span>
             </h3>
             <p className="text-slate-500 mt-0.5">
               3E Matter: <strong className="font-mono">{request.threeEMatterNumber ?? 'Pending'}</strong> · iManage:{' '}
-              <strong className="font-mono">{request.imanageWorkspaceId ?? 'Pending'}</strong>
+              <strong className="font-mono">
+                {request.imanageWorkspaceId ?? (data.iManageConfig?.mode === 'deactivated' ? 'Deactivated (Deferred)' : 'Pending')}
+              </strong>
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -332,7 +338,9 @@ export function Phase6ApprovalsEngagementPanel({ data, request, busy, runAction 
                 runAction(async () => {
                   const res = await apiRequest<{ receipts: typeof orchestrationReceipts }>(`/api/integrations/g7-orchestrate/${request.id}`, data.activeUser.id, { method: 'POST' });
                   setOrchestrationReceipts(res.receipts);
-                }, 'G7 integration hub executed across iManage, SharePoint, and Elite 3E.')
+                }, data.iManageConfig?.mode === 'deactivated'
+                  ? 'G7 integration hub executed across SharePoint and Elite 3E (iManage deactivated/deferred).'
+                  : 'G7 integration hub executed across iManage, SharePoint, and Elite 3E.')
               }
               className="px-3 py-1.5 border border-[#1E3A5F] text-[#1E3A5F] dark:text-sky-400 rounded font-medium"
             >

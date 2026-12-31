@@ -24,6 +24,9 @@ export interface CategoriesListResponse {
   showArabicFields: boolean;
   categories: CategorySummaryItem[];
   updatedAt: string;
+  storageMode?: 'postgres' | 'local_preview';
+  migrationFile?: string;
+  storageWarning?: string | null;
 }
 
 export interface CategoryDetailResponse {

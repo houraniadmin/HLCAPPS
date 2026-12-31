@@ -208,9 +208,20 @@ export interface IManageConnectorProfile {
   hasScope: boolean;
   hasTemplateId: boolean;
   hasOAuthCredentials: boolean;
-  mode: 'mocked_sandbox' | 'ready_for_live_api' | 'invalid_url';
+  mode: 'mocked_sandbox' | 'ready_for_live_api' | 'invalid_url' | 'deactivated';
+  enabled: boolean;
   urlValidationError?: string;
   missingRequirements: string[];
+}
+
+/**
+ * Central feature switch for external iManage Cloud integration.
+ * Set IMANAGE_INTEGRATION_ENABLED=true in server env when iManage is ready to go live.
+ * Internal PostgreSQL RLS / app-level Ethical Walls remain 100% active regardless of this switch.
+ */
+export function isIManageIntegrationEnabled(): boolean {
+  const raw = (process.env.IMANAGE_INTEGRATION_ENABLED ?? '').trim().toLowerCase();
+  return raw === 'true' || raw === '1' || raw === 'yes';
 }
 
 function safeIManageIdentifier(raw: string | undefined): string | null {
@@ -274,8 +285,11 @@ export function getIManageConnectorProfile(): IManageConnectorProfile {
     (baseValidation && !baseValidation.ok ? `IMANAGE_BASE_URL: ${baseValidation.error}` : undefined) ??
     (tokenValidation && !tokenValidation.ok ? `IMANAGE_TOKEN_URL: ${tokenValidation.error}` : undefined);
 
+  const enabled = isIManageIntegrationEnabled();
   let mode: IManageConnectorProfile['mode'] = 'mocked_sandbox';
-  if (urlValidationError) {
+  if (!enabled) {
+    mode = 'deactivated';
+  } else if (urlValidationError) {
     mode = 'invalid_url';
   } else if (baseValidation?.ok && hasCustomerId && hasLibraryId && hasOAuthCredentials) {
     mode = 'ready_for_live_api';
@@ -299,6 +313,7 @@ export function getIManageConnectorProfile(): IManageConnectorProfile {
     hasTemplateId,
     hasOAuthCredentials,
     mode,
+    enabled,
     urlValidationError,
     missingRequirements,
   };
@@ -311,11 +326,14 @@ export function enqueueIntegrationJob(
     operation: string;
     requestRef?: string;
     idempotencyKey: string;
+    legacyIdempotencyKeys?: string[];
+    payload?: Record<string, unknown>;
     vendorAvailable: boolean;
     bridgerEnv?: 'test' | 'production';
   }
 ): IntegrationJob {
-  const existing = jobs.find((j) => j.idempotencyKey === params.idempotencyKey && j.status === 'completed');
+  const keySet = new Set([params.idempotencyKey, ...(params.legacyIdempotencyKeys ?? [])]);
+  const existing = jobs.find((j) => keySet.has(j.idempotencyKey) && j.status === 'completed');
   if (existing) {
     return existing;
   }
@@ -335,6 +353,7 @@ export function enqueueIntegrationJob(
     requestRef: params.requestRef,
     status: params.vendorAvailable ? 'completed' : 'held_vendor_unavailable',
     attempts: 1,
+    payload: params.payload,
     lastError: params.vendorAvailable
       ? undefined
       : `Mocked ${params.system} outage active - Fail-Closed Hold applied (never treats missing check as clear).`,
@@ -426,6 +445,7 @@ export function mockBridgerScreening(params: {
 }
 
 export function buildReconciliationReport(requests: IntakeRequest[], jobs: IntegrationJob[]) {
+  const iManageEnabled = isIManageIntegrationEnabled();
   return {
     generatedAtUtc: new Date().toISOString(),
     openMattersCount: requests.filter((r) => r.state === 'Open').length,
@@ -433,11 +453,11 @@ export function buildReconciliationReport(requests: IntakeRequest[], jobs: Integ
     reconciledIManageCount: requests.filter((r) => r.state === 'Open' && Boolean(r.imanageWorkspaceId)).length,
     heldJobsCount: jobs.filter((j) => j.status === 'held_vendor_unavailable' || j.status === 'dead_letter').length,
     discrepancies: requests
-      .filter((r) => r.state === 'Open' && (!r.threeEMatterNumber || !r.imanageWorkspaceId))
+      .filter((r) => r.state === 'Open' && (!r.threeEMatterNumber || (iManageEnabled && !r.imanageWorkspaceId)))
       .map((r) => ({
         referenceNumber: r.referenceNumber,
         missing3E: !r.threeEMatterNumber,
-        missingIManage: !r.imanageWorkspaceId,
+        missingIManage: iManageEnabled ? !r.imanageWorkspaceId : false,
       })),
   };
 }

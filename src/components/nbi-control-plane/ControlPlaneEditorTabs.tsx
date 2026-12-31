@@ -79,7 +79,7 @@ const EXTERNAL_SYSTEMS: Array<[NbiExternalSystem, string]> = [
   ['elite_3e', 'Elite 3E'],
   ['bridger', 'Bridger Insight'],
   ['sharepoint', 'SharePoint (NBI-Arc)'],
-  ['imanage', 'iManage Work'],
+  ['imanage', 'iManage Work (Paused)'],
   ['nexl', 'NEXL CRM'],
 ];
 const ALL_FIELD_TYPES: NbiFieldType[] = [

@@ -13,6 +13,7 @@ import {
   createDraftVersionFromExisting,
   findUnmappedRequiredColumns,
   getNbiControlPlaneSnapshot,
+  getNbiControlPlaneStorageStatus,
   rejectPendingVersion,
   submitVersionForApproval,
   syncExternalSystemColumns,
@@ -145,12 +146,16 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
         };
       });
 
+    const storageStatus = getNbiControlPlaneStorageStatus();
     res.json({
       ok: true,
       canManage: isAdmin,
       showArabicFields: state.complianceSettings?.showArabicFields !== false,
       categories: visibleCategories,
       updatedAt: snap.updatedAt,
+      storageMode: storageStatus.storageMode,
+      migrationFile: storageStatus.migrationFile,
+      storageWarning: storageStatus.warning,
     });
   });
 

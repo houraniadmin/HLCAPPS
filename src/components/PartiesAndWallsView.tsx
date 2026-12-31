@@ -62,7 +62,11 @@ export function PartiesAndWallsView({ data, onRefresh }: PartiesAndWallsViewProp
     setWallTitle('');
     setWallReason('');
     setWallEndDate('');
-    setFeedback('Ethical wall created and enforcement verified in PostgreSQL RLS & iManage.');
+    setFeedback(
+      data.iManageConfig?.mode === 'deactivated'
+        ? 'Ethical wall created and enforced via PostgreSQL RLS (external iManage sync deferred).'
+        : 'Ethical wall created and enforcement verified in PostgreSQL RLS & iManage.'
+    );
     onRefresh();
   }
 
@@ -160,7 +164,13 @@ export function PartiesAndWallsView({ data, onRefresh }: PartiesAndWallsViewProp
                   </div>
                   <span className="text-xs font-mono text-emerald-700 dark:text-emerald-400 flex items-center gap-1 shrink-0">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>{wall.imanageEnforced ? wall.imanageVerificationReceipt : 'Pending Sync'}</span>
+                    <span>
+                      {wall.imanageEnforced
+                        ? wall.imanageVerificationReceipt
+                        : data.iManageConfig?.mode === 'deactivated'
+                          ? 'RLS Enforced (iManage Deferred)'
+                          : 'Pending Sync'}
+                    </span>
                   </span>
                 </div>
 

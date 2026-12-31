@@ -5,6 +5,7 @@ import {
 } from '../../supabase/functions/integration-hub-adapters/index.ts';
 import {
   getIManageConnectorProfile,
+  isIManageIntegrationEnabled,
   validateHttpsConnectorUrl,
   type IManageConnectorProfile,
 } from './integrations.ts';
@@ -212,6 +213,18 @@ export async function probeIManageCloudConnectivity(): Promise<IManageHealthRepo
   const profile = getIManageConnectorProfile();
   const checkedAtUtc = new Date().toISOString();
 
+  if (profile.mode === 'deactivated') {
+    return {
+      ok: true,
+      checkedAtUtc,
+      profile,
+      tokenOk: false,
+      libraryOk: false,
+      libraryStatus: null,
+      error: 'iManage integration is currently deactivated (deferred). Set IMANAGE_INTEGRATION_ENABLED=true when ready to activate.',
+    };
+  }
+
   if (profile.mode === 'invalid_url') {
     return {
       ok: false,
@@ -364,6 +377,21 @@ export async function executeIManageProvisionAdapter(params: {
   existingWorkspaceId?: string;
 }): Promise<AdapterReceipt> {
   const now = new Date().toISOString();
+
+  // Temporary deactivation: bypass external iManage cleanly without blocking workflows.
+  // Internal app/PostgreSQL RLS Ethical Walls remain 100% active.
+  if (!isIManageIntegrationEnabled()) {
+    return {
+      targetSystem: 'iManage',
+      idempotencyKey: params.idempotencyKey,
+      correlationId: params.correlationId,
+      ok: true,
+      deduplicated: true,
+      externalId: params.existingWorkspaceId,
+      detail: 'iManage integration is deactivated (deferred) - skipped cleanly without blocking workflow. Internal RLS Ethical Walls remain enforced.',
+      timestampUtc: now,
+    };
+  }
 
   // Always honor explicit fail-closed outage switch
   if (!params.vendorAvailable) {

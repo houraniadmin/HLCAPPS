@@ -5,6 +5,7 @@ export type PagePermissionKey =
   | 'intake'
   | 'parties_walls'
   | 'compliance'
+  | 'nbi_control_plane'
   | 'lifecycle'
   | 'nexl_bd'
   | 'proposals'
@@ -81,6 +82,11 @@ export const PAGE_PERMISSIONS: ReadonlyArray<PermissionMeta<PagePermissionKey>> 
     key: 'compliance',
     label: 'Compliance & Governance',
     description: 'Governance settings, Form Builder & SLAs, synonyms, risk models, renewals, and MLRO Vault.',
+  },
+  {
+    key: 'nbi_control_plane',
+    label: 'NBI Control Plane',
+    description: '6-tab category registry, rules engine, gates & SLAs, approvals, Integration Column Mapper, and access controls.',
   },
   {
     key: 'lifecycle',
@@ -285,6 +291,7 @@ export function buildDefaultAccessMatrix(): AccessMatrixConfig {
       intake: [...ALL_CONFIG_ROLES],
       parties_walls: [...ALL_CONFIG_ROLES],
       compliance: [...ALL_CONFIG_ROLES],
+      nbi_control_plane: ['it_admin', 'compliance_mlro', 'general_counsel', 'read_only_auditor'],
       lifecycle: [...ALL_CONFIG_ROLES],
       nexl_bd: [
         'management_committee',

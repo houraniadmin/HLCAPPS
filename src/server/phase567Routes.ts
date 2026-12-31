@@ -42,6 +42,7 @@ import {
   runElite3EMatterOpenAdapter,
 } from '../../supabase/functions/integration-hub-adapters/index.ts';
 import { executeIManageProvisionAdapter } from './iManageCloudAdapter.ts';
+import { isIManageIntegrationEnabled } from './integrations.ts';
 import {
   buildNbiSharePointFolderPath,
   buildSharePointFolderWebUrl,
@@ -73,6 +74,11 @@ import {
   saveRequestDb,
   upsertPartyDb,
 } from './db.ts';
+import {
+  buildUnifiedG7IdempotencyKeys,
+  buildUnifiedG7OutboundPayloads,
+  findCompletedG7JobByKeys,
+} from './nbiControlPlaneStore.ts';
 import type { ThreeESyncResponse } from '../../supabase/functions/integration-3e-sync/index.ts';
 import {
   buildThreeEClientAggregate,
@@ -1923,12 +1929,20 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
     const wall = state.ethicalWalls.find((w) => w.requestId === target.id && w.status === 'active');
     const corrId = `corr-g7-${crypto.randomUUID().slice(0, 8)}`;
     const pool = getActiveDbPool();
-
-    const existingImJob = state.integrationJobs.find(
-      (j) => j.idempotencyKey === `idem-im-${target.id}` && j.status === 'completed' && j.receipt?.externalId
+    const g7Keys = buildUnifiedG7IdempotencyKeys(target.id);
+    const clientPartyForPayload = state.parties.find(
+      (p) => p.id === target.parties.find((l) => l.relationship === 'client')?.partyId
     );
+    const mappedPayloads = buildUnifiedG7OutboundPayloads(target, clientPartyForPayload);
+
+    const existingImJob = findCompletedG7JobByKeys(
+      state.integrationJobs,
+      g7Keys.iManage,
+      g7Keys.legacyIManage
+    );
+    const imKey = existingImJob?.idempotencyKey ?? g7Keys.iManage;
     const imReceipt = await executeIManageProvisionAdapter({
-      idempotencyKey: `idem-im-${target.id}`,
+      idempotencyKey: imKey,
       correlationId: corrId,
       referenceNumber: target.referenceNumber,
       matterTitle: target.title,
@@ -1941,33 +1955,71 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       existingWorkspaceId: target.imanageWorkspaceId ?? (existingImJob?.receipt?.externalId ? String(existingImJob.receipt.externalId) : undefined),
     });
 
+    const existingSpJob = findCompletedG7JobByKeys(
+      state.integrationJobs,
+      g7Keys.sharePoint,
+      g7Keys.legacySharePoint
+    );
+    const spKey = existingSpJob?.idempotencyKey ?? g7Keys.sharePoint;
     const spReceipt = await executeSharePointArchiveAdapter({
-      idempotencyKey: `idem-sp-${target.id}`,
+      idempotencyKey: spKey,
       correlationId: corrId,
       referenceNumber: target.referenceNumber,
       archivedArtifacts: ['KYC Pack', 'Approvals', 'Engagement Letter', 'Conflicts Snapshot'],
       vendorAvailable: state.vendorStatus.sharePointAvailable,
     });
 
-    const existing3eJob = state.integrationJobs.find(
-      (j) => j.idempotencyKey === `idem-3e-${target.id}` && j.status === 'completed' && j.receipt?.externalId
+    const existing3eJob = findCompletedG7JobByKeys(
+      state.integrationJobs,
+      g7Keys.elite3e,
+      g7Keys.legacyElite3e
     );
+    const threeEKey = existing3eJob?.idempotencyKey ?? g7Keys.elite3e;
     const threeEReceipt = runElite3EMatterOpenAdapter({
-      idempotencyKey: `idem-3e-${target.id}`,
+      idempotencyKey: threeEKey,
       correlationId: corrId,
       referenceNumber: target.referenceNumber,
-      existingReceipt: existing3eJob
+      existingReceipt: existing3eJob?.receipt?.externalId
         ? {
-            externalId: String(existing3eJob.receipt!.externalId),
-            verificationReceipt: String(existing3eJob.receipt!.verificationReceipt ?? ''),
+            externalId: String(existing3eJob.receipt.externalId),
+            verificationReceipt: String(existing3eJob.receipt.verificationReceipt ?? ''),
           }
         : undefined,
       vendorAvailable: state.vendorStatus.threeEAvailable,
       threeEClientNumber: target.threeEClientNumber,
     });
 
+    const payloadBySystem: Record<string, Record<string, unknown>> = {
+      iManage: {
+        requestId: target.id,
+        referenceNumber: target.referenceNumber,
+        categoryVersionId: mappedPayloads.versionId,
+        versionLabel: mappedPayloads.versionLabel,
+        mapped: mappedPayloads.systems.imanage,
+      },
+      SharePoint: {
+        requestId: target.id,
+        referenceNumber: target.referenceNumber,
+        categoryVersionId: mappedPayloads.versionId,
+        versionLabel: mappedPayloads.versionLabel,
+        mapped: mappedPayloads.systems.sharepoint,
+      },
+      'Elite 3E': {
+        requestId: target.id,
+        referenceNumber: target.referenceNumber,
+        categoryVersionId: mappedPayloads.versionId,
+        versionLabel: mappedPayloads.versionLabel,
+        mapped: mappedPayloads.systems.elite_3e,
+        proposedFieldUpdates: mappedPayloads.proposedFieldUpdates,
+      },
+    };
+
     const upsertJob = async (r: typeof imReceipt, op: string) => {
       const existing = state.integrationJobs.find((j) => j.idempotencyKey === r.idempotencyKey);
+      const jobPayload = payloadBySystem[r.targetSystem] ?? {
+        requestId: target.id,
+        referenceNumber: target.referenceNumber,
+      };
       const job: IntegrationJob = existing
         ? {
             ...existing,
@@ -1975,6 +2027,7 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
             status: r.ok ? 'completed' : 'dead_letter',
             deadLetterReason: r.error,
             lastError: r.error,
+            payload: jobPayload,
             receipt: r.ok ? { ...r } : existing.receipt,
           }
         : {
@@ -1988,7 +2041,7 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
             attempts: 1,
             deadLetterReason: r.error,
             lastError: r.error,
-            payload: { requestId: target.id, referenceNumber: target.referenceNumber },
+            payload: jobPayload,
             receipt: { ...r },
             createdAt: r.timestampUtc,
             mockNote: r.detail,
@@ -1999,13 +2052,15 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       return job;
     };
 
-    const jobs = [
-      await upsertJob(imReceipt, 'ProvisionWorkspaceAndEthicalWall'),
-      await upsertJob(spReceipt, 'ArchiveCompliancePackSitesSelected'),
-      await upsertJob(threeEReceipt, 'CreateOrReuseClientAndMatter3E'),
-    ];
+    const iManageEnabled = isIManageIntegrationEnabled();
+    const jobs: IntegrationJob[] = [];
+    if (iManageEnabled) {
+      jobs.push(await upsertJob(imReceipt, 'ProvisionWorkspaceAndEthicalWall'));
+    }
+    jobs.push(await upsertJob(spReceipt, 'ArchiveCompliancePackSitesSelected'));
+    jobs.push(await upsertJob(threeEReceipt, 'CreateOrReuseClientAndMatter3E'));
 
-    if (imReceipt.ok && imReceipt.externalId) target.imanageWorkspaceId = imReceipt.externalId;
+    if (iManageEnabled && imReceipt.ok && imReceipt.externalId) target.imanageWorkspaceId = imReceipt.externalId;
     if (spReceipt.ok && spReceipt.externalId) target.sharePointFolderUrl = spReceipt.externalId;
     if (threeEReceipt.ok && threeEReceipt.externalId) target.threeEMatterNumber = threeEReceipt.externalId;
     target.updatedAt = new Date().toISOString();
@@ -2014,10 +2069,20 @@ export function registerPhase567Routes(app: Express, ctx: Phase567Context) {
       action: 'G7_INTEGRATION_ORCHESTRATION_RUN',
       objectType: 'IntegrationJob',
       objectId: target.referenceNumber,
-      afterValue: `iManage=${imReceipt.ok} SP=${spReceipt.ok} 3E=${threeEReceipt.ok}${threeEReceipt.deduplicated ? '(dedup)' : ''}`,
+      afterValue: `iManage=${iManageEnabled ? imReceipt.ok : 'deactivated'} SP=${spReceipt.ok} 3E=${threeEReceipt.ok}${threeEReceipt.deduplicated ? '(dedup)' : ''} ver=${mappedPayloads.versionLabel ?? 'legacy'} mappedFields=${mappedPayloads.mappedFieldCount}`,
     });
 
-    res.json({ receipts: [imReceipt, spReceipt, threeEReceipt], jobs, request: sanitizeRequestForRole(user, target) });
+    res.json({
+      receipts: [imReceipt, spReceipt, threeEReceipt],
+      jobs,
+      mappedPayloads,
+      idempotencyKeys: {
+        iManage: imKey,
+        sharePoint: spKey,
+        elite3e: threeEKey,
+      },
+      request: sanitizeRequestForRole(user, target),
+    });
   });
 
   app.post('/api/integrations/jobs/:id/retry', async (req: Request, res: Response) => {

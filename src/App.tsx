@@ -14,6 +14,7 @@ import {
   SlidersHorizontal,
   Sun,
   Users,
+  Workflow,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getUserRoles } from './lib/roles';
@@ -26,6 +27,7 @@ import {
 import { ClientPortalView } from './components/ClientPortalView';
 import { ComplianceGovernanceView } from './components/ComplianceGovernanceView';
 import { DashboardView } from './components/DashboardView';
+import { DynamicFormBuilderModule } from './components/DynamicFormBuilderModule';
 import { HouraniWordmark, M365SignInView } from './components/M365SignInView';
 import { MonitoringAndAuditView } from './components/MonitoringAndAuditView';
 import { NewRequestModal } from './components/NewRequestModal';
@@ -56,6 +58,7 @@ const NAV_META: Record<PagePermissionKey, { Icon: typeof LayoutDashboard; header
   intake: { Icon: LayoutDashboard, headerTitle: 'Intake Queue' },
   parties_walls: { Icon: Building2, headerTitle: 'Parties, Walls & Synonyms' },
   compliance: { Icon: ShieldCheck, headerTitle: 'Governance Settings, Risk Rules & MLRO' },
+  nbi_control_plane: { Icon: Workflow, headerTitle: 'NBI Control Plane' },
   lifecycle: { Icon: Activity, headerTitle: 'Lifecycle, Risk & Tests' },
   nexl_bd: { Icon: Briefcase, headerTitle: 'CRM & BD (NEXL)' },
   proposals: { Icon: Calculator, headerTitle: 'Fee Proposals & Quick Pricing' },
@@ -342,7 +345,7 @@ export default function App() {
           </div>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1">
+        <nav className="flex-1 overflow-y-auto p-3 space-y-1">
           {allowedNavItems.map(([id, label, Icon]) => {
             const active = section === id;
             return (
@@ -559,6 +562,10 @@ export default function App() {
 
           {data && section === 'compliance' && (
             <ComplianceGovernanceView data={data} onRefresh={() => loadBootstrap(activeUserId)} />
+          )}
+
+          {data && section === 'nbi_control_plane' && (
+            <DynamicFormBuilderModule data={data} onRefresh={() => loadBootstrap(activeUserId)} />
           )}
 
           {data && section === 'lifecycle' && (

@@ -67,6 +67,7 @@ import {
   mockThreeEPrefill,
   probeBridgerConnectivity,
   type VendorStatusState,
+  isIManageIntegrationEnabled,
 } from './src/server/integrations.ts';
 import {
   checkBridgerWsdl,
@@ -249,6 +250,8 @@ import { registerProposalRoutes } from './src/server/proposalRoutes.ts';
 import { hydrateNexlStoreFromDb } from './src/server/nexlStore.ts';
 import { getUserRoles } from './src/lib/roles.ts';
 import {
+  buildUnifiedG7IdempotencyKeys,
+  buildUnifiedG7OutboundPayloads,
   canUserRolesInitiateCategory,
   getNbiControlPlaneSnapshot,
   getPublishedVersionForCategoryCode,
@@ -341,9 +344,10 @@ const state = {
     threeEAvailable: true,
     bridgerAvailable: true,
     sharePointAvailable: true,
-    iManageAvailable: true,
+    iManageAvailable: isIManageIntegrationEnabled(),
     entraIdAvailable: true,
     ...getCachedIntegrationSettings().vendorStatus,
+    ...(isIManageIntegrationEnabled() ? {} : { iManageAvailable: false }),
   } as VendorStatusState,
   bridgerEnvironment: (getCachedIntegrationSettings().bridgerEnvironment ??
     detectDefaultBridgerEnv()) as 'test' | 'production',
@@ -2410,10 +2414,13 @@ async function startServer() {
           });
         }
 
-        // Check vendor availability (fail-closed)
-        if (!state.vendorStatus.threeEAvailable || !state.vendorStatus.iManageAvailable) {
+        // Check vendor availability (fail-closed; external iManage skipped while deactivated)
+        const iManageEnabledG7 = isIManageIntegrationEnabled();
+        if (!state.vendorStatus.threeEAvailable || (iManageEnabledG7 && !state.vendorStatus.iManageAvailable)) {
           target.sideState = 'On hold';
-          target.sideStateReason = '3E or iManage integration unavailable — fail-closed hold at G7.';
+          target.sideStateReason = iManageEnabledG7
+            ? '3E or iManage integration unavailable - fail-closed hold at G7.'
+            : 'Elite 3E integration unavailable - fail-closed hold at G7.';
           enqueueIntegrationJob(state.integrationJobs, {
             system: !state.vendorStatus.threeEAvailable ? 'Elite 3E' : 'iManage',
             operation: 'ProvisionMatterAndVerifyWalls',
@@ -2597,9 +2604,9 @@ async function startServer() {
           }
         }
 
-        // Check ethical wall enforcement BEFORE workspace access
+        // Check ethical wall enforcement BEFORE workspace access (internal RLS walls always active)
         const wall = state.ethicalWalls.find((w) => w.requestId === target.id);
-        if (wall && !wall.imanageEnforced) {
+        if (iManageEnabledG7 && wall && !wall.imanageEnforced) {
           wall.imanageEnforced = true;
           wall.enforcementVerifiedAt = new Date().toISOString();
           wall.imanageVerificationReceipt = `IMG-WALL-VERIFIED-${Math.floor(10000 + Math.random() * 90000)}`;
@@ -2607,7 +2614,9 @@ async function startServer() {
 
         target.threeEClientNumber = target.threeEClientNumber ?? `3E-CLI-${Math.floor(10000 + Math.random() * 89999)}`;
         target.threeEMatterNumber = target.threeEMatterNumber ?? `M-2026-${Math.floor(1000 + Math.random() * 8999)}`;
-        target.imanageWorkspaceId = target.imanageWorkspaceId ?? `IMG-WS-${Math.floor(10000 + Math.random() * 89999)}`;
+        if (iManageEnabledG7) {
+          target.imanageWorkspaceId = target.imanageWorkspaceId ?? `IMG-WS-${Math.floor(10000 + Math.random() * 89999)}`;
+        }
         const clientPartyG7 = state.parties.find(
           (p) => p.id === target.parties.find((l) => l.relationship === 'client')?.partyId
         );
@@ -2674,29 +2683,59 @@ async function startServer() {
         target.sideState = undefined;
         target.retentionAnchorDate = new Date().toISOString();
 
+        const g7Keys = buildUnifiedG7IdempotencyKeys(target.id);
+        const mappedPayloads = buildUnifiedG7OutboundPayloads(target, clientPartyG7);
+
         enqueueIntegrationJob(state.integrationJobs, {
           system: 'Elite 3E',
           operation: 'CreateApprovedMatterViaAPI',
           requestRef: target.referenceNumber,
-          idempotencyKey: `idem-3e-open-${target.id}`,
+          idempotencyKey: g7Keys.elite3e,
+          legacyIdempotencyKeys: g7Keys.legacyElite3e,
+          payload: {
+            categoryVersionId: mappedPayloads.versionId,
+            versionLabel: mappedPayloads.versionLabel,
+            mapped: mappedPayloads.systems.elite_3e,
+            proposedFieldUpdates: mappedPayloads.proposedFieldUpdates,
+          },
           vendorAvailable: true,
         });
-        enqueueIntegrationJob(state.integrationJobs, {
-          system: 'iManage',
-          operation: 'ProvisionWorkspaceAndVerifyWall',
-          requestRef: target.referenceNumber,
-          idempotencyKey: `idem-img-open-${target.id}`,
-          vendorAvailable: true,
-        });
+        if (iManageEnabledG7) {
+          enqueueIntegrationJob(state.integrationJobs, {
+            system: 'iManage',
+            operation: 'ProvisionWorkspaceAndVerifyWall',
+            requestRef: target.referenceNumber,
+            idempotencyKey: g7Keys.iManage,
+            legacyIdempotencyKeys: g7Keys.legacyIManage,
+            payload: {
+              categoryVersionId: mappedPayloads.versionId,
+              versionLabel: mappedPayloads.versionLabel,
+              mapped: mappedPayloads.systems.imanage,
+            },
+            vendorAvailable: true,
+          });
+        }
         enqueueIntegrationJob(state.integrationJobs, {
           system: 'SharePoint',
           operation: 'ArchiveEngagementAndKycPack',
           requestRef: target.referenceNumber,
-          idempotencyKey: `idem-sp-open-${target.id}`,
+          idempotencyKey: g7Keys.sharePoint,
+          legacyIdempotencyKeys: g7Keys.legacySharePoint,
+          payload: {
+            categoryVersionId: mappedPayloads.versionId,
+            versionLabel: mappedPayloads.versionLabel,
+            mapped: mappedPayloads.systems.sharepoint,
+          },
           vendorAvailable: state.vendorStatus.sharePointAvailable,
         });
 
-        updateGateStatus(target, 'G7', 'passed', user.name, `3E ${target.threeEMatterNumber} & iManage ${target.imanageWorkspaceId} reconciled.${autoRecheckedNote}`);
+        updateGateStatus(
+          target,
+          'G7',
+          'passed',
+          user.name,
+          `3E ${target.threeEMatterNumber} reconciled; ${iManageEnabledG7 ? `iManage ${target.imanageWorkspaceId}` : 'iManage deferred (internal RLS walls active)'} (${mappedPayloads.mappedFieldCount} mapped fields via ${mappedPayloads.versionLabel ?? 'legacy'}).${autoRecheckedNote}`
+        );
         updateGateStatus(target, 'G8', 'in_progress', 'Compliance', '30-day post-opening & periodic review scheduled');
       } else if (action === 'complete_post_opening_g8') {
         updateGateStatus(target, 'G8', 'passed', user.name, 'All conditions satisfied, wall acknowledgements collected & monitoring active');
@@ -4513,12 +4552,13 @@ async function startServer() {
       excludedUserIds: req.body.excludedUserIds ?? [],
       startDate: nowIso.slice(0, 10),
       endDate: req.body.endDate || undefined,
-      enforcementVerifiedAt: state.vendorStatus.iManageAvailable ? nowIso : undefined,
+      enforcementVerifiedAt: nowIso,
       acknowledgements: [],
-      imanageEnforced: state.vendorStatus.iManageAvailable,
-      imanageVerificationReceipt: state.vendorStatus.iManageAvailable
-        ? `IMG-WALL-VERIFIED-${Math.floor(10000 + Math.random() * 90000)}`
-        : undefined,
+      imanageEnforced: isIManageIntegrationEnabled() && state.vendorStatus.iManageAvailable,
+      imanageVerificationReceipt:
+        isIManageIntegrationEnabled() && state.vendorStatus.iManageAvailable
+          ? `IMG-WALL-VERIFIED-${Math.floor(10000 + Math.random() * 90000)}`
+          : undefined,
       approvedBy: user.name,
     };
     state.ethicalWalls.push(wall);
@@ -4527,7 +4567,7 @@ async function startServer() {
       action: 'ETHICAL_WALL_CREATED',
       objectType: 'EthicalWall',
       objectId: wall.id,
-      afterValue: `${wall.wallType} wall on ${wall.requestId} | iManage Verified: ${wall.imanageEnforced}`,
+      afterValue: `${wall.wallType} wall on ${wall.requestId} | Internal RLS Wall Active | iManage: ${isIManageIntegrationEnabled() ? (wall.imanageEnforced ? 'Verified' : 'Pending') : 'Deactivated (deferred)'}`,
       reason: wall.reason,
     });
     res.status(201).json(wall);

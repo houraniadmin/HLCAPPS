@@ -789,7 +789,9 @@ export function RequestWorkbench({ data, request, onBack, onRefresh, onOpenPorta
               </div>
               <div className="flex justify-between">
                 <dt className="text-slate-500">iManage Workspace</dt>
-                <dd className="font-mono">{request.imanageWorkspaceId ?? 'Pending G7'}</dd>
+                <dd className="font-mono">
+                  {request.imanageWorkspaceId ?? (data.iManageConfig?.mode === 'deactivated' ? 'Deactivated (Deferred)' : 'Pending G7')}
+                </dd>
               </div>
               <div className="flex justify-between">
                 <dt className="text-slate-500">Pinned Form / WF</dt>

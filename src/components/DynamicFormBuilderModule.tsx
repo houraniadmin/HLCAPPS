@@ -81,6 +81,8 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
   const [cpCanManage, setCpCanManage] = useState(false);
   const [cpShowArabic, setCpShowArabic] = useState(true);
   const [cpLoading, setCpLoading] = useState(false);
+  const [cpStorageMode, setCpStorageMode] = useState<'postgres' | 'local_preview' | null>(null);
+  const [cpMigrationFile, setCpMigrationFile] = useState<string>('0031_nbi_control_plane.sql');
 
   const [selectedCatId, setSelectedCatId] = useState<string | null>(null);
   const [detail, setDetail] = useState<CategoryDetailResponse | null>(null);
@@ -107,7 +109,10 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
       setCategories(res.categories);
       setCpCanManage(res.canManage);
       setCpShowArabic(res.showArabicFields);
+      setCpStorageMode(res.storageMode ?? 'local_preview');
+      if (res.migrationFile) setCpMigrationFile(res.migrationFile);
     } catch (err) {
+      setCpStorageMode('local_preview');
       setFeedback({ type: 'error', msg: (err as Error).message });
     } finally {
       setCpLoading(false);
@@ -558,6 +563,14 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
           </button>
         </div>
       </div>
+
+      {cpStorageMode === 'local_preview' && (
+        <div className="p-3 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Database migration <span className="font-mono font-semibold">{cpMigrationFile}</span> pending (note: <span className="font-mono">0030</span> slot is already used by intake encryption &amp; retention) - showing local seeded v1.0 preview for all 8 categories until the migration is applied.
+          </span>
+        </div>
+      )}
 
       {feedback && (
         <div

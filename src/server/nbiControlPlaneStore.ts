@@ -74,6 +74,22 @@ const APPROVER_ROLES = new Set<Role>([
 ]);
 
 let cachedStore: NbiControlPlaneStoreSnapshot | null = null;
+let cachedStorageMode: 'postgres' | 'local_preview' = 'local_preview';
+let cachedStorageError: string | null = null;
+
+export function getNbiControlPlaneStorageStatus(): {
+  storageMode: 'postgres' | 'local_preview';
+  migrationFile: string;
+  migrationSlotNote: string;
+  warning: string | null;
+} {
+  return {
+    storageMode: cachedStorageMode,
+    migrationFile: '0031_nbi_control_plane.sql',
+    migrationSlotNote: '0030 is used by 0030_intake_schema_encryption_retention.sql',
+    warning: cachedStorageError,
+  };
+}
 
 function uid(prefix: string): string {
   return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
@@ -1738,6 +1754,8 @@ export async function hydrateNbiControlPlane(pool: Pool | null): Promise<NbiCont
       const existing = await loadSnapshotFromPg(pool);
       if (existing) {
         cachedStore = existing;
+        cachedStorageMode = 'postgres';
+        cachedStorageError = null;
         saveLocalSnapshot(existing);
         return existing;
       }
@@ -1745,14 +1763,19 @@ export async function hydrateNbiControlPlane(pool: Pool | null): Promise<NbiCont
       await seedSnapshotIntoPg(pool, seeded);
       const reloaded = (await loadSnapshotFromPg(pool)) ?? seeded;
       cachedStore = reloaded;
+      cachedStorageMode = 'postgres';
+      cachedStorageError = null;
       saveLocalSnapshot(reloaded);
       console.info(`[nbiControlPlane] Seeded ${reloaded.categories.length} intake categories & ${reloaded.externalColumns.length} external columns into PostgreSQL.`);
       return reloaded;
     } catch (err) {
+      cachedStorageMode = 'local_preview';
+      cachedStorageError = (err as Error).message;
       console.warn('[nbiControlPlane] PostgreSQL hydration warning:', (err as Error).message);
     }
   }
 
+  cachedStorageMode = 'local_preview';
   if (!isPostgresOnlyMode()) {
     const local = loadLocalSnapshot();
     if (local) {
@@ -2602,3 +2625,145 @@ export function buildCategoryPayloadForRequest(
   }
   return payload;
 }
+
+export interface UnifiedG7IdempotencyKeys {
+  elite3e: string;
+  iManage: string;
+  sharePoint: string;
+  legacyElite3e: string[];
+  legacyIManage: string[];
+  legacySharePoint: string[];
+}
+
+/**
+ * Single canonical G7 idempotency key contract shared across workflow transition
+ * (`server.ts`) and `/api/integrations/g7-orchestrate/:requestId` (`phase567Routes.ts`),
+ * with legacy fallback keys to guarantee pre-existing completed jobs never double-open.
+ */
+export function buildUnifiedG7IdempotencyKeys(requestId: string): UnifiedG7IdempotencyKeys {
+  return {
+    elite3e: `idem-g7-3e-${requestId}`,
+    iManage: `idem-g7-im-${requestId}`,
+    sharePoint: `idem-g7-sp-${requestId}`,
+    legacyElite3e: [`idem-3e-open-${requestId}`, `idem-3e-${requestId}`],
+    legacyIManage: [`idem-img-open-${requestId}`, `idem-im-${requestId}`],
+    legacySharePoint: [`idem-sp-open-${requestId}`, `idem-sp-${requestId}`],
+  };
+}
+
+export function findCompletedG7JobByKeys<T extends { idempotencyKey: string; status: string }>(
+  jobs: T[],
+  canonicalKey: string,
+  legacyKeys: string[]
+): T | undefined {
+  const byCanonical = jobs.find((j) => j.idempotencyKey === canonicalKey && j.status === 'completed');
+  if (byCanonical) return byCanonical;
+  const legacySet = new Set(legacyKeys);
+  return jobs.find((j) => legacySet.has(j.idempotencyKey) && j.status === 'completed');
+}
+
+export interface UnifiedG7OutboundPayloadsResult {
+  versionId: string | null;
+  versionLabel: string | null;
+  workflowVersion: string | null;
+  systems: Record<NbiExternalSystem, Record<string, Record<string, unknown>>>;
+  mappedFieldCount: number;
+  proposedFieldUpdates: Record<string, { currentValue: unknown; proposedValue: unknown; reason?: string }>;
+}
+
+/**
+ * Builds outbound integration payloads for G7 using the request's pinned
+ * `categoryVersionId` (never silently migrating in-flight requests to newer drafts).
+ * Falls back to the published version for `requestType` only when a legacy request
+ * predates Control Plane pinning.
+ */
+export function buildUnifiedG7OutboundPayloads(
+  request: {
+    id: string;
+    referenceNumber: string;
+    title: string;
+    requestType: string;
+    jurisdiction: string;
+    office: string;
+    practice: string;
+    estimatedFeeAed?: number;
+    responsiblePartnerName?: string;
+    scopeSummary?: string;
+    threeEClientNumber?: string;
+    threeEMatterNumber?: string;
+    imanageWorkspaceId?: string;
+    nbiArchiveCode?: string;
+    sharePointFolderPath?: string;
+    categoryVersionId?: string;
+    dynamicFields?: Record<string, unknown>;
+    dynamicValues?: Record<string, unknown>;
+    proposedFieldUpdates?: Record<string, { currentValue: unknown; proposedValue: unknown; reason?: string }>;
+  },
+  clientParty?: {
+    nameEn?: string;
+    nameAr?: string;
+    clientType?: string;
+    country?: string;
+    nbiArchiveCode?: string;
+  } | null
+): UnifiedG7OutboundPayloadsResult {
+  const snap = getNbiControlPlaneSnapshot();
+  const resolvedVer =
+    (request.categoryVersionId
+      ? snap.versions.find((v) => v.id === request.categoryVersionId)
+      : undefined) ?? getPublishedVersionForCategoryCode(request.requestType)?.version;
+
+  const mergedValues: Record<string, unknown> = {
+    request_id: request.id,
+    reference_number: request.referenceNumber,
+    matter_title: request.title,
+    request_type: request.requestType,
+    jurisdiction: request.jurisdiction,
+    office: request.office,
+    practice: request.practice,
+    estimated_fee_aed: request.estimatedFeeAed ?? null,
+    responsible_partner_name: request.responsiblePartnerName ?? null,
+    scope_summary: request.scopeSummary ?? null,
+    three_e_client_number: request.threeEClientNumber ?? null,
+    three_e_matter_number: request.threeEMatterNumber ?? null,
+    imanage_workspace_id: request.imanageWorkspaceId ?? null,
+    nbi_arc_code: request.nbiArchiveCode ?? clientParty?.nbiArchiveCode ?? null,
+    sharepoint_folder_path: request.sharePointFolderPath ?? null,
+    client_name_en: clientParty?.nameEn ?? null,
+    client_name_ar: clientParty?.nameAr ?? null,
+    client_type: clientParty?.clientType ?? null,
+    country: clientParty?.country ?? null,
+    ...(request.dynamicFields ?? {}),
+    ...(request.dynamicValues ?? {}),
+  };
+
+  const targetSystems: NbiExternalSystem[] = ['elite_3e', 'bridger', 'sharepoint', 'imanage', 'nexl'];
+  const systems: Record<NbiExternalSystem, Record<string, Record<string, unknown>>> = {
+    elite_3e: {},
+    bridger: {},
+    sharepoint: {},
+    imanage: {},
+    nexl: {},
+  };
+
+  let mappedFieldCount = 0;
+  if (resolvedVer) {
+    for (const sys of targetSystems) {
+      const built = buildCategoryPayloadForRequest(resolvedVer.id, sys, mergedValues);
+      systems[sys] = built;
+      for (const cols of Object.values(built)) {
+        mappedFieldCount += Object.keys(cols).length;
+      }
+    }
+  }
+
+  return {
+    versionId: resolvedVer?.id ?? null,
+    versionLabel: resolvedVer?.versionLabel ?? null,
+    workflowVersion: resolvedVer?.workflowVersion ?? null,
+    systems,
+    mappedFieldCount,
+    proposedFieldUpdates: request.proposedFieldUpdates ?? {},
+  };
+}
+

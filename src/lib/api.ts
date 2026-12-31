@@ -149,7 +149,8 @@ export interface BootstrapPayload {
     hasScope: boolean;
     hasTemplateId: boolean;
     hasOAuthCredentials: boolean;
-    mode: 'mocked_sandbox' | 'ready_for_live_api' | 'invalid_url';
+    mode: 'mocked_sandbox' | 'ready_for_live_api' | 'invalid_url' | 'deactivated';
+    enabled?: boolean;
     urlValidationError?: string;
     missingRequirements: string[];
   };
