@@ -176,25 +176,25 @@ export function computeReadinessSummary(params: {
     jumpLabel: 'Review in 2. Rules',
   });
 
-  // Compute unmapped required columns live against current draft.mappings too
-  const mapped3ECols = new Set(
+  // Compute unmapped required columns live against current draft.mappings across all external systems
+  const mappedOutboundCols = new Set(
     draft.mappings
-      .filter((m) => m.systemName === 'elite_3e' && m.direction !== 'inbound_prefill')
-      .map((m) => `${m.objectName}.${m.columnName}`.toLowerCase())
+      .filter((m) => m.direction === 'outbound_write' || m.direction === 'bidirectional')
+      .map((m) => `${m.systemName}:${m.objectName}:${m.columnName}`.toLowerCase())
   );
   const stillUnmapped = unmappedRequired.filter(
-    (c) => !mapped3ECols.has(`${c.objectName}.${c.columnName}`.toLowerCase())
+    (c) => !mappedOutboundCols.has(`${c.systemName}:${c.objectName}:${c.columnName}`.toLowerCase())
   );
   checks.push({
     id: 'mappings',
     status: stillUnmapped.length > 0 ? 'warn' : 'pass',
     title:
       stillUnmapped.length > 0
-        ? `${stillUnmapped.length} required Elite 3E column(s) unmapped`
-        : 'Required Elite 3E columns mapped',
+        ? `${stillUnmapped.length} required external column(s) unmapped`
+        : 'All required external columns mapped',
     detail:
       stillUnmapped.length > 0
-        ? stillUnmapped.map((c) => `${c.objectName}.${c.columnName}`).slice(0, 4).join(', ')
+        ? stillUnmapped.map((c) => `${c.systemName}.${c.objectName}.${c.columnName}`).slice(0, 4).join(', ')
         : `${draft.mappings.length} total mapping(s) configured.`,
     jumpTab: stillUnmapped.length > 0 ? 'mappings' : undefined,
     jumpLabel: 'Map in 5. 3E Mapping',

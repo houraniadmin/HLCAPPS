@@ -593,8 +593,8 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
         (c) =>
           !draftCopy.mappings.some(
             (m) =>
-              m.systemName === 'elite_3e' &&
-              m.direction !== 'inbound_prefill' &&
+              (m.direction === 'outbound_write' || m.direction === 'bidirectional') &&
+              m.systemName.toLowerCase() === c.systemName.toLowerCase() &&
               m.objectName.toLowerCase() === c.objectName.toLowerCase() &&
               m.columnName.toLowerCase() === c.columnName.toLowerCase()
           )

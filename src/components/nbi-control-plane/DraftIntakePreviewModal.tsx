@@ -43,12 +43,51 @@ export function DraftIntakePreviewModal({
   const [adminHints, setAdminHints] = useState(true);
   const [activeSectionKey, setActiveSectionKey] = useState<string | null>(null);
 
-  const [sampleValues, setSampleValues] = useState<Record<string, unknown>>({});
+  const [sampleValues, setSampleValues] = useState<Record<string, unknown>>({
+    client_type: 'individual',
+    jurisdiction: 'DIFC',
+    urgency_flag: false,
+    is_urgent: false,
+    handles_escrow_or_client_funds: false,
+  });
   const [evaluation, setEvaluation] = useState<NbiEvaluationResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const sections = useMemo(() => groupVersionFieldsBySection(draft), [draft]);
+
+  function handleClientTypeChange(val: string) {
+    setClientType(val);
+    setSampleValues((prev) => ({ ...prev, client_type: val }));
+  }
+
+  function handleJurisdictionChange(val: string) {
+    setJurisdiction(val);
+    setSampleValues((prev) => ({ ...prev, jurisdiction: val }));
+  }
+
+  function handleUrgentChange(checked: boolean) {
+    setUrgentFlag(checked);
+    setSampleValues((prev) => ({ ...prev, urgency_flag: checked, is_urgent: checked }));
+  }
+
+  function handleEscrowChange(checked: boolean) {
+    setEscrowFlag(checked);
+    setSampleValues((prev) => ({ ...prev, handles_escrow_or_client_funds: checked }));
+  }
+
+  function handleFormValueChange(key: string, val: unknown) {
+    setSampleValues((prev) => {
+      const next = { ...prev, [key]: val };
+      if (key === 'urgency_flag') next.is_urgent = Boolean(val);
+      if (key === 'is_urgent') next.urgency_flag = Boolean(val);
+      return next;
+    });
+    if (key === 'client_type' && typeof val === 'string') setClientType(val);
+    else if (key === 'jurisdiction' && typeof val === 'string') setJurisdiction(val);
+    else if (key === 'urgency_flag' || key === 'is_urgent') setUrgentFlag(Boolean(val));
+    else if (key === 'handles_escrow_or_client_funds') setEscrowFlag(Boolean(val));
+  }
 
   useEffect(() => {
     let active = true;
@@ -63,12 +102,12 @@ export function DraftIntakePreviewModal({
           body: JSON.stringify({
             version: draft,
             form: {
-              ...sampleValues,
               client_type: clientType,
               jurisdiction,
               urgency_flag: urgentFlag,
               is_urgent: urgentFlag,
               handles_escrow_or_client_funds: escrowFlag,
+              ...sampleValues,
               request_type: categoryCode,
             },
             threeE: {
@@ -148,7 +187,7 @@ export function DraftIntakePreviewModal({
               <span className="text-[11px] font-medium text-slate-500">Test Client Type</span>
               <select
                 value={clientType}
-                onChange={(e) => setClientType(e.target.value)}
+                onChange={(e) => handleClientTypeChange(e.target.value)}
                 className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
               >
                 <option value="individual">Individual (Person)</option>
@@ -162,7 +201,7 @@ export function DraftIntakePreviewModal({
               <span className="text-[11px] font-medium text-slate-500">Test Jurisdiction</span>
               <select
                 value={jurisdiction}
-                onChange={(e) => setJurisdiction(e.target.value)}
+                onChange={(e) => handleJurisdictionChange(e.target.value)}
                 className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md"
               >
                 <option value="DIFC">DIFC</option>
@@ -189,11 +228,11 @@ export function DraftIntakePreviewModal({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-700 dark:text-slate-300">
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                <input type="checkbox" checked={urgentFlag} onChange={(e) => setUrgentFlag(e.target.checked)} />
+                <input type="checkbox" checked={urgentFlag} onChange={(e) => handleUrgentChange(e.target.checked)} />
                 <span>Urgent</span>
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                <input type="checkbox" checked={escrowFlag} onChange={(e) => setEscrowFlag(e.target.checked)} />
+                <input type="checkbox" checked={escrowFlag} onChange={(e) => handleEscrowChange(e.target.checked)} />
                 <span>Escrow / Funds</span>
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -309,7 +348,7 @@ export function DraftIntakePreviewModal({
             version={draft}
             fieldDefinitions={fieldDefinitions}
             values={sampleValues}
-            onChangeValue={(key, val) => setSampleValues((prev) => ({ ...prev, [key]: val }))}
+            onChangeValue={handleFormValueChange}
             evaluation={evaluation}
             showArabicFields={showArabic}
             adminHints={adminHints}
@@ -319,9 +358,14 @@ export function DraftIntakePreviewModal({
 
           {evaluation && evaluation.evaluatedRulesLog.length > 0 && (
             <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 text-[11px] space-y-1.5">
-              <div className="font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                <span>Matched Rules Trace</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Matched Rules Trace</span>
+                </div>
+                <div className="font-mono text-[10px] text-slate-500">
+                  client_type={String(sampleValues.client_type ?? clientType)} · jurisdiction={String(sampleValues.jurisdiction ?? jurisdiction)} · riskBand={riskBand}
+                </div>
               </div>
               {evaluation.evaluatedRulesLog.map((t) => (
                 <div key={t.ruleId} className="flex flex-wrap items-center justify-between gap-2">

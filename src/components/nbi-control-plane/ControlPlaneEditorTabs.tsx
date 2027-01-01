@@ -2204,19 +2204,95 @@ export function ControlPlaneEditorTabs({
   }
 
   if (activeTab === 'mappings') {
+    const mappedOutboundSet = new Set(
+      draft.mappings
+        .filter((m) => m.direction === 'outbound_write' || m.direction === 'bidirectional')
+        .map((m) => `${m.systemName}:${m.objectName}:${m.columnName}`.toLowerCase())
+    );
+    const liveUnmappedRequired = unmappedRequired.filter(
+      (c) => !mappedOutboundSet.has(`${c.systemName}:${c.objectName}:${c.columnName}`.toLowerCase())
+    );
+
+    const FALLBACK_FIELD_BY_TARGET: Record<string, string> = {
+      'bridger:entitysearch:entitytype': 'client_type',
+      'elite_3e:clients:office': 'office',
+      'elite_3e:matters:description': 'scope_summary',
+      'elite_3e:organizations:displayname': 'client_name_en',
+      'elite_3e:persons:displayname': 'client_name_en',
+      'imanage:workspace:clientid': 'client_lookup',
+      'imanage:workspace:matterid': 'existing_matter_number',
+    };
+
+    function autoMapRequiredColumns() {
+      const existingFieldKeys = new Set(draft.fields.map((f) => f.fieldKey));
+      const allDefKeys = new Set(fieldDefinitions.map((f) => f.fieldKey));
+      const added: NbiCategoryMapping[] = [];
+      const skipped: string[] = [];
+
+      for (const col of liveUnmappedRequired) {
+        const targetKey = `${col.systemName}:${col.objectName}:${col.columnName}`.toLowerCase();
+        const candidate = col.mappedHint || FALLBACK_FIELD_BY_TARGET[targetKey] || '';
+        const chosenField =
+          candidate && (existingFieldKeys.has(candidate) || allDefKeys.has(candidate))
+            ? candidate
+            : draft.fields[0]?.fieldKey;
+        if (!chosenField) {
+          skipped.push(`${col.systemName}.${col.objectName}.${col.columnName}`);
+          continue;
+        }
+        added.push({
+          id: `cm-auto-${Date.now().toString(36)}-${added.length}`,
+          categoryVersionId: draft.id,
+          fieldKey: chosenField,
+          systemName: col.systemName,
+          objectName: col.objectName,
+          columnName: col.columnName,
+          direction: 'outbound_write',
+          isLocked3eSync: false,
+          allowProposeUpdate: false,
+          isRequiredByTarget: true,
+        });
+      }
+
+      if (added.length > 0) {
+        onDraftChange((prev) => ({ ...prev, mappings: [...prev.mappings, ...added] }));
+        onFeedback({
+          type: 'success',
+          msg: `Auto-mapped ${added.length} mandatory column(s)${skipped.length ? ` (${skipped.length} skipped — map manually)` : ''}. Review below and click Save Draft or Publish.`,
+        });
+      } else {
+        onFeedback({
+          type: 'error',
+          msg: 'No matching intake fields found to auto-map. Add the required fields in Step 1 first or map them manually below.',
+        });
+      }
+    }
+
     return (
       <div className="space-y-4">
-        {unmappedRequired.length > 0 && (
-          <div className="p-3.5 rounded-lg border border-amber-300 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-300 flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-            <div>
-              <div className="font-semibold">
-                {unmappedRequired.length} mandatory external target column(s) are not yet mapped for outbound writes
-              </div>
-              <div className="mt-1 font-mono text-[11px]">
-                {unmappedRequired.map((c) => `${c.systemName}.${c.objectName}.${c.columnName}`).join(', ')}
+        {liveUnmappedRequired.length > 0 && (
+          <div className="p-3.5 rounded-lg border border-amber-300 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-300 flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="font-semibold">
+                  {liveUnmappedRequired.length} mandatory external target column(s) are not yet mapped for outbound writes
+                </div>
+                <div className="mt-1 font-mono text-[11px] break-words">
+                  {liveUnmappedRequired.map((c) => `${c.systemName}.${c.objectName}.${c.columnName}`).join(', ')}
+                </div>
               </div>
             </div>
+            {isEditable && (
+              <button
+                type="button"
+                onClick={autoMapRequiredColumns}
+                className="px-3 py-1.5 text-xs font-medium bg-amber-700 text-white rounded-md hover:bg-amber-800 whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Auto-Map Recommended</span>
+              </button>
+            )}
           </div>
         )}
 
