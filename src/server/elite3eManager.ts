@@ -2704,6 +2704,9 @@ export async function syncFromElite3EODataPreview(params: {
         const raw = pickStr(r, [keyName]);
         if (raw) tkprLookup.set(raw.toLowerCase(), formatted);
       }
+      const rawIsPartner = ['IsPartner', 'is_partner', 'PartnerFlag', 'IsEquityPartner']
+        .map((k) => findPropCaseInsensitive(r, k))
+        .find((v) => v !== undefined && v !== null && v !== '');
       return {
         timekeeperId,
         displayName,
@@ -2711,6 +2714,9 @@ export async function syncFromElite3EODataPreview(params: {
         officeCode: pickRef(r, ['Office', 'OfficeCode', 'OfficeID'], 'DXB-ON'),
         practiceCode: pickRef(r, ['PracticeGroup', 'Department', 'PracticeCode'], 'GENERAL'),
         active: pickBool(r, ['IsActive', 'Active', 'TkprStatus'], true),
+        ...(rawIsPartner !== undefined
+          ? { isPartner: pickBool(r, ['IsPartner', 'is_partner', 'PartnerFlag', 'IsEquityPartner'], false) }
+          : {}),
       } satisfies ThreeETimekeeperRecord;
     })
     .filter((x): x is ThreeETimekeeperRecord => x !== null);

@@ -43,6 +43,40 @@ function isPresent(val: unknown): boolean {
   return true;
 }
 
+const CLIENT_TYPE_ALIASES: Record<string, string> = {
+  individual: 'individual',
+  'individual (person)': 'individual',
+  person: 'individual',
+  private_company: 'private_company',
+  'private company': 'private_company',
+  'private company (organization)': 'private_company',
+  'organization / private company': 'private_company',
+  'organization - private company': 'private_company',
+  listed: 'listed',
+  'listed entity': 'listed',
+  'listed entity (organization)': 'listed',
+  'organization / listed entity': 'listed',
+  'organization - listed entity': 'listed',
+  'public company': 'listed',
+  trust_foundation_layered: 'trust_foundation_layered',
+  'trust / foundation': 'trust_foundation_layered',
+  'trust/foundation': 'trust_foundation_layered',
+  trust: 'trust_foundation_layered',
+  foundation: 'trust_foundation_layered',
+  government: 'government',
+  'government entity': 'government',
+};
+
+function normalizeRuleValue(field: string, raw: unknown): string {
+  const s = String(raw ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (field === 'client_type') {
+    if (CLIENT_TYPE_ALIASES[s]) return CLIENT_TYPE_ALIASES[s];
+    const underscored = s.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    if (CLIENT_TYPE_ALIASES[underscored]) return CLIENT_TYPE_ALIASES[underscored];
+  }
+  return s;
+}
+
 export function evaluateLeafCondition(
   leaf: NbiRuleLeafCondition,
   input: NbiEvaluationInput
@@ -59,32 +93,58 @@ export function evaluateLeafCondition(
 
   switch (leaf.operator) {
     case 'is_true':
-      return actual === true || String(actual).toLowerCase() === 'true' || actual === 1;
+      return actual === true || String(actual).trim().toLowerCase() === 'true' || actual === 1 || String(actual).trim() === '1';
     case 'is_false':
-      return actual === false || String(actual).toLowerCase() === 'false' || actual === 0;
+      return (
+        actual === false ||
+        actual === undefined ||
+        actual === null ||
+        actual === '' ||
+        String(actual).trim().toLowerCase() === 'false' ||
+        actual === 0 ||
+        String(actual).trim() === '0'
+      );
     case 'exists':
       return isPresent(actual);
     case 'not_exists':
       return !isPresent(actual);
     case 'eq':
-      if (actual === undefined || actual === null) return expected === null || expected === undefined;
-      return String(actual).trim().toLowerCase() === String(expected ?? '').trim().toLowerCase();
-    case 'neq':
-      if (actual === undefined || actual === null) return expected !== null && expected !== undefined;
-      return String(actual).trim().toLowerCase() !== String(expected ?? '').trim().toLowerCase();
-    case 'in': {
-      const list = Array.isArray(expected) ? expected.map((v) => String(v).trim().toLowerCase()) : [];
-      if (Array.isArray(actual)) {
-        return actual.some((a) => list.includes(String(a).trim().toLowerCase()));
+      if (actual === undefined || actual === null) {
+        return expected === null || expected === undefined || expected === '';
       }
-      return list.includes(String(actual ?? '').trim().toLowerCase());
+      return normalizeRuleValue(leaf.field, actual) === normalizeRuleValue(leaf.field, expected);
+    case 'neq':
+      if (actual === undefined || actual === null) {
+        return expected !== null && expected !== undefined && expected !== '';
+      }
+      return normalizeRuleValue(leaf.field, actual) !== normalizeRuleValue(leaf.field, expected);
+    case 'in': {
+      const list = Array.isArray(expected)
+        ? expected.map((v) => normalizeRuleValue(leaf.field, v)).filter(Boolean)
+        : typeof expected === 'string'
+          ? expected.split(',').map((v) => normalizeRuleValue(leaf.field, v)).filter(Boolean)
+          : expected !== undefined && expected !== null
+            ? [normalizeRuleValue(leaf.field, expected)].filter(Boolean)
+            : [];
+      if (list.length === 0) return false;
+      if (Array.isArray(actual)) {
+        return actual.some((a) => list.includes(normalizeRuleValue(leaf.field, a)));
+      }
+      return list.includes(normalizeRuleValue(leaf.field, actual));
     }
     case 'not_in': {
-      const list = Array.isArray(expected) ? expected.map((v) => String(v).trim().toLowerCase()) : [];
+      const list = Array.isArray(expected)
+        ? expected.map((v) => normalizeRuleValue(leaf.field, v)).filter(Boolean)
+        : typeof expected === 'string'
+          ? expected.split(',').map((v) => normalizeRuleValue(leaf.field, v)).filter(Boolean)
+          : expected !== undefined && expected !== null
+            ? [normalizeRuleValue(leaf.field, expected)].filter(Boolean)
+            : [];
+      if (list.length === 0) return true;
       if (Array.isArray(actual)) {
-        return !actual.some((a) => list.includes(String(a).trim().toLowerCase()));
+        return !actual.some((a) => list.includes(normalizeRuleValue(leaf.field, a)));
       }
-      return !list.includes(String(actual ?? '').trim().toLowerCase());
+      return !list.includes(normalizeRuleValue(leaf.field, actual));
     }
     case 'contains': {
       const needle = String(expected ?? '').trim().toLowerCase();
@@ -164,15 +224,31 @@ export function evaluateCategoryVersion(
   const hiddenSet = new Set<string>();
   const mandatorySet = new Set<string>();
 
+  const orderedRules = [...version.rules]
+    .filter((r) => r.isActive)
+    .sort((a, b) => a.priority - b.priority);
+
+  // Fields targeted by at least one active SHOW rule (visible: true) are
+  // conditionally visible: hidden by default unless a matching rule shows them.
+  const conditionallyShownFields = new Set<string>();
+  for (const r of orderedRules) {
+    if (r.actions.visible === true && Array.isArray(r.actions.fieldKeys)) {
+      for (const fk of r.actions.fieldKeys) {
+        conditionallyShownFields.add(fk);
+      }
+    }
+  }
+
   for (const fc of version.fields) {
     const def = fieldDefByKey.get(fc.fieldKey);
     const isHiddenByArabicToggle = Boolean(def?.isArabicField && !showArabicFields);
-    if (fc.isVisible && !isHiddenByArabicToggle) {
+    const isDeferredToShowRule = conditionallyShownFields.has(fc.fieldKey);
+    if (fc.isVisible && !isHiddenByArabicToggle && !isDeferredToShowRule) {
       visibleSet.add(fc.fieldKey);
     } else {
       hiddenSet.add(fc.fieldKey);
     }
-    if (fc.isMandatory && !isHiddenByArabicToggle) {
+    if (fc.isMandatory && !isHiddenByArabicToggle && !isDeferredToShowRule) {
       mandatorySet.add(fc.fieldKey);
     }
   }
@@ -217,10 +293,6 @@ export function evaluateCategoryVersion(
     }
   }
 
-  const orderedRules = [...version.rules]
-    .filter((r) => r.isActive)
-    .sort((a, b) => a.priority - b.priority);
-
   for (const rule of orderedRules) {
     const matched = evaluateConditionGroup(rule.conditions, input);
     const traceParts: string[] = [];
@@ -253,7 +325,8 @@ export function evaluateCategoryVersion(
       }
 
       if (a.skipGates && a.skipGates.length > 0) {
-        for (const gid of a.skipGates) {
+        for (const rawGid of a.skipGates) {
+          const gid = String(rawGid).trim().toUpperCase() as GateId;
           const cfg = version.gates.find((g) => g.gateId === gid);
           if (cfg && cfg.isSkippable) {
             gateStateMap.set(gid, {
@@ -266,7 +339,8 @@ export function evaluateCategoryVersion(
       }
 
       if (a.highlightGates && a.highlightGates.length > 0) {
-        for (const gid of a.highlightGates) {
+        for (const rawGid of a.highlightGates) {
+          const gid = String(rawGid).trim().toUpperCase() as GateId;
           gateStateMap.set(gid, {
             status: 'highlighted',
             reason: a.message || `Triggered by rule: ${rule.name}`,

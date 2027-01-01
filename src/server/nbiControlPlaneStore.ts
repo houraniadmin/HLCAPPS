@@ -77,6 +77,26 @@ const APPROVER_ROLES = new Set<Role>([
 let cachedStore: NbiControlPlaneStoreSnapshot | null = null;
 let cachedStorageMode: 'postgres' | 'local_preview' = 'local_preview';
 let cachedStorageError: string | null = null;
+let rehydrateInFlight: Promise<NbiControlPlaneStoreSnapshot> | null = null;
+let lastRehydrateAttemptAt = 0;
+
+export async function ensureNbiControlPlaneHydrated(
+  pool: Pool | null,
+  force = false
+): Promise<NbiControlPlaneStoreSnapshot> {
+  if (pool && (force || cachedStorageMode !== 'postgres')) {
+    const now = Date.now();
+    if (rehydrateInFlight) return rehydrateInFlight;
+    if (force || now - lastRehydrateAttemptAt > 2000) {
+      lastRehydrateAttemptAt = now;
+      rehydrateInFlight = hydrateNbiControlPlane(pool).finally(() => {
+        rehydrateInFlight = null;
+      });
+      return rehydrateInFlight;
+    }
+  }
+  return getNbiControlPlaneSnapshot();
+}
 
 export function getNbiControlPlaneStorageStatus(): {
   storageMode: 'postgres' | 'local_preview';
@@ -485,6 +505,28 @@ export function discoverExternalSystemColumns(): ExternalSystemColumn[] {
     ['Matters', 'MatterRiskBand_CCC', 'string', false, true, 'Calculated AML risk band (Low / Medium / High)'],
     ['Matters', 'Narrative', 'string', false, false, 'Internal matter narrative / notes'],
 
+    // Entities (Base master entity table underlying Persons & Organizations in Elite 3E)
+    ['Entities', 'EntIndex', 'number', false, true, 'Unique Elite 3E master entity index'],
+    ['Entities', 'DisplayName', 'string', false, false, 'Master entity display / legal name', 'client_name_en'],
+    ['Entities', 'EntityType', 'string', false, false, 'Entity archetype / classification (Person / Organization)', 'client_type'],
+    ['Entities', 'ArchetypeCode', 'string', false, true, 'Elite 3E base archetype code (EntityPerson / EntityOrg)'],
+    ['Entities', 'AltName', 'string', false, false, 'Alternate name, trading name, or alias'],
+    ['Entities', 'SortString', 'string', false, false, 'Alphabetical sort string for entity lookup'],
+    ['Entities', 'DefaultSite', 'string', false, false, 'Default primary address / site reference'],
+    ['Entities', 'PrimaryEmail', 'string', false, false, 'Primary contact email address'],
+    ['Entities', 'PrimaryPhone', 'string', false, false, 'Primary contact phone / mobile number'],
+    ['Entities', 'PrimaryCountry', 'string', false, false, 'Primary country / jurisdiction', 'jurisdiction'],
+    ['Entities', 'EntityStatus_CCC', 'string', false, true, 'Entity lifecycle status (Active / Inactive / Hold)'],
+    ['Entities', 'EntityRiskBand_CCC', 'string', false, true, 'AML entity risk band (Low / Medium / High)'],
+    ['Entities', 'IsPEP_CCC', 'boolean', false, false, 'Politically Exposed Person / linked PEP flag'],
+    ['Entities', 'IsSanctioned_CCC', 'boolean', false, true, 'Sanctions match / screening alert flag'],
+    ['Entities', 'ScreeningDate_CCC', 'date', false, true, 'Last Bridger sanctions screening date'],
+    ['Entities', 'KYCStatus_CCC', 'string', false, true, 'Entity KYC / CDD verification status'],
+    ['Entities', 'KYCRenewalDate_CCC', 'date', false, true, 'Next scheduled KYC renewal date'],
+    ['Entities', 'Comment', 'string', false, false, 'Internal compliance or intake notes'],
+    ['Entities', 'LoadSource', 'string', false, true, 'Originating source system (e.g. NBI / 3E)'],
+    ['Entities', 'TimeStamp', 'date', false, true, 'Last modified timestamp in Elite 3E'],
+
     // Persons (Individuals)
     ['Persons', 'EntIndex', 'number', true, true, 'Unique Elite 3E entity index for individual'],
     ['Persons', 'DisplayName', 'string', true, false, 'Individual full legal name', 'client_name_en'],
@@ -597,9 +639,9 @@ export function discoverExternalSystemColumns(): ExternalSystemColumn[] {
     ['sharepoint', 'NBI-Arc', 'ClientNumber', 'string', true, true, '3E client number subfolder', 'client_lookup'],
     ['sharepoint', 'NBI-Arc', 'KYCFolderPath', 'string', true, false, '/{nbi_archive_code}/{client_no}/KYC/{YYYY}/', 'nbi_archive_code'],
     ['sharepoint', 'NBI-Arc', 'DocumentExpiryDate', 'date', false, false, 'Document expiry metadata', 'trade_license_expiry'],
-    ['imanage', 'Workspace', 'WorkspaceName', 'string', true, false, 'Provisioned iManage workspace name (paused)', 'matter_title'],
-    ['imanage', 'Workspace', 'ClientId', 'string', true, false, 'Linked 3E client ID (paused)', 'client_lookup'],
-    ['imanage', 'Workspace', 'MatterId', 'string', true, false, 'Linked 3E matter ID (paused)', 'existing_matter_number'],
+    ['imanage', 'Workspace', 'WorkspaceName', 'string', false, false, 'Provisioned iManage workspace name (paused)', 'matter_title'],
+    ['imanage', 'Workspace', 'ClientId', 'string', false, false, 'Linked 3E client ID (paused)', 'client_lookup'],
+    ['imanage', 'Workspace', 'MatterId', 'string', false, false, 'Linked 3E matter ID (paused)', 'existing_matter_number'],
     ['imanage', 'Workspace', 'EthicalWallGroup', 'string', false, false, 'Deny-list ethical wall security group (paused)', 'adverse_parties'],
     ['nexl', 'Opportunity', 'CompanyName', 'string', false, true, 'Originating NEXL CRM company', 'client_name_en'],
     ['nexl', 'Opportunity', 'RelationshipPartner', 'string', false, true, 'Originating partner in NEXL', 'responsible_partner_id'],
@@ -662,7 +704,7 @@ function makeStandardGates(
     { gateId: 'G4', name: 'Risk Assessment', ownerRole: 'Compliance', defaultHours: 8, highRiskHours: 6, urgentHours: 3, isSkippable: true, exitCondition: 'Score calculated, overrides approved, EDD complete if triggered.' },
     { gateId: 'G5', name: 'Acceptance', ownerRole: 'Partner / GC / Committee', defaultHours: 8, highRiskHours: 8, urgentHours: 2, isSkippable: false, exitCondition: 'Decisions recorded with reasons and structured conditions.' },
     { gateId: 'G6', name: 'Engagement', ownerRole: 'Responsible Partner', defaultHours: 40, highRiskHours: 40, urgentHours: 24, isSkippable: true, exitCondition: 'Engagement letter signed or exception approved; OCG terms recorded.' },
-    { gateId: 'G7', name: 'Opening', ownerRole: 'Finance & IT', defaultHours: 4, highRiskHours: 4, urgentHours: 2, isSkippable: false, exitCondition: 'Ethical walls active, 3E/iManage/SharePoint reconciled idempotently.' },
+    { gateId: 'G7', name: 'Opening', ownerRole: 'Finance & IT', defaultHours: 4, highRiskHours: 4, urgentHours: 2, isSkippable: false, exitCondition: 'Ethical walls active, 3E/SharePoint reconciled idempotently.' },
     { gateId: 'G8', name: 'Post-Opening', ownerRole: 'Compliance', defaultHours: 240, highRiskHours: 160, urgentHours: 72, isSkippable: true, exitCondition: 'Conditions cleared, monitoring scheduled, wall acknowledgements collected.' },
   ];
 
@@ -775,7 +817,7 @@ function buildSeedSnapshot(): NbiControlPlaneStoreSnapshot {
     {
       code: 'new_client',
       name: 'New Client & Matter',
-      description: 'Full onboarding of a brand-new client including conflicts, Bridger sanctions screening, KYC/UBO, risk scoring, and 3E/iManage/SharePoint opening.',
+      description: 'Full onboarding of a brand-new client including conflicts, Bridger sanctions screening, KYC/UBO, risk scoring, and 3E/SharePoint opening.',
       icon: 'user-plus',
       displayOrder: 10,
       fields: [
@@ -1827,7 +1869,7 @@ async function loadSnapshotFromPg(pool: Pool): Promise<NbiControlPlaneStoreSnaps
       defaultHours: Number(r.default_hours),
       highRiskHours: Number(r.high_risk_hours),
       urgentHours: Number(r.urgent_hours),
-      exitCondition: r.exit_condition ?? '',
+      exitCondition: (r.exit_condition ?? '').replace('3E/iManage/SharePoint', '3E/SharePoint'),
       displayOrder: Number(r.display_order),
     });
     gatesByVer.set(r.category_version_id, arr);
@@ -1875,7 +1917,7 @@ async function loadSnapshotFromPg(pool: Pool): Promise<NbiControlPlaneStoreSnaps
     id: r.id,
     code: r.code,
     name: r.name,
-    description: r.description ?? '',
+    description: (r.description ?? '').replace('3E/iManage/SharePoint', '3E/SharePoint'),
     icon: r.icon ?? 'file-text',
     status: r.status,
     displayOrder: Number(r.display_order),
@@ -1924,7 +1966,7 @@ async function loadSnapshotFromPg(pool: Pool): Promise<NbiControlPlaneStoreSnaps
     objectName: r.object_name,
     columnName: r.column_name,
     dataType: r.data_type ?? 'string',
-    isMandatory: Boolean(r.is_mandatory),
+    isMandatory: String(r.system_name).toLowerCase().trim() === 'imanage' ? false : Boolean(r.is_mandatory),
     isReadOnly: Boolean(r.is_read_only),
     description: r.description ?? '',
     mappedHint: r.mapped_hint ?? undefined,
@@ -2003,12 +2045,34 @@ export function getNbiControlPlaneSnapshot(): NbiControlPlaneStoreSnapshot {
   if (!cachedStore) {
     cachedStore = loadLocalSnapshot() ?? buildSeedSnapshot();
   }
+  for (const c of cachedStore.categories) {
+    if (c.description && c.description.includes('3E/iManage/SharePoint')) {
+      c.description = c.description.replace('3E/iManage/SharePoint', '3E/SharePoint');
+    }
+  }
   for (const v of cachedStore.versions) {
     for (const g of v.gates) {
       if (g.gateId === 'G1' || g.gateId === 'G2' || g.gateId === 'G3') {
         g.ownerRole = normalizeComplianceOwnerRole(g.ownerRole);
       }
+      if (g.gateId === 'G7' && g.exitCondition.includes('3E/iManage/SharePoint')) {
+        g.exitCondition = g.exitCondition.replace('3E/iManage/SharePoint', '3E/SharePoint');
+      }
     }
+  }
+  for (const c of cachedStore.externalColumns) {
+    if (String(c.systemName).toLowerCase().trim() === 'imanage') {
+      c.isMandatory = false;
+    }
+  }
+  const hasEntitiesObject = cachedStore.externalColumns.some(
+    (c) => c.systemName === 'elite_3e' && c.objectName === 'Entities'
+  );
+  if (!hasEntitiesObject) {
+    const discoveredEntities = discoverExternalSystemColumns().filter(
+      (c) => c.systemName === 'elite_3e' && c.objectName === 'Entities'
+    );
+    cachedStore.externalColumns.push(...discoveredEntities);
   }
   return cachedStore;
 }
@@ -2291,6 +2355,9 @@ export async function createDraftVersionFromExisting(
     actor: { id: string; name: string; role: Role; practice?: string };
   }
 ): Promise<NbiCategoryVersion> {
+  if (pool && cachedStorageMode !== 'postgres') {
+    await ensureNbiControlPlaneHydrated(pool, true);
+  }
   const snap = getNbiControlPlaneSnapshot();
   const cat = snap.categories.find((c) => c.id === params.categoryId || c.code === params.categoryId);
   if (!cat) throw new Error('Category not found.');
@@ -2306,15 +2373,16 @@ export async function createDraftVersionFromExisting(
     catVersions.find((v) => v.id === cat.activeVersionId) ??
     catVersions.sort((a, b) => b.versionNumber - a.versionNumber)[0];
 
-  const nextNum = Math.max(0, ...catVersions.map((v) => v.versionNumber)) + 1;
+  const cachedMax = Math.max(0, ...catVersions.map((v) => v.versionNumber));
+  let nextNum = cachedMax + 1;
   const now = new Date().toISOString();
-  const verId = `cver-${cat.code}-v${nextNum}-${crypto.randomUUID().slice(0, 4)}`;
+  let verId = `cver-${cat.code}-v${nextNum}-${crypto.randomUUID().slice(0, 4)}`;
 
-  const cloned: NbiCategoryVersion = {
-    id: verId,
+  const buildCloned = (vNum: number, id: string): NbiCategoryVersion => ({
+    id,
     categoryId: cat.id,
-    versionNumber: nextNum,
-    versionLabel: `v${nextNum}.0`,
+    versionNumber: vNum,
+    versionLabel: `v${vNum}.0`,
     workflowVersion: 'wf-v2.2',
     status: 'draft',
     notes: (params.notes ?? `Draft cloned from ${source?.versionLabel ?? 'blank'}`).trim(),
@@ -2322,34 +2390,62 @@ export async function createDraftVersionFromExisting(
     draftedByName: params.actor.name,
     createdAt: now,
     updatedAt: now,
-    fields: (source?.fields ?? []).map((f) => ({ ...f, id: uid('cf'), categoryVersionId: verId })),
-    rules: (source?.rules ?? []).map((r) => ({ ...r, id: uid('cr'), categoryVersionId: verId })),
+    fields: (source?.fields ?? []).map((f) => ({ ...f, id: uid('cf'), categoryVersionId: id })),
+    rules: (source?.rules ?? []).map((r) => ({ ...r, id: uid('cr'), categoryVersionId: id })),
     gates: source?.gates.length
-      ? source.gates.map((g) => ({ ...g, id: uid('cg'), categoryVersionId: verId }))
-      : makeStandardGates(verId),
-    approvals: (source?.approvals ?? []).map((a) => ({ ...a, id: uid('ca'), categoryVersionId: verId })),
-    mappings: (source?.mappings ?? []).map((m) => ({ ...m, id: uid('cm'), categoryVersionId: verId })),
-  };
+      ? source.gates.map((g) => ({ ...g, id: uid('cg'), categoryVersionId: id }))
+      : makeStandardGates(id),
+    approvals: (source?.approvals ?? []).map((a) => ({ ...a, id: uid('ca'), categoryVersionId: id })),
+    mappings: (source?.mappings ?? []).map((m) => ({ ...m, id: uid('cm'), categoryVersionId: id })),
+  });
+
+  let cloned = buildCloned(nextNum, verId);
 
   if (pool) {
     const client = await pool.connect();
+    let pgExistingDraftId: string | null = null;
     try {
       await client.query('BEGIN');
       await applySessionActorGucs(client, params.actor);
-      await client.query(
-        `INSERT INTO public.nbi_category_versions (
-           id, category_id, version_number, version_label, workflow_version, status, notes,
-           drafted_by, drafted_by_name, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11::timestamptz)`,
-        [cloned.id, cloned.categoryId, cloned.versionNumber, cloned.versionLabel, cloned.workflowVersion, cloned.status, cloned.notes, cloned.draftedBy, cloned.draftedByName, now, now]
+      const pgVersRes = await client.query<{ id: string; version_number: number; status: string }>(
+        `SELECT id, version_number, status
+           FROM public.nbi_category_versions
+          WHERE category_id = $1
+          ORDER BY version_number DESC`,
+        [cat.id]
       );
-      await upsertVersionChildrenPg(client, cloned);
-      await client.query('COMMIT');
+      const pgDraft = pgVersRes.rows.find((r) => r.status === 'draft' || r.status === 'pending_approval');
+      if (pgDraft) {
+        pgExistingDraftId = pgDraft.id;
+        await client.query('ROLLBACK');
+      } else {
+        const pgMax = Number(pgVersRes.rows[0]?.version_number ?? 0);
+        if (pgMax >= nextNum) {
+          nextNum = Math.max(cachedMax, pgMax) + 1;
+          verId = `cver-${cat.code}-v${nextNum}-${crypto.randomUUID().slice(0, 4)}`;
+          cloned = buildCloned(nextNum, verId);
+        }
+        await client.query(
+          `INSERT INTO public.nbi_category_versions (
+             id, category_id, version_number, version_label, workflow_version, status, notes,
+             drafted_by, drafted_by_name, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11::timestamptz)`,
+          [cloned.id, cloned.categoryId, cloned.versionNumber, cloned.versionLabel, cloned.workflowVersion, cloned.status, cloned.notes, cloned.draftedBy, cloned.draftedByName, now, now]
+        );
+        await upsertVersionChildrenPg(client, cloned);
+        await client.query('COMMIT');
+      }
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
+    }
+    if (pgExistingDraftId) {
+      const refreshed = await hydrateNbiControlPlane(pool);
+      const found = refreshed.versions.find((v) => v.id === pgExistingDraftId);
+      if (found) return found;
+      throw new Error('An active draft already exists in PostgreSQL. Please refresh the page.');
     }
   } else if (isPostgresOnlyMode()) {
     throw new Error('PostgreSQL is required to create a draft version.');
@@ -2649,6 +2745,106 @@ export async function rejectPendingVersion(
   ver.updatedAt = now;
   commitCache(snap);
   return ver;
+}
+
+export async function rollbackToRetiredVersion(
+  pool: Pool | null,
+  params: {
+    sourceVersionId: string;
+    reason: string;
+    actor: { id: string; name: string; role: Role; practice?: string };
+  }
+): Promise<{
+  category: NbiIntakeCategory;
+  version: NbiCategoryVersion;
+  sourceVersionLabel: string;
+  previousActiveVersionLabel: string | null;
+  mode: 'published' | 'pending_approval';
+}> {
+  if (pool && cachedStorageMode !== 'postgres') {
+    await ensureNbiControlPlaneHydrated(pool, true);
+  }
+  const cleanReason = params.reason.trim();
+  if (cleanReason.length < 5) {
+    const err = new Error('A clear rollback audit reason (minimum 5 characters) is required.');
+    (err as Error & { statusCode?: number }).statusCode = 400;
+    throw err;
+  }
+
+  const snap = getNbiControlPlaneSnapshot();
+  const source = snap.versions.find((v) => v.id === params.sourceVersionId);
+  if (!source) {
+    const err = new Error('Source category version not found.');
+    (err as Error & { statusCode?: number }).statusCode = 404;
+    throw err;
+  }
+  if (source.status !== 'retired' || (source.rejectionReason ?? '').startsWith('[DELETED_DRAFT]')) {
+    const err = new Error(
+      `Only previously published (retired) versions can be restored via rollback (current status: ${source.status}).`
+    );
+    (err as Error & { statusCode?: number }).statusCode = 400;
+    throw err;
+  }
+
+  const cat = snap.categories.find((c) => c.id === source.categoryId);
+  if (!cat) {
+    const err = new Error('Parent category not found.');
+    (err as Error & { statusCode?: number }).statusCode = 404;
+    throw err;
+  }
+
+  const existingStaged = snap.versions.find(
+    (v) =>
+      v.categoryId === cat.id &&
+      (v.status === 'draft' || v.status === 'pending_approval')
+  );
+  if (existingStaged) {
+    const err = new Error(
+      `Cannot rollback while ${existingStaged.versionLabel} is in "${existingStaged.status}" status. Publish, return, or delete it first.`
+    );
+    (err as Error & { statusCode?: number }).statusCode = 409;
+    throw err;
+  }
+
+  const prevActive = snap.versions.find((v) => v.id === cat.activeVersionId) ?? null;
+  const previousActiveVersionLabel = prevActive?.versionLabel ?? null;
+
+  const newDraft = await createDraftVersionFromExisting(pool, {
+    categoryId: cat.id,
+    sourceVersionId: source.id,
+    notes: `Rollback to ${source.versionLabel}: ${cleanReason}`,
+    actor: params.actor,
+  });
+
+  await submitVersionForApproval(pool, {
+    versionId: newDraft.id,
+    actor: params.actor,
+  });
+
+  if (isMakerCheckerRequired()) {
+    const latestSnap = getNbiControlPlaneSnapshot();
+    const updatedCat = latestSnap.categories.find((c) => c.id === cat.id) ?? cat;
+    const submittedVer = latestSnap.versions.find((v) => v.id === newDraft.id) ?? newDraft;
+    return {
+      category: updatedCat,
+      version: submittedVer,
+      sourceVersionLabel: source.versionLabel,
+      previousActiveVersionLabel,
+      mode: 'pending_approval',
+    };
+  }
+
+  const published = await approveAndPublishVersion(pool, {
+    versionId: newDraft.id,
+    actor: params.actor,
+  });
+  return {
+    category: published.category,
+    version: published.version,
+    sourceVersionLabel: source.versionLabel,
+    previousActiveVersionLabel,
+    mode: 'published',
+  };
 }
 
 export async function deleteDraftVersion(
@@ -3148,6 +3344,7 @@ export function findUnmappedRequiredColumns(versionId: string): ExternalSystemCo
   const activeSystems = new Set<NbiExternalSystem>(ver.mappings.map((m) => m.systemName));
   return snap.externalColumns.filter(
     (c) =>
+      String(c.systemName).toLowerCase().trim() !== 'imanage' &&
       c.isMandatory &&
       !c.isReadOnly &&
       activeSystems.has(c.systemName) &&

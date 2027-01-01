@@ -243,6 +243,10 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
     version: NbiCategoryVersion;
     fieldDefinitions: NbiFieldDefinition[];
   } | null>(null);
+  const [livePickers, setLivePickers] = useState<{
+    partners: Array<{ id: string; name: string }>;
+    timekeepers: Array<{ id: string; name: string }>;
+  } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -262,6 +266,21 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
       .catch((err: Error) => {
         if (!active) return;
         setLauncherError(err.message);
+      });
+    apiRequest<{
+      ok: boolean;
+      partners: Array<{ id: string; name: string }>;
+      timekeepers: Array<{ id: string; name: string }>;
+    }>('/api/nbi-control-plane/live-pickers', data.activeUser.id)
+      .then((res) => {
+        if (!active || !res?.ok) return;
+        setLivePickers({
+          partners: Array.isArray(res.partners) ? res.partners : [],
+          timekeepers: Array.isArray(res.timekeepers) ? res.timekeepers : [],
+        });
+      })
+      .catch(() => {
+        // Fallback to locally loaded partners / 3E catalog snapshot
       });
     return () => {
       active = false;
@@ -1893,7 +1912,16 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                     activeSectionKey={activeStep3Section}
                     skipFieldKeys={coreIntakeSkipKeys}
                     catalogContext={{
-                      partners: partners.map((p) => ({ id: p.id, name: p.name })),
+                      partners:
+                        livePickers?.partners && livePickers.partners.length > 0
+                          ? livePickers.partners
+                          : partners.map((p) => ({ id: p.id, name: p.name })),
+                      timekeepers:
+                        livePickers?.timekeepers && livePickers.timekeepers.length > 0
+                          ? livePickers.timekeepers
+                          : (data.threeECatalog?.timekeepers ?? [])
+                              .filter((t) => t.active !== false && Boolean(t.displayName))
+                              .map((t) => ({ id: t.timekeeperId || t.displayName, name: t.displayName })),
                       offices: (data.threeECatalog?.offices ?? []).map((o) => ({
                         code: o.officeCode || o.officeName,
                         name: o.officeName || o.officeCode,

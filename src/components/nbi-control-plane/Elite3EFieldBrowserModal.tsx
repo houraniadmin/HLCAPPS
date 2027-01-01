@@ -50,9 +50,11 @@ function humanizeColumnName(colName: string): string {
 
 function suggestFieldKey(col: ExternalSystemColumn): string {
   const prefix =
-    col.objectName === 'Persons'
-      ? 'person'
-      : col.objectName === 'Organizations'
+    col.objectName === 'Entities'
+      ? 'entity'
+      : col.objectName === 'Persons'
+        ? 'person'
+        : col.objectName === 'Organizations'
         ? 'org'
         : col.objectName === 'Matters'
           ? 'matter'
@@ -151,6 +153,7 @@ export function Elite3EFieldBrowserModal({
   const filteredCols = useMemo(() => {
     const q = search.trim().toLowerCase();
     return threeECols.filter((c) => {
+      if (c.columnName.toLowerCase().includes('arabic')) return false;
       if (objectFilter !== 'ALL' && c.objectName !== objectFilter) return false;
       const isLive = c.description.toLowerCase().startsWith('live synced');
       if (liveOnly && !isLive) return false;
@@ -235,7 +238,7 @@ export function Elite3EFieldBrowserModal({
 
       const savedByKey = new Map(res.fields.map((f) => [f.fieldKey, f]));
       const sectionTitle = targetSection.trim() || 'Client Identity';
-      const sectionKey = sectionTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+      const sectionKey = sectionTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'general';
       const nowToken = Date.now().toString(36);
 
       const newCategoryFields: NbiCategoryFieldConfig[] = [];
@@ -308,7 +311,7 @@ export function Elite3EFieldBrowserModal({
               <span>Elite 3E Field Catalog</span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Select fields across Clients, Matters, Persons, Organizations, Sites, Financials, Timekeepers, Offices, and Practice Groups to add and auto-map into your draft.
+              Select fields across Entities, Clients, Matters, Persons, Organizations, Sites, Financials, Timekeepers, Offices, and Practice Groups to add and auto-map into your draft.
             </p>
           </div>
           <div className="flex items-center gap-2">

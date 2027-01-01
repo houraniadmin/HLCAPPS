@@ -57,6 +57,7 @@ export interface ThreeETimekeeperRecord {
   officeCode: string;
   practiceCode: string;
   active: boolean;
+  isPartner?: boolean;
 }
 
 export interface ThreeEOfficeRecord {

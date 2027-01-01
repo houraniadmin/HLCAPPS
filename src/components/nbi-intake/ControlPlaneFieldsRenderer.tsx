@@ -14,6 +14,7 @@ import {
 
 export interface ControlPlaneCatalogContext {
   partners?: Array<{ id: string; name: string }>;
+  timekeepers?: Array<{ id: string; name: string }>;
   offices?: Array<{ code: string; name: string }>;
   practices?: Array<{ code: string; name: string }>;
 }
@@ -41,26 +42,44 @@ export interface RenderedSectionGroup {
   fields: NbiCategoryFieldConfig[];
 }
 
+export function normalizeSectionTitleKey(title: string): string {
+  return (title || 'General Details').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function resolveSectionKeyForTitle(
+  existingFields: Array<{ sectionKey: string; sectionTitle: string }>,
+  sectionTitle: string
+): string {
+  const norm = normalizeSectionTitleKey(sectionTitle);
+  const existing = existingFields.find(
+    (f) => f.sectionTitle && normalizeSectionTitleKey(f.sectionTitle) === norm && f.sectionKey
+  );
+  if (existing) return existing.sectionKey;
+  return norm.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'general';
+}
+
 export function groupVersionFieldsBySection(
   version: NbiCategoryVersion
 ): RenderedSectionGroup[] {
   const ordered = [...version.fields].sort((a, b) => a.displayOrder - b.displayOrder);
-  const bySection = new Map<string, RenderedSectionGroup>();
+  const byTitle = new Map<string, RenderedSectionGroup>();
   for (const fc of ordered) {
-    const key = fc.sectionKey || fc.sectionTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'general';
-    const existing = bySection.get(key);
+    const title = (fc.sectionTitle || 'General Details').trim() || 'General Details';
+    const titleKey = normalizeSectionTitleKey(title);
+    const fallbackKey = fc.sectionKey || titleKey.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'general';
+    const existing = byTitle.get(titleKey);
     if (existing) {
       existing.fields.push(fc);
     } else {
-      bySection.set(key, {
-        sectionKey: key,
-        sectionTitle: fc.sectionTitle || 'General Details',
+      byTitle.set(titleKey, {
+        sectionKey: fallbackKey,
+        sectionTitle: title,
         order: fc.displayOrder,
         fields: [fc],
       });
     }
   }
-  return Array.from(bySection.values()).sort((a, b) => a.order - b.order);
+  return Array.from(byTitle.values()).sort((a, b) => a.order - b.order);
 }
 
 export function computeMissingMandatoryControlPlaneFields(params: {
@@ -280,6 +299,24 @@ export function ControlPlaneFieldsRenderer({
       );
     }
 
+    if (fieldType === 'timekeeper_picker' && catalogContext?.timekeepers?.length) {
+      return (
+        <select
+          disabled={disabled}
+          value={strVal}
+          onChange={(e) => onChangeValue(fc.fieldKey, e.target.value)}
+          className={baseCls}
+        >
+          <option value="">Select timekeeper...</option>
+          {catalogContext.timekeepers.map((tk) => (
+            <option key={tk.id} value={tk.id}>
+              {tk.name}
+            </option>
+          ))}
+        </select>
+      );
+    }
+
     if (fieldType === 'office_picker' && catalogContext?.offices?.length) {
       return (
         <select
@@ -380,7 +417,7 @@ export function ControlPlaneFieldsRenderer({
         const isMandatory = mandatorySet ? mandatorySet.has(fc.fieldKey) : fc.isMandatory;
         return { fc, def, hiddenByArabic, isVisible, isMandatory };
       })
-      .filter((item) => (adminHints ? true : item.isVisible && !item.hiddenByArabic));
+      .filter((item) => !item.hiddenByArabic && (adminHints ? true : item.isVisible));
 
     if (items.length === 0) return null;
     anyRendered = true;

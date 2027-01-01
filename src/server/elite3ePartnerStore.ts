@@ -453,12 +453,34 @@ const PARTNER_TITLE_FIELD_KEYS = new Set([
 ]);
 
 /**
- * Returns true only when an Elite 3E timekeeper/partner record carries a title or
- * category indicating Partner (excluding support roles such as "Assistant to Partner").
+ * Reads explicit Elite 3E Timekeepers.IsPartner indicator from rawJson (case-insensitive).
+ * Returns null when no explicit flag is present on the record.
+ */
+export function isTimekeeperPartnerFlag(raw?: Record<string, unknown> | null): boolean | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const flagKeys = new Set(['ispartner', 'is_partner', 'partnerflag', 'isequitypartner']);
+  for (const [k, v] of Object.entries(raw)) {
+    if (!flagKeys.has(k.toLowerCase())) continue;
+    if (v === undefined || v === null || v === '') continue;
+    if (typeof v === 'boolean') return v;
+    if (typeof v === 'number') return v !== 0;
+    const s = String(v).trim().toLowerCase();
+    if (s === 'true' || s === '1' || s === 'yes' || s === 'y') return true;
+    if (s === 'false' || s === '0' || s === 'no' || s === 'n') return false;
+  }
+  return null;
+}
+
+/**
+ * Returns true only when an Elite 3E timekeeper/partner record has IsPartner=true
+ * or (when no explicit boolean flag exists) carries a title/category indicating Partner
+ * (excluding support roles such as "Assistant to Partner").
  */
 export function isPartnerTitleOrCategory(
   partner: Pick<Elite3EPartnerRecord, 'title' | 'rawJson'>
 ): boolean {
+  const explicitFlag = isTimekeeperPartnerFlag(partner.rawJson);
+  if (explicitFlag !== null) return explicitFlag;
   const candidates: string[] = [];
   if (typeof partner.title === 'string' && partner.title.trim()) {
     candidates.push(partner.title.trim());

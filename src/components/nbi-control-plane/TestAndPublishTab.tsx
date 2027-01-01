@@ -55,7 +55,6 @@ const EXTERNAL_SYSTEMS: Array<[NbiExternalSystem, string]> = [
   ['elite_3e', 'Elite 3E'],
   ['bridger', 'Bridger Insight'],
   ['sharepoint', 'SharePoint (NBI-Arc)'],
-  ['imanage', 'iManage Work (Paused)'],
   ['nexl', 'NEXL CRM'],
 ];
 
@@ -183,8 +182,11 @@ export function computeReadinessSummary(params: {
       .map((m) => `${m.systemName}:${m.objectName}:${m.columnName}`.toLowerCase())
   );
   const stillUnmapped = unmappedRequired.filter(
-    (c) => !mappedOutboundCols.has(`${c.systemName}:${c.objectName}:${c.columnName}`.toLowerCase())
+    (c) =>
+      c.systemName !== 'imanage' &&
+      !mappedOutboundCols.has(`${c.systemName}:${c.objectName}:${c.columnName}`.toLowerCase())
   );
+  const inScopeMappingCount = draft.mappings.filter((m) => m.systemName !== 'imanage').length;
   checks.push({
     id: 'mappings',
     status: stillUnmapped.length > 0 ? 'warn' : 'pass',
@@ -195,7 +197,7 @@ export function computeReadinessSummary(params: {
     detail:
       stillUnmapped.length > 0
         ? stillUnmapped.map((c) => `${c.systemName}.${c.objectName}.${c.columnName}`).slice(0, 4).join(', ')
-        : `${draft.mappings.length} total mapping(s) configured.`,
+        : `${inScopeMappingCount} total mapping(s) configured.`,
     jumpTab: stillUnmapped.length > 0 ? 'mappings' : undefined,
     jumpLabel: 'Map in 5. 3E Mapping',
   });

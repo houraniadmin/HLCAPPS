@@ -20,6 +20,7 @@ export type NbiFieldType =
   | 'file'
   | 'party_picker'
   | 'partner_picker'
+  | 'timekeeper_picker'
   | 'office_picker'
   | 'practice_picker'
   | 'client_picker'

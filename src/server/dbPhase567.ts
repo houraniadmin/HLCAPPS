@@ -519,6 +519,78 @@ export async function runPhase567Migration(p: Pool) {
     console.warn('Migration 0031 warning (continuing with core DB):', (err as Error).message);
   }
 
+  // Idempotently apply 0032_nbi_single_admin_publish.sql when Maker-Checker is toggled off
+  if (process.env.NBI_REQUIRE_MAKER_CHECKER !== 'true') {
+    try {
+      const m32Check = await p.query<{ has_mc: boolean; has_pa: boolean }>(`
+        SELECT
+          EXISTS (
+            SELECT 1
+              FROM pg_constraint con
+              JOIN pg_class rel ON rel.oid = con.conrelid
+              JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+             WHERE nsp.nspname = 'public'
+               AND rel.relname = 'nbi_category_versions'
+               AND con.conname = 'chk_nbi_ver_maker_checker'
+          ) AS has_mc,
+          EXISTS (
+            SELECT 1
+              FROM pg_constraint con
+              JOIN pg_class rel ON rel.oid = con.conrelid
+              JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+             WHERE nsp.nspname = 'public'
+               AND rel.relname = 'nbi_category_versions'
+               AND con.conname = 'chk_nbi_ver_publish_actors'
+          ) AS has_pa
+      `);
+      if (m32Check.rows[0]?.has_mc) {
+        const mig32Path = path.resolve(
+          process.cwd(),
+          'supabase/migrations/0032_nbi_single_admin_publish.sql'
+        );
+        if (!m32Check.rows[0]?.has_pa && fs.existsSync(mig32Path)) {
+          await p.query(fs.readFileSync(mig32Path, 'utf8'));
+          console.info('[DB] Applied 0032_nbi_single_admin_publish.sql (single-admin publish enabled; Maker-Checker off).');
+        } else {
+          await p.query(
+            'ALTER TABLE public.nbi_category_versions DROP CONSTRAINT IF EXISTS chk_nbi_ver_maker_checker;'
+          );
+          console.info('[DB] Dropped legacy chk_nbi_ver_maker_checker constraint (Maker-Checker off).');
+        }
+      }
+    } catch (err) {
+      console.warn('Migration 0032 warning (continuing with core DB):', (err as Error).message);
+    }
+  }
+
+  // Idempotently apply 0035_nbi_timekeeper_picker.sql (adds timekeeper_picker field type)
+  try {
+    const m35Check = await p.query<{ ok: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1
+          FROM pg_constraint con
+          JOIN pg_class rel ON rel.oid = con.conrelid
+          JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+         WHERE nsp.nspname = 'public'
+           AND rel.relname = 'nbi_field_definitions'
+           AND con.contype = 'c'
+           AND pg_get_constraintdef(con.oid) ILIKE '%timekeeper_picker%'
+      ) AS ok
+    `);
+    if (!m35Check.rows[0]?.ok) {
+      const mig35Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0035_nbi_timekeeper_picker.sql'
+      );
+      if (fs.existsSync(mig35Path)) {
+        await p.query(fs.readFileSync(mig35Path, 'utf8'));
+        console.info('[DB] Applied 0035_nbi_timekeeper_picker.sql (added timekeeper_picker field type).');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0035 warning (continuing with core DB):', (err as Error).message);
+  }
+
   // Idempotently ensure normalized NEXL CRM & BD tables, RLS, and delta checkpoint columns exist
   try {
     const { ensureNexlTablesPg } = await import('./nexlPgSync.ts');

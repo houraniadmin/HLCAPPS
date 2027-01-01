@@ -15,11 +15,13 @@ import {
   deleteDraftVersion,
   deleteUnusedCustomCategory,
   discoverExternalSystemColumns,
+  ensureNbiControlPlaneHydrated,
   findUnmappedRequiredColumns,
   getNbiControlPlaneSnapshot,
   getNbiControlPlaneStorageStatus,
   isMakerCheckerRequired,
   rejectPendingVersion,
+  rollbackToRetiredVersion,
   submitVersionForApproval,
   syncExternalSystemColumns,
   updateCategoryPermissions,
@@ -30,7 +32,11 @@ import {
 import { evaluateCategoryVersion } from './nbiRuleEngine.ts';
 import type { ExternalSystemColumn, NbiCategoryVersion } from '../types/nbiControlPlane.ts';
 import { loadLocalElite3EOfficesSnapshot } from './elite3eOfficeStore.ts';
-import { loadLocalElite3EPartnersSnapshot } from './elite3ePartnerStore.ts';
+import {
+  isPartnerTitleOrCategory,
+  isTimekeeperPartnerFlag,
+  loadLocalElite3EPartnersSnapshot,
+} from './elite3ePartnerStore.ts';
 import { loadLocalElite3EPracticesSnapshot } from './elite3ePracticeStore.ts';
 
 export interface NbiControlPlaneRouteDeps {
@@ -38,10 +44,26 @@ export interface NbiControlPlaneRouteDeps {
     requests: IntakeRequest[];
     complianceSettings: ComplianceSettings;
     users?: UserPersona[];
+    elite3ePartners?: Array<{
+      id: string;
+      timekeeperId?: string | null;
+      displayName: string;
+      title?: string | null;
+      officeCode?: string | null;
+      isActive?: boolean;
+      rawJson?: Record<string, unknown>;
+    }>;
     threeECatalog?: {
       offices?: Array<{ officeCode?: string; officeName?: string }>;
       practices?: Array<{ practiceCode?: string; practiceName?: string }>;
-      timekeepers?: Array<{ timekeeperId?: string; displayName?: string; name?: string; title?: string }>;
+      timekeepers?: Array<{
+        timekeeperId?: string;
+        displayName?: string;
+        name?: string;
+        title?: string;
+        active?: boolean;
+        isPartner?: boolean;
+      }>;
     } | null;
   };
   getActiveUser: (req: Request) => UserPersona;
@@ -106,10 +128,10 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
   const { state, getActiveUser, recordAudit } = deps;
 
   // 1. Launcher endpoint: strictly returns ACTIVE categories the caller's role(s) may initiate
-  app.get('/api/nbi-control-plane/launcher', (req: Request, res: Response) => {
+  app.get('/api/nbi-control-plane/launcher', async (req: Request, res: Response) => {
     const actor = getActiveUser(req);
     const roles = getUserRoles(actor);
-    const snap = getNbiControlPlaneSnapshot();
+    const snap = await ensureNbiControlPlaneHydrated(getActiveDbPool());
     const showArabicFields = state.complianceSettings?.showArabicFields !== false;
 
     const items = snap.categories
@@ -186,12 +208,12 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
   });
 
   // 2. Full admin category registry dashboard (with live in-flight request counts)
-  app.get('/api/nbi-control-plane/categories', (req: Request, res: Response) => {
+  app.get('/api/nbi-control-plane/categories', async (req: Request, res: Response) => {
     const actor = getActiveUser(req);
     if (!actor || actor.role === 'none') {
       return res.status(401).json({ error: 'Authentication required.' });
     }
-    const snap = getNbiControlPlaneSnapshot();
+    const snap = await ensureNbiControlPlaneHydrated(getActiveDbPool());
     const inFlight = computeInFlightCounts(state.requests);
     const isAdmin = isControlPlaneAdmin(actor);
     const roles = getUserRoles(actor);
@@ -235,12 +257,12 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
   });
 
   // 3. Detailed single category view (all versions, permissions, master fields, external columns)
-  app.get('/api/nbi-control-plane/categories/:id', (req: Request, res: Response) => {
+  app.get('/api/nbi-control-plane/categories/:id', async (req: Request, res: Response) => {
     const actor = getActiveUser(req);
     if (!actor || actor.role === 'none') {
       return res.status(401).json({ error: 'Authentication required.' });
     }
-    const snap = getNbiControlPlaneSnapshot();
+    const snap = await ensureNbiControlPlaneHydrated(getActiveDbPool());
     const cat = snap.categories.find((c) => c.id === req.params.id || c.code === req.params.id);
     if (!cat) return res.status(404).json({ error: 'Intake category not found.' });
 
@@ -564,6 +586,36 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     }
   });
 
+  // 11b. Roll forward / restore a retired version (immutable history; respects Maker-Checker)
+  app.post('/api/nbi-control-plane/versions/:versionId/rollback', async (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!isControlPlaneAdmin(actor)) {
+      return res.status(403).json({ error: 'Access denied. Only NBI Control Plane admins may rollback versions.' });
+    }
+    const { reason } = (req.body ?? {}) as { reason?: string };
+    try {
+      const result = await rollbackToRetiredVersion(getActiveDbPool(), {
+        sourceVersionId: req.params.versionId,
+        reason: String(reason ?? ''),
+        actor: { id: actor.id, name: actor.name, role: actor.role, practice: actor.practice },
+      });
+      await recordAudit(req, actor, {
+        action:
+          result.mode === 'published'
+            ? 'NBI_VERSION_ROLLBACK_PUBLISHED'
+            : 'NBI_VERSION_ROLLBACK_SUBMITTED',
+        objectType: 'NbiCategoryVersion',
+        objectId: result.version.id,
+        beforeValue: result.previousActiveVersionLabel ?? undefined,
+        afterValue: `${result.mode} ${result.version.versionLabel} (restored from ${result.sourceVersionLabel})`,
+        reason: String(reason ?? '').trim(),
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(resolveHttpErrorStatus(err)).json({ error: (err as Error).message });
+    }
+  });
+
   // 12. Update category role permissions matrix
   app.put('/api/nbi-control-plane/categories/:id/permissions', async (req: Request, res: Response) => {
     const actor = getActiveUser(req);
@@ -817,41 +869,111 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     options: Array<{ value: string; label: string }>;
   } | null {
     const key = datasetKey.trim().toLowerCase();
-    if (key === '3e_partners') {
+    const collectMergedTimekeepers = () => {
       const snap = loadLocalElite3EPartnersSnapshot();
-      const items: Array<{ value: string; label: string }> = [];
+      const rows: Array<{
+        value: string;
+        label: string;
+        title: string;
+        rawJson: Record<string, unknown>;
+        isPartnerFlag: boolean | null;
+        isActive: boolean;
+      }> = [];
+      const pushRow = (r: {
+        value: string;
+        label: string;
+        title: string;
+        rawJson: Record<string, unknown>;
+        isPartnerFlag: boolean | null;
+        isActive: boolean;
+      }) => {
+        if (!r.value || !r.isActive) return;
+        rows.push(r);
+      };
       for (const p of snap.partners) {
-        if (p.isActive === false) continue;
-        const value = (p.timekeeperId || p.id || p.displayName || '').trim();
-        const label = p.displayName
-          ? p.officeCode
-            ? `${p.displayName} (${p.officeCode})`
-            : p.displayName
-          : value;
-        if (value) items.push({ value, label });
+        pushRow({
+          value: (p.timekeeperId || p.id || p.displayName || '').trim(),
+          label: (p.displayName || p.timekeeperId || p.id || '').trim(),
+          title: p.title ?? '',
+          rawJson: p.rawJson ?? {},
+          isPartnerFlag: isTimekeeperPartnerFlag(p.rawJson),
+          isActive: p.isActive !== false,
+        });
+      }
+      for (const p of state.elite3ePartners ?? []) {
+        pushRow({
+          value: (p.timekeeperId || p.id || p.displayName || '').trim(),
+          label: (p.displayName || p.timekeeperId || p.id || '').trim(),
+          title: p.title ?? '',
+          rawJson: p.rawJson ?? {},
+          isPartnerFlag: isTimekeeperPartnerFlag(p.rawJson),
+          isActive: p.isActive !== false,
+        });
       }
       for (const tk of state.threeECatalog?.timekeepers ?? []) {
-        const value = (tk.timekeeperId || tk.displayName || tk.name || '').trim();
-        const label = (tk.displayName || tk.name || value).trim();
-        if (value) items.push({ value, label });
+        pushRow({
+          value: (tk.timekeeperId || tk.displayName || tk.name || '').trim(),
+          label: (tk.displayName || tk.name || tk.timekeeperId || '').trim(),
+          title: tk.title ?? '',
+          rawJson: {},
+          isPartnerFlag: typeof tk.isPartner === 'boolean' ? tk.isPartner : null,
+          isActive: tk.active !== false,
+        });
+      }
+      return rows;
+    };
+
+    if (key === '3e_partners') {
+      const merged = collectMergedTimekeepers();
+      const hasExplicitFlag = merged.some((r) => r.isPartnerFlag !== null);
+      const items: Array<{ value: string; label: string }> = [];
+      for (const r of merged) {
+        const isPartner = hasExplicitFlag
+          ? r.isPartnerFlag === true
+          : isPartnerTitleOrCategory({ title: r.title, rawJson: r.rawJson });
+        if (isPartner) {
+          items.push({ value: r.value, label: r.label });
+        }
       }
       if (items.length === 0) {
         for (const u of state.users ?? []) {
+          if (u.active === false) continue;
           const roles = getUserRoles(u);
           if (
             roles.includes('responsible_partner') ||
             roles.includes('management_committee') ||
             roles.includes('general_counsel')
           ) {
-            items.push({ value: u.id, label: u.office ? `${u.name} (${u.office})` : u.name });
+            items.push({ value: u.id, label: u.name });
           }
         }
       }
       return {
         key: '3e_partners',
-        label: 'Responsible Partners (Elite 3E)',
-        source: 'Elite 3E API / Directory',
+        label: 'Partners (3E Timekeepers: IsPartner)',
+        source: 'Elite 3E Timekeepers (DisplayName where IsPartner)',
         suggestedFieldType: 'partner_picker',
+        options: dedupeOptions(items, true),
+      };
+    }
+
+    if (key === '3e_timekeepers') {
+      const merged = collectMergedTimekeepers();
+      const items: Array<{ value: string; label: string }> = merged.map((r) => ({
+        value: r.value,
+        label: r.label,
+      }));
+      if (items.length === 0) {
+        for (const u of state.users ?? []) {
+          if (u.active === false || u.role === 'none') continue;
+          items.push({ value: u.id, label: u.name });
+        }
+      }
+      return {
+        key: '3e_timekeepers',
+        label: 'All Timekeepers — Active (Elite 3E)',
+        source: 'Elite 3E Timekeepers (DisplayName where Active)',
+        suggestedFieldType: 'timekeeper_picker',
         options: dedupeOptions(items, true),
       };
     }
@@ -918,6 +1040,7 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
 
   const DATASET_KEYS = [
     '3e_partners',
+    '3e_timekeepers',
     '3e_offices',
     '3e_practices',
     'jurisdictions',
@@ -956,6 +1079,20 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
       return res.status(404).json({ error: 'Dataset not found.' });
     }
     res.json({ ok: true, ...dataset });
+  });
+
+  app.get('/api/nbi-control-plane/live-pickers', (req: Request, res: Response) => {
+    const actor = getActiveUser(req);
+    if (!actor || actor.role === 'none') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const partnersDs = resolveReferenceDataset('3e_partners');
+    const timekeepersDs = resolveReferenceDataset('3e_timekeepers');
+    res.json({
+      ok: true,
+      partners: (partnersDs?.options ?? []).map((o) => ({ id: o.value, name: o.label })),
+      timekeepers: (timekeepersDs?.options ?? []).map((o) => ({ id: o.value, name: o.label })),
+    });
   });
 
   // 14. External system columns registry & live sync

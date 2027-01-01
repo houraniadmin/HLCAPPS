@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Database,
   Eye,
+  Layers,
   Pencil,
   Plus,
   RefreshCw,
@@ -28,10 +29,17 @@ import type {
   NbiFieldDefinition,
   NbiFieldType,
   NbiMappingDirection,
+  NbiRuleConditionGroup,
+  NbiRuleLeafCondition,
   NbiRuleOperator,
   NbiRuleType,
 } from '../../types/nbiControlPlane';
 import { ROLE_DISPLAY_LABELS } from './types';
+import { ManageSectionsModal } from './ManageSectionsModal';
+import {
+  normalizeSectionTitleKey,
+  resolveSectionKeyForTitle,
+} from '../nbi-intake/ControlPlaneFieldsRenderer';
 
 export type EditorTabId = 'fields' | 'rules' | 'gates' | 'approvals' | 'mappings' | 'permissions' | 'test';
 
@@ -48,10 +56,6 @@ interface ControlPlaneEditorTabsProps {
   externalColumns: ExternalSystemColumn[];
   unmappedRequired: ExternalSystemColumn[];
   permissions: NbiCategoryPermission[];
-  compareFields?: {
-    newClientKeys: Set<string>;
-    existingClientKeys: Set<string>;
-  } | null;
   onDraftChange: (updater: (prev: NbiCategoryVersion) => NbiCategoryVersion) => void;
   onPermissionsChange: (next: NbiCategoryPermission[]) => void;
   onFieldCatalogCreated: (field: NbiFieldDefinition) => void;
@@ -94,19 +98,20 @@ const EXTERNAL_SYSTEMS: Array<[NbiExternalSystem, string]> = [
   ['elite_3e', 'Elite 3E'],
   ['bridger', 'Bridger Insight'],
   ['sharepoint', 'SharePoint (NBI-Arc)'],
-  ['imanage', 'iManage Work (Paused)'],
   ['nexl', 'NEXL CRM'],
 ];
 const ALL_FIELD_TYPES: NbiFieldType[] = [
   'text', 'textarea', 'number', 'currency', 'date', 'select', 'multiselect',
   'checkbox', 'toggle', 'email', 'phone', 'url', 'file', 'party_picker',
-  'partner_picker', 'office_picker', 'practice_picker', 'client_picker', 'json',
+  'partner_picker', 'timekeeper_picker', 'office_picker', 'practice_picker',
+  'client_picker', 'json',
 ];
 
 const FIELD_TYPE_LABELS: Partial<Record<NbiFieldType, string>> = {
   select: 'select (Dropdown)',
   multiselect: 'multiselect (Multi-Select)',
-  partner_picker: 'partner_picker (Live 3E Partners)',
+  partner_picker: 'partner_picker (Live 3E Partners: IsPartner)',
+  timekeeper_picker: 'timekeeper_picker (Live 3E Active Timekeepers)',
   office_picker: 'office_picker (Live 3E Offices)',
   practice_picker: 'practice_picker (Live 3E Practices)',
   client_picker: 'client_picker (Live 3E Client Search)',
@@ -191,6 +196,17 @@ const VALUE_SUGGESTIONS: Record<string, Array<{ value: string; label: string }>>
   ],
 };
 
+const BOOLEAN_CONDITION_FIELDS = new Set<string>([
+  'urgency_flag',
+  'is_urgent',
+  'handles_escrow_or_client_funds',
+  'aml_in_scope',
+  'legal_hold_active',
+  'kycExpired',
+  'hasOpenMonitoringAlert',
+  'finance_signoff_confirmed',
+]);
+
 function looksLikeIndividualField(key: string): boolean {
   const k = key.toLowerCase();
   return (
@@ -235,7 +251,6 @@ export function ControlPlaneEditorTabs({
   externalColumns,
   unmappedRequired,
   permissions,
-  compareFields,
   onDraftChange,
   onPermissionsChange,
   onFieldCatalogCreated,
@@ -256,19 +271,16 @@ export function ControlPlaneEditorTabs({
   const [pickSectionTitle, setPickSectionTitle] = useState('General Details');
   const [stepFilter, setStepFilter] = useState<'all' | 'step1' | 'step2' | 'step3' | 'step4'>('all');
   const [subTabFilter, setSubTabFilter] = useState<string | null>(null);
-  const [showCompareMatrix, setShowCompareMatrix] = useState(
-    categoryCode === 'new_client' || categoryCode === 'new_matter_existing_client'
-  );
+  const [showManageSections, setShowManageSections] = useState(false);
+  const [customSectionTitles, setCustomSectionTitles] = useState<string[]>([]);
 
   // Create new master field
   const [newFieldKey, setNewFieldKey] = useState('');
   const [newFieldLabel, setNewFieldLabel] = useState('');
-  const [newFieldLabelAr, setNewFieldLabelAr] = useState('');
   const [newFieldType, setNewFieldType] = useState<NbiFieldType>('text');
   const [newFieldDatasetKey, setNewFieldDatasetKey] = useState('');
   const [newFieldOptionsText, setNewFieldOptionsText] = useState('');
   const [newFieldPii, setNewFieldPii] = useState(false);
-  const [newFieldArabic, setNewFieldArabic] = useState(false);
 
   // Live 3E & API datasets catalog + Edit Field modal
   const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
@@ -302,7 +314,12 @@ export function ControlPlaneEditorTabs({
         setNewFieldDatasetKey(datasetKey);
         setNewFieldOptionsText(formatted);
         if (newFieldType === 'text' || newFieldType === 'select' || newFieldType === 'multiselect') {
-          if (res.suggestedFieldType === 'partner_picker' || res.suggestedFieldType === 'office_picker' || res.suggestedFieldType === 'practice_picker') {
+          if (
+            res.suggestedFieldType === 'partner_picker' ||
+            res.suggestedFieldType === 'timekeeper_picker' ||
+            res.suggestedFieldType === 'office_picker' ||
+            res.suggestedFieldType === 'practice_picker'
+          ) {
             setNewFieldType(res.suggestedFieldType);
           } else {
             setNewFieldType('select');
@@ -311,7 +328,12 @@ export function ControlPlaneEditorTabs({
       } else {
         setEditDefDatasetKey(datasetKey);
         setEditDefOptionsText(formatted);
-        if (res.suggestedFieldType === 'partner_picker' || res.suggestedFieldType === 'office_picker' || res.suggestedFieldType === 'practice_picker') {
+        if (
+          res.suggestedFieldType === 'partner_picker' ||
+          res.suggestedFieldType === 'timekeeper_picker' ||
+          res.suggestedFieldType === 'office_picker' ||
+          res.suggestedFieldType === 'practice_picker'
+        ) {
           setEditDefType(res.suggestedFieldType);
         } else if (editDefType !== 'multiselect') {
           setEditDefType('select');
@@ -341,12 +363,19 @@ export function ControlPlaneEditorTabs({
 
   const availableFieldsToAdd = useMemo(() => {
     const used = new Set(draft.fields.map((f) => f.fieldKey));
-    return fieldDefinitions.filter((d) => !used.has(d.fieldKey));
-  }, [draft.fields, fieldDefinitions]);
+    return fieldDefinitions.filter(
+      (d) => !used.has(d.fieldKey) && (showArabicFields || !d.isArabicField)
+    );
+  }, [draft.fields, fieldDefinitions, showArabicFields]);
+
+  const inScopeExternalCols = useMemo(
+    () => externalColumns.filter((c) => c.systemName !== 'imanage'),
+    [externalColumns]
+  );
 
   const filteredExternalCols = useMemo(
-    () => externalColumns.filter((c) => c.systemName === mapSystem),
-    [externalColumns, mapSystem]
+    () => inScopeExternalCols.filter((c) => c.systemName === mapSystem),
+    [inScopeExternalCols, mapSystem]
   );
 
   // ---------------------------- Tab 1: Fields ----------------------------
@@ -391,12 +420,24 @@ export function ControlPlaneEditorTabs({
   }
 
   function addExistingField() {
-    const key = pickFieldKey || availableFieldsToAdd[0]?.fieldKey;
-    if (!key) return;
-    const def = fieldDefByKey.get(key);
+    if (!pickFieldKey) {
+      onFeedback({
+        type: 'error',
+        msg: 'Select a reusable field from the dropdown before clicking Add to Draft.',
+      });
+      return;
+    }
+    const def = fieldDefByKey.get(pickFieldKey);
     if (!def) return;
+    if (draft.fields.some((f) => f.fieldKey === def.fieldKey)) {
+      onFeedback({
+        type: 'error',
+        msg: `"${def.labelEn}" (${def.fieldKey}) is already in this draft.`,
+      });
+      return;
+    }
     const sectionTitle = pickSectionTitle.trim() || 'General Details';
-    const sectionKey = sectionTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    const sectionKey = resolveSectionKeyForTitle(draft.fields, sectionTitle);
     onDraftChange((prev) => ({
       ...prev,
       fields: [
@@ -428,6 +469,7 @@ export function ControlPlaneEditorTabs({
       newFieldType === 'select' ||
       newFieldType === 'multiselect' ||
       newFieldType === 'partner_picker' ||
+      newFieldType === 'timekeeper_picker' ||
       newFieldType === 'office_picker' ||
       newFieldType === 'practice_picker'
         ? parseOptionsText(newFieldOptionsText)
@@ -441,29 +483,27 @@ export function ControlPlaneEditorTabs({
           body: JSON.stringify({
             fieldKey: newFieldKey.trim(),
             labelEn: newFieldLabel.trim(),
-            labelAr: newFieldLabelAr.trim() || undefined,
             fieldType: newFieldType,
             options: parsedOpts,
             sourceHint: newFieldDatasetKey ? `dataset:${newFieldDatasetKey}` : undefined,
             isSensitivePii: newFieldPii,
-            isArabicField: newFieldArabic,
+            isArabicField: false,
           }),
         }
       );
       onFieldCatalogCreated(res.field);
+      setPickFieldKey(res.field.fieldKey);
       setNewFieldKey('');
       setNewFieldLabel('');
-      setNewFieldLabelAr('');
       setNewFieldDatasetKey('');
       setNewFieldOptionsText('');
       setNewFieldPii(false);
-      setNewFieldArabic(false);
       onFeedback({
         type: 'success',
         msg:
           parsedOpts.length > 0
-            ? `Added "${res.field.fieldKey}" (${res.field.fieldType}) with ${parsedOpts.length} dropdown option(s) to the catalog.`
-            : `Added master field "${res.field.fieldKey}" to the catalog.`,
+            ? `Added "${res.field.fieldKey}" (${res.field.fieldType}) with ${parsedOpts.length} dropdown option(s) to the catalog and selected it in Add Field from Master Catalog.`
+            : `Added master field "${res.field.fieldKey}" to the catalog and selected it in Add Field from Master Catalog — choose a section and click + Add to Draft.`,
       });
     } catch (err) {
       onFeedback({ type: 'error', msg: (err as Error).message });
@@ -487,6 +527,7 @@ export function ControlPlaneEditorTabs({
         editDefType === 'select' ||
         editDefType === 'multiselect' ||
         editDefType === 'partner_picker' ||
+        editDefType === 'timekeeper_picker' ||
         editDefType === 'office_picker' ||
         editDefType === 'practice_picker'
           ? parseOptionsText(editDefOptionsText)
@@ -539,7 +580,10 @@ export function ControlPlaneEditorTabs({
       description: 'Admin-configured declarative rule.',
       ruleType: newRuleType,
       priority: (draft.rules.length + 1) * 10,
-      conditions: { all: [{ source: 'form', field: 'urgency_flag', operator: 'is_true' }] },
+      conditions:
+        newRuleType === 'field_visibility' || newRuleType === 'field_mandatory'
+          ? { all: [{ source: 'form', field: 'client_type', operator: 'eq', value: 'private_company' }] }
+          : { all: [{ source: 'form', field: 'urgency_flag', operator: 'is_true' }] },
       actions:
         newRuleType === 'hard_block'
           ? { hardBlock: true, severity: 'blocker', message: 'Blocked by policy rule.' }
@@ -822,29 +866,30 @@ export function ControlPlaneEditorTabs({
   }
 
   if (activeTab === 'fields') {
-    const allMatrixKeys = compareFields
-      ? Array.from(new Set([...compareFields.newClientKeys, ...compareFields.existingClientKeys])).sort()
-      : [];
+    const inScopeFields = orderedFields.filter((fc) => {
+      if (showArabicFields) return true;
+      return !fieldDefByKey.get(fc.fieldKey)?.isArabicField;
+    });
 
     const stepCounts = { step1: 0, step2: 0, step3: 0, step4: 0 };
     const step3SubTabCounts = new Map<string, { title: string; count: number }>();
-    for (const fc of orderedFields) {
+    for (const fc of inScopeFields) {
       const ws = getWizardStep(fc.fieldKey);
       stepCounts[ws] += 1;
       if (ws === 'step3') {
-        const key = fc.sectionKey || fc.sectionTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'general';
+        const key = normalizeSectionTitleKey(fc.sectionTitle || 'General Details');
         const cur = step3SubTabCounts.get(key);
         if (cur) cur.count += 1;
-        else step3SubTabCounts.set(key, { title: fc.sectionTitle || 'General Details', count: 1 });
+        else step3SubTabCounts.set(key, { title: (fc.sectionTitle || 'General Details').trim(), count: 1 });
       }
     }
     const step3SubTabs = Array.from(step3SubTabCounts.entries());
 
-    const filteredFields = orderedFields.filter((fc) => {
+    const filteredFields = inScopeFields.filter((fc) => {
       const ws = getWizardStep(fc.fieldKey);
       if (stepFilter !== 'all' && ws !== stepFilter) return false;
       if (subTabFilter && ws === 'step3') {
-        const key = fc.sectionKey || fc.sectionTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'general';
+        const key = normalizeSectionTitleKey(fc.sectionTitle || 'General Details');
         if (key !== subTabFilter) return false;
       } else if (subTabFilter && stepFilter === 'step3') {
         return false;
@@ -859,11 +904,21 @@ export function ControlPlaneEditorTabs({
             Design which fields appear on the intake flow, reorder them, mark 3E-synced locks, or pull additional columns directly from Elite 3E.
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {isEditable && onOpen3EBrowser && (
+            <button
+              type="button"
+              onClick={() => setShowManageSections(true)}
+              className="px-3.5 py-2 text-xs font-medium border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Manage Sections</span>
+            </button>
+            {onOpen3EBrowser && (
               <button
                 type="button"
+                disabled={!isEditable}
+                title={isEditable ? 'Browse and map Elite 3E columns into this category' : 'Switch to an editable draft version to add 3E field mappings'}
                 onClick={onOpen3EBrowser}
-                className="px-3.5 py-2 text-xs font-medium border border-[#1E3A5F] text-[#1E3A5F] dark:border-sky-500 dark:text-sky-400 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+                className="px-3.5 py-2 text-xs font-medium border border-[#1E3A5F] text-[#1E3A5F] dark:border-sky-500 dark:text-sky-400 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <Database className="w-3.5 h-3.5" />
                 <span>Browse All 3E Fields</span>
@@ -881,62 +936,6 @@ export function ControlPlaneEditorTabs({
             )}
           </div>
         </div>
-
-        {compareFields && (
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  Side-by-Side Comparison: New Client vs New Matter (Existing Client)
-                </h4>
-                <p className="text-[11px] text-slate-500">
-                  Highlights shared vs unique fields across the two core onboarding categories.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowCompareMatrix((v) => !v)}
-                className="px-3 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-              >
-                {showCompareMatrix ? 'Hide Matrix' : 'Show Matrix'}
-              </button>
-            </div>
-            {showCompareMatrix && (
-              <div className="overflow-x-auto max-h-60 border border-slate-200 dark:border-slate-800 rounded-md">
-                <table className="w-full text-left text-[11px] border-collapse">
-                  <thead className="bg-slate-50 dark:bg-slate-950 sticky top-0">
-                    <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                      <th className="py-2 px-3 font-medium">Field</th>
-                      <th className="py-2 px-3 font-medium text-center">New Client</th>
-                      <th className="py-2 px-3 font-medium text-center">Existing Client Matter</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {allMatrixKeys.map((k) => {
-                      const def = fieldDefByKey.get(k);
-                      return (
-                        <tr key={k}>
-                          <td className="py-1.5 px-3">
-                            <span className="font-medium text-slate-800 dark:text-slate-200">
-                              {def?.labelEn ?? k}
-                            </span>
-                            <span className="ml-2 font-mono text-slate-400">{k}</span>
-                          </td>
-                          <td className="py-1.5 px-3 text-center">
-                            {compareFields.newClientKeys.has(k) ? 'Included' : '-'}
-                          </td>
-                          <td className="py-1.5 px-3 text-center">
-                            {compareFields.existingClientKeys.has(k) ? 'Included' : '-'}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
 
         {/* 4-Step Intake Wizard Map */}
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
@@ -1175,7 +1174,10 @@ export function ControlPlaneEditorTabs({
                           onChange={(e) =>
                             updateFieldRow(f.id, {
                               sectionTitle: e.target.value,
-                              sectionKey: e.target.value.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+                              sectionKey: resolveSectionKeyForTitle(
+                                draft.fields.filter((x) => x.id !== f.id),
+                                e.target.value
+                              ),
                             })
                           }
                           className="w-44 px-2 py-1 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded disabled:opacity-70"
@@ -1236,13 +1238,21 @@ export function ControlPlaneEditorTabs({
               </tbody>
             </table>
             <datalist id="nbi-cp-section-suggestions">
-              <option value="Client Identity" />
-              <option value="Individual / KYC Details" />
-              <option value="Organization / Entity Details" />
-              <option value="Matter Scope & Engagement" />
-              <option value="Addresses & Billing" />
-              <option value="Financials & Trust" />
-              <option value="Governance & Risk" />
+              {Array.from(
+                new Set([
+                  ...draft.fields.map((f) => (f.sectionTitle || '').trim()).filter(Boolean),
+                  ...customSectionTitles,
+                  'Client Identity',
+                  'Individual / KYC Details',
+                  'Organization / Entity Details',
+                  'Matter Scope & Engagement',
+                  'Addresses & Billing',
+                  'Financials & Trust',
+                  'Governance & Risk',
+                ])
+              ).map((title) => (
+                <option key={title} value={title} />
+              ))}
             </datalist>
           </div>
         </div>
@@ -1253,30 +1263,37 @@ export function ControlPlaneEditorTabs({
               <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                 Add Field from Master Catalog
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                <select
-                  value={pickFieldKey}
-                  onChange={(e) => setPickFieldKey(e.target.value)}
-                  className="px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                >
-                  <option value="">Select reusable field...</option>
-                  {availableFieldsToAdd.map((d) => (
-                    <option key={d.id} value={d.fieldKey}>
-                      {d.labelEn} ({d.fieldKey})
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  value={pickSectionTitle}
-                  onChange={(e) => setPickSectionTitle(e.target.value)}
-                  placeholder="Section title..."
-                  className="px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-slate-500">Reusable Field</span>
+                  <select
+                    value={pickFieldKey}
+                    onChange={(e) => setPickFieldKey(e.target.value)}
+                    className="w-full px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                  >
+                    <option value="">Select reusable field...</option>
+                    {availableFieldsToAdd.map((d) => (
+                      <option key={d.id} value={d.fieldKey}>
+                        {d.labelEn} ({d.fieldKey})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-slate-500">Target Section</span>
+                  <input
+                    type="text"
+                    list="nbi-cp-section-suggestions"
+                    value={pickSectionTitle}
+                    onChange={(e) => setPickSectionTitle(e.target.value)}
+                    placeholder="e.g. Identity & Licences"
+                    className="w-full px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                  />
+                </label>
               </div>
               <button
                 type="button"
-                disabled={availableFieldsToAdd.length === 0}
+                disabled={!pickFieldKey || availableFieldsToAdd.length === 0}
                 onClick={addExistingField}
                 className="px-3.5 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] disabled:opacity-50 inline-flex items-center gap-1.5"
               >
@@ -1289,43 +1306,46 @@ export function ControlPlaneEditorTabs({
               <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                 Register New Master Field
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                <input
-                  type="text"
-                  value={newFieldKey}
-                  onChange={(e) => setNewFieldKey(e.target.value)}
-                  placeholder="field_key (snake_case)"
-                  className="px-2.5 py-2 font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                />
-                <input
-                  type="text"
-                  value={newFieldLabel}
-                  onChange={(e) => setNewFieldLabel(e.target.value)}
-                  placeholder="English label"
-                  className="px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                />
-                <input
-                  type="text"
-                  value={newFieldLabelAr}
-                  onChange={(e) => setNewFieldLabelAr(e.target.value)}
-                  placeholder="Arabic label (optional)"
-                  className="px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                />
-                <select
-                  value={newFieldType}
-                  onChange={(e) => setNewFieldType(e.target.value as NbiFieldType)}
-                  className="px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                >
-                  {ALL_FIELD_TYPES.map((ft) => (
-                    <option key={ft} value={ft}>
-                      {FIELD_TYPE_LABELS[ft] ?? ft}
-                    </option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-slate-500">Field Label</span>
+                  <input
+                    type="text"
+                    value={newFieldLabel}
+                    onChange={(e) => setNewFieldLabel(e.target.value)}
+                    placeholder="e.g. ID Expiry Date"
+                    className="w-full px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-slate-500">Field Key (snake_case)</span>
+                  <input
+                    type="text"
+                    value={newFieldKey}
+                    onChange={(e) => setNewFieldKey(e.target.value)}
+                    placeholder="e.g. id_expiry_date"
+                    className="w-full px-2.5 py-2 font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-slate-500">Field Type</span>
+                  <select
+                    value={newFieldType}
+                    onChange={(e) => setNewFieldType(e.target.value as NbiFieldType)}
+                    className="w-full px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
+                  >
+                    {ALL_FIELD_TYPES.map((ft) => (
+                      <option key={ft} value={ft}>
+                        {FIELD_TYPE_LABELS[ft] ?? ft}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
               {(newFieldType === 'select' ||
                 newFieldType === 'multiselect' ||
                 newFieldType === 'partner_picker' ||
+                newFieldType === 'timekeeper_picker' ||
                 newFieldType === 'office_picker' ||
                 newFieldType === 'practice_picker') && (
                 <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-2 text-xs">
@@ -1364,7 +1384,7 @@ export function ControlPlaneEditorTabs({
                     className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
                   />
                   <div className="text-[10px] text-slate-500">
-                    Tip: Built-in 3E pickers (<span className="font-mono">partner_picker</span>, <span className="font-mono">office_picker</span>, <span className="font-mono">practice_picker</span>) always pull live synced records in the New Request form.
+                    Tip: Built-in 3E pickers (<span className="font-mono">partner_picker</span>, <span className="font-mono">timekeeper_picker</span>, <span className="font-mono">office_picker</span>, <span className="font-mono">practice_picker</span>) always pull live synced records in Preview and New Request.
                   </div>
                 </div>
               )}
@@ -1373,10 +1393,6 @@ export function ControlPlaneEditorTabs({
                   <label className="flex items-center gap-1.5">
                     <input type="checkbox" checked={newFieldPii} onChange={(e) => setNewFieldPii(e.target.checked)} />
                     <span>Sensitive PII</span>
-                  </label>
-                  <label className="flex items-center gap-1.5">
-                    <input type="checkbox" checked={newFieldArabic} onChange={(e) => setNewFieldArabic(e.target.checked)} />
-                    <span>Arabic-only</span>
                   </label>
                 </div>
                 <button
@@ -1440,6 +1456,7 @@ export function ControlPlaneEditorTabs({
                 {(editDefType === 'select' ||
                   editDefType === 'multiselect' ||
                   editDefType === 'partner_picker' ||
+                  editDefType === 'timekeeper_picker' ||
                   editDefType === 'office_picker' ||
                   editDefType === 'practice_picker') && (
                   <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-2">
@@ -1499,20 +1516,73 @@ export function ControlPlaneEditorTabs({
             </div>
           </div>
         )}
+
+        {showManageSections && (
+          <ManageSectionsModal
+            draft={draft}
+            fieldDefinitions={fieldDefinitions}
+            isEditable={isEditable}
+            showArabicFields={showArabicFields}
+            extraSections={customSectionTitles}
+            onAddExtraSection={(title) =>
+              setCustomSectionTitles((prev) =>
+                prev.some((t) => normalizeSectionTitleKey(t) === normalizeSectionTitleKey(title))
+                  ? prev
+                  : [...prev, title]
+              )
+            }
+            onDraftChange={onDraftChange}
+            onFeedback={onFeedback}
+            onClose={() => setShowManageSections(false)}
+          />
+        )}
       </div>
     );
   }
 
   if (activeTab === 'rules') {
-    const conditionFieldOptions = [
-      ...STANDARD_CONDITION_FIELDS.map((c) => ({ key: c.key, label: c.label })),
-      ...orderedFields
-        .filter((f) => !STANDARD_CONDITION_FIELDS.some((c) => c.key === f.fieldKey))
-        .map((f) => ({
-          key: f.fieldKey,
-          label: `${f.overrideLabelEn || fieldDefByKey.get(f.fieldKey)?.labelEn || f.fieldKey} (${f.fieldKey})`,
-        })),
+    const visibleRuleFields = orderedFields.filter(
+      (f) => showArabicFields || !fieldDefByKey.get(f.fieldKey)?.isArabicField
+    );
+    const standardFormFields = STANDARD_CONDITION_FIELDS.filter((c) => c.source === 'form');
+    const standardThreeEFields = STANDARD_CONDITION_FIELDS.filter((c) => c.source === 'threeE');
+    const standardContextFields = STANDARD_CONDITION_FIELDS.filter((c) => c.source === 'context');
+    const extraDraftFormFields = visibleRuleFields
+      .filter((f) => !STANDARD_CONDITION_FIELDS.some((c) => c.key === f.fieldKey))
+      .map((f) => ({
+        key: f.fieldKey,
+        label: `${f.overrideLabelEn || fieldDefByKey.get(f.fieldKey)?.labelEn || f.fieldKey} (${f.fieldKey})`,
+        source: 'form' as const,
+      }));
+    const allConditionFieldMeta = [
+      ...STANDARD_CONDITION_FIELDS,
+      ...extraDraftFormFields,
     ];
+    const getFieldValueOptions = (fieldKey: string): Array<{ value: string; label: string }> => {
+      const preset = VALUE_SUGGESTIONS[fieldKey] ?? [];
+      const fromDef = fieldDefByKey.get(fieldKey)?.options ?? [];
+      if (preset.length === 0) return fromDef;
+      if (fromDef.length === 0) return preset;
+      const seen = new Set(preset.map((o) => o.value));
+      return [...preset, ...fromDef.filter((o) => !seen.has(o.value))];
+    };
+    const isFieldBoolean = (fieldKey: string): boolean => {
+      const def = fieldDefByKey.get(fieldKey);
+      return (
+        BOOLEAN_CONDITION_FIELDS.has(fieldKey) ||
+        def?.fieldType === 'checkbox' ||
+        def?.fieldType === 'toggle'
+      );
+    };
+    const formatLeafSummary = (leaf: NbiRuleLeafCondition): string => {
+      if (['is_true', 'is_false', 'exists', 'not_exists'].includes(leaf.operator)) {
+        return `${leaf.field} ${leaf.operator}`;
+      }
+      if (Array.isArray(leaf.value)) {
+        return `${leaf.field} ${leaf.operator} [${leaf.value.join(', ')}]`;
+      }
+      return `${leaf.field} ${leaf.operator} "${String(leaf.value ?? '')}"`;
+    };
 
     return (
       <div className="space-y-4">
@@ -1589,10 +1659,72 @@ export function ControlPlaneEditorTabs({
             </div>
           ) : (
             draft.rules.map((rule) => {
-              const firstLeaf = rule.conditions.all?.[0] ?? rule.conditions.any?.[0];
-              const isLeaf = firstLeaf && 'field' in firstLeaf;
-              const condField = isLeaf ? firstLeaf.field : '';
-              const valueSuggestions = VALUE_SUGGESTIONS[condField] ?? [];
+              const hasAllArr = Array.isArray(rule.conditions.all) && rule.conditions.all.length > 0;
+              const hasAnyArr = Array.isArray(rule.conditions.any) && rule.conditions.any.length > 0;
+              const condGroupKey: 'all' | 'any' = hasAllArr ? 'all' : hasAnyArr ? 'any' : 'all';
+              const condList: Array<NbiRuleLeafCondition | NbiRuleConditionGroup> = hasAllArr
+                ? rule.conditions.all!
+                : hasAnyArr
+                  ? rule.conditions.any!
+                  : [];
+              const otherGroupKey: 'all' | 'any' = condGroupKey === 'all' ? 'any' : 'all';
+              const otherGroupItems = rule.conditions[otherGroupKey];
+
+              const setCondList = (
+                nextList: Array<NbiRuleLeafCondition | NbiRuleConditionGroup>,
+                targetKey: 'all' | 'any' = condGroupKey
+              ) => {
+                const nextConds: NbiRuleConditionGroup = {};
+                if (nextList.length > 0) {
+                  nextConds[targetKey] = nextList;
+                }
+                if (Array.isArray(otherGroupItems) && otherGroupItems.length > 0 && targetKey === condGroupKey) {
+                  nextConds[otherGroupKey] = otherGroupItems;
+                } else if (Array.isArray(otherGroupItems) && otherGroupItems.length > 0 && targetKey !== condGroupKey) {
+                  // Switching combinator merges cleanly while preserving any existing secondary items
+                  nextConds[targetKey] = [...nextList, ...otherGroupItems];
+                }
+                updateRule(rule.id, { conditions: nextConds });
+              };
+
+              const updateConditionAt = (idx: number, nextLeaf: NbiRuleLeafCondition) => {
+                const updated = condList.map((item, i) => (i === idx ? nextLeaf : item));
+                setCondList(updated);
+              };
+
+              const removeConditionAt = (idx: number) => {
+                setCondList(condList.filter((_, i) => i !== idx));
+              };
+
+              const addCondition = () => {
+                const usedFields = new Set(
+                  condList
+                    .filter((item): item is NbiRuleLeafCondition => 'field' in item && 'operator' in item)
+                    .map((l) => l.field)
+                );
+                let newLeaf: NbiRuleLeafCondition;
+                if (!usedFields.has('client_type')) {
+                  newLeaf = { source: 'form', field: 'client_type', operator: 'eq', value: 'private_company' };
+                } else if (!usedFields.has('jurisdiction')) {
+                  newLeaf = { source: 'form', field: 'jurisdiction', operator: 'eq', value: 'DIFC' };
+                } else if (!usedFields.has('riskBand')) {
+                  newLeaf = { source: 'threeE', field: 'riskBand', operator: 'eq', value: 'High' };
+                } else if (!usedFields.has('urgency_flag')) {
+                  newLeaf = { source: 'form', field: 'urgency_flag', operator: 'is_true' };
+                } else {
+                  const unused = allConditionFieldMeta.find((c) => !usedFields.has(c.key));
+                  const fKey = unused?.key ?? 'client_type';
+                  const src = unused?.source ?? 'form';
+                  if (isFieldBoolean(fKey)) {
+                    newLeaf = { source: src, field: fKey, operator: 'is_true' };
+                  } else {
+                    const opts = getFieldValueOptions(fKey);
+                    newLeaf = { source: src, field: fKey, operator: 'eq', value: opts[0]?.value ?? '' };
+                  }
+                }
+                setCondList([...condList, newLeaf]);
+              };
+
               const targetKeys = rule.actions.fieldKeys ?? [];
               const showFieldAction =
                 rule.ruleType === 'field_visibility' ||
@@ -1612,15 +1744,13 @@ export function ControlPlaneEditorTabs({
                     ? 'optional'
                     : 'unchanged';
 
-              const condSummary = isLeaf
-                ? `When ${firstLeaf.field} ${firstLeaf.operator} ${
-                    Array.isArray(firstLeaf.value)
-                      ? `[${firstLeaf.value.join(', ')}]`
-                      : ['is_true', 'is_false', 'exists', 'not_exists'].includes(firstLeaf.operator)
-                        ? ''
-                        : `"${String(firstLeaf.value ?? '')}"`
-                  }`
-                : 'Always applies';
+              const condSummaryParts = condList.map((node) =>
+                'field' in node && 'operator' in node ? formatLeafSummary(node) : '(nested group)'
+              );
+              const condSummary =
+                condSummaryParts.length > 0
+                  ? `When ${condSummaryParts.join(condGroupKey === 'all' ? ' AND ' : ' OR ')}`
+                  : 'Always applies';
 
               const actParts: string[] = [];
               if (visMode === 'show' && targetKeys.length > 0) actParts.push(`Show ${targetKeys.length} field(s)`);
@@ -1630,6 +1760,74 @@ export function ControlPlaneEditorTabs({
               if (rule.actions.skipGates?.length) actParts.push(`Skip ${rule.actions.skipGates.join(', ')}`);
               if (rule.actions.triggerEdd) actParts.push('Trigger EDD');
               if (rule.actions.hardBlock) actParts.push('Hard Block');
+
+              const draftFieldKeySet = new Set(draft.fields.map((f) => f.fieldKey));
+              const missingTargetKeys = targetKeys.filter((k) => !draftFieldKeySet.has(k));
+
+              const ruleDiagnostics: Array<{ message: string; fixLabel?: string; onFix?: () => void }> = [];
+              condList.forEach((node, idx) => {
+                if (!('field' in node && 'operator' in node)) return;
+                const leaf = node;
+                const leafDef = leaf.field ? fieldDefByKey.get(leaf.field) : undefined;
+                const leafOpts = getFieldValueOptions(leaf.field);
+                const leafIsBool = isFieldBoolean(leaf.field);
+                const prefix = condList.length > 1 ? `Condition ${idx + 1}: ` : '';
+
+                if (
+                  (leaf.operator === 'is_true' || leaf.operator === 'is_false') &&
+                  !leafIsBool &&
+                  (leafOpts.length > 0 ||
+                    (leafDef && leafDef.fieldType !== 'checkbox' && leafDef.fieldType !== 'toggle'))
+                ) {
+                  const suggestedVal =
+                    leaf.field === 'client_type'
+                      ? 'private_company'
+                      : leafOpts[0]?.value ?? '';
+                  ruleDiagnostics.push({
+                    message: `${prefix}"${leaf.field}" is not a yes/no checkbox, so "${leaf.operator}" will never match.`,
+                    fixLabel: suggestedVal ? `Fix: equals ${suggestedVal}` : 'Fix: switch to equals',
+                    onFix: () => updateConditionAt(idx, { ...leaf, operator: 'eq', value: suggestedVal }),
+                  });
+                } else if (
+                  ['eq', 'neq', 'in', 'not_in', 'contains'].includes(leaf.operator) &&
+                  (Array.isArray(leaf.value)
+                    ? leaf.value.length === 0
+                    : String(leaf.value ?? '').trim() === '')
+                ) {
+                  const suggestedVal =
+                    leaf.field === 'client_type'
+                      ? 'private_company'
+                      : leafOpts[0]?.value;
+                  ruleDiagnostics.push({
+                    message: `${prefix}Comparison value is empty — this condition will not match properly in Preview.`,
+                    fixLabel: suggestedVal ? `Set to "${suggestedVal}"` : undefined,
+                    onFix: suggestedVal
+                      ? () =>
+                          updateConditionAt(idx, {
+                            ...leaf,
+                            value:
+                              leaf.operator === 'in' || leaf.operator === 'not_in'
+                                ? [suggestedVal]
+                                : suggestedVal,
+                          })
+                      : undefined,
+                  });
+                }
+              });
+              if (
+                showFieldAction &&
+                (visMode === 'show' || visMode === 'hide' || reqMode === 'require') &&
+                targetKeys.length === 0
+              ) {
+                ruleDiagnostics.push({
+                  message: 'No target fields selected — pick one or more fields below so this rule takes effect.',
+                });
+              }
+              if (missingTargetKeys.length > 0) {
+                ruleDiagnostics.push({
+                  message: `Target field(s) not in this draft: ${missingTargetKeys.join(', ')}. Add them in 1. Fields or via Browse & Map 3E Fields so they render in Preview.`,
+                });
+              }
 
               return (
                 <div key={rule.id} className="p-4 space-y-3 text-xs">
@@ -1659,7 +1857,10 @@ export function ControlPlaneEditorTabs({
                           type="number"
                           disabled={!isEditable}
                           value={rule.priority}
-                          onChange={(e) => updateRule(rule.id, { priority: Number(e.target.value) || 10 })}
+                          onChange={(e) => {
+                            const parsed = Number(e.target.value);
+                            updateRule(rule.id, { priority: Number.isFinite(parsed) ? parsed : 10 });
+                          }}
                           className="w-16 px-1.5 py-1 text-right font-mono tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
                         />
                       </label>
@@ -1690,125 +1891,352 @@ export function ControlPlaneEditorTabs({
                     </div>
                   </div>
 
-                  {/* Condition Row */}
-                  <div className="grid grid-cols-1 md:grid-cols-4 gap-2 pt-1">
-                    <select
-                      disabled={!isEditable}
-                      value={isLeaf ? firstLeaf.source : 'form'}
-                      onChange={(e) => {
-                        const nextSrc = e.target.value as 'form' | 'threeE' | 'context';
-                        const curField = isLeaf ? firstLeaf.field : 'client_type';
-                        const curOp = isLeaf ? firstLeaf.operator : 'eq';
-                        const curVal = isLeaf ? firstLeaf.value : 'individual';
-                        updateRule(rule.id, {
-                          conditions: { all: [{ source: nextSrc, field: curField, operator: curOp, value: curVal }] },
-                        });
-                      }}
-                      className="px-2 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                    >
-                      <option value="form">When Form field</option>
-                      <option value="threeE">When Live 3E field</option>
-                      <option value="context">When Context</option>
-                    </select>
-                    <input
-                      type="text"
-                      list={`nbi-cond-fields-${rule.id}`}
-                      disabled={!isEditable}
-                      value={condField}
-                      placeholder="Select or type field (e.g. client_type)"
-                      onChange={(e) => {
-                        const nextField = e.target.value.trim();
-                        if (!nextField) {
-                          updateRule(rule.id, { conditions: {} });
-                          return;
-                        }
-                        const presetMeta = STANDARD_CONDITION_FIELDS.find((c) => c.key === nextField);
-                        updateRule(rule.id, {
-                          conditions: {
-                            all: [
-                              {
-                                source: presetMeta?.source ?? (isLeaf ? firstLeaf.source : 'form'),
-                                field: nextField,
-                                operator: isLeaf ? firstLeaf.operator : 'eq',
-                                value: isLeaf ? firstLeaf.value : '',
-                              },
-                            ],
-                          },
-                        });
-                      }}
-                      className="px-2 py-1.5 font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                    />
-                    <datalist id={`nbi-cond-fields-${rule.id}`}>
-                      {conditionFieldOptions.map((opt) => (
-                        <option key={opt.key} value={opt.key}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </datalist>
-                    <select
-                      disabled={!isEditable || !isLeaf}
-                      value={isLeaf ? firstLeaf.operator : 'eq'}
-                      onChange={(e) => {
-                        if (!isLeaf) return;
-                        updateRule(rule.id, {
-                          conditions: {
-                            all: [{ ...firstLeaf, operator: e.target.value as NbiRuleOperator }],
-                          },
-                        });
-                      }}
-                      className="px-2 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                    >
-                      {OPERATORS.map(([op, lbl]) => (
-                        <option key={op} value={op}>{lbl}</option>
-                      ))}
-                    </select>
-                    {valueSuggestions.length > 0 && isLeaf && (firstLeaf.operator === 'eq' || firstLeaf.operator === 'neq') ? (
-                      <select
-                        disabled={!isEditable}
-                        value={String(firstLeaf.value ?? '')}
-                        onChange={(e) =>
-                          updateRule(rule.id, {
-                            conditions: { all: [{ ...firstLeaf, value: e.target.value }] },
-                          })
-                        }
-                        className="px-2 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
-                      >
-                        <option value="">Choose value...</option>
-                        {valueSuggestions.map((vs) => (
-                          <option key={vs.value} value={vs.value}>{vs.label}</option>
-                        ))}
-                      </select>
+                  {/* Multi-Condition Builder */}
+                  <div className="p-2.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/30 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <span className="font-medium text-slate-600 dark:text-slate-400">
+                          Conditions
+                        </span>
+                        {condList.length > 1 && (
+                          <div className="inline-flex rounded border border-slate-200 dark:border-slate-700 overflow-hidden">
+                            <button
+                              type="button"
+                              disabled={!isEditable}
+                              onClick={() => setCondList(condList, 'all')}
+                              className={`px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                                condGroupKey === 'all'
+                                  ? 'bg-[#1E3A5F] text-white'
+                                  : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              Match ALL (AND)
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!isEditable}
+                              onClick={() => setCondList(condList, 'any')}
+                              className={`px-2 py-0.5 text-[10px] font-medium border-l border-slate-200 dark:border-slate-700 transition-colors ${
+                                condGroupKey === 'any'
+                                  ? 'bg-[#1E3A5F] text-white'
+                                  : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              Match ANY (OR)
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      {isEditable && (
+                        <button
+                          type="button"
+                          onClick={addCondition}
+                          className="px-2 py-1 text-[11px] font-medium text-[#1E3A5F] dark:text-sky-400 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 rounded hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Add Condition</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {condList.length === 0 ? (
+                      <div className="text-[11px] text-slate-500 py-1">
+                        No conditions — this rule always applies. Click <strong>+ Add Condition</strong> to restrict when it fires.
+                      </div>
                     ) : (
-                      <input
-                        type="text"
-                        disabled={!isEditable || !isLeaf || ['is_true', 'is_false', 'exists', 'not_exists'].includes(firstLeaf.operator)}
-                        value={
-                          isLeaf && firstLeaf.value !== undefined
-                            ? Array.isArray(firstLeaf.value)
-                              ? firstLeaf.value.join(', ')
-                              : String(firstLeaf.value)
-                            : ''
-                        }
-                        placeholder={
-                          isLeaf && (firstLeaf.operator === 'in' || firstLeaf.operator === 'not_in')
-                            ? 'Comma-separated (e.g. private_company, listed)'
-                            : 'Comparison value...'
-                        }
-                        onChange={(e) => {
-                          if (!isLeaf) return;
-                          const raw = e.target.value;
-                          const nextVal =
-                            firstLeaf.operator === 'in' || firstLeaf.operator === 'not_in'
-                              ? raw.split(',').map((s) => s.trim()).filter(Boolean)
-                              : raw;
-                          updateRule(rule.id, {
-                            conditions: { all: [{ ...firstLeaf, value: nextVal }] },
-                          });
-                        }}
-                        className="px-2 py-1.5 font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded disabled:opacity-50"
-                      />
+                      <div className="space-y-2">
+                        {condList.map((node, idx) => {
+                          if (!('field' in node && 'operator' in node)) {
+                            return (
+                              <div
+                                key={idx}
+                                className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] text-slate-500"
+                              >
+                                <span>Nested condition group (preserved when you edit).</span>
+                                {isEditable && (
+                                  <button
+                                    type="button"
+                                    onClick={() => removeConditionAt(idx)}
+                                    className="p-1 text-slate-400 hover:text-red-600"
+                                    aria-label="Remove nested condition group"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          const leaf = node;
+                          const leafOptions = getFieldValueOptions(leaf.field);
+                          const isNoValueOp = ['is_true', 'is_false', 'exists', 'not_exists'].includes(leaf.operator);
+                          const isListOp = leaf.operator === 'in' || leaf.operator === 'not_in';
+                          const isKnownField = allConditionFieldMeta.some((c) => c.key === leaf.field);
+                          const currentStrVal = Array.isArray(leaf.value) ? '' : String(leaf.value ?? '');
+                          const currentListVals = Array.isArray(leaf.value)
+                            ? leaf.value.map((v) => String(v).trim()).filter(Boolean)
+                            : typeof leaf.value === 'string'
+                              ? leaf.value.split(',').map((v) => v.trim()).filter(Boolean)
+                              : [];
+                          const hasCustomStrVal =
+                            currentStrVal !== '' && !leafOptions.some((vs) => vs.value === currentStrVal);
+
+                          return (
+                            <div key={idx} className="space-y-1.5">
+                              {idx > 0 && (
+                                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 pl-1">
+                                  {condGroupKey === 'all' ? 'AND' : 'OR'}
+                                </div>
+                              )}
+                              <div className="grid grid-cols-1 md:grid-cols-[150px_1fr_140px_1fr_auto] gap-2 items-start">
+                                <select
+                                  disabled={!isEditable}
+                                  value={leaf.source}
+                                  onChange={(e) => {
+                                    const nextSrc = e.target.value as 'form' | 'threeE' | 'context';
+                                    updateConditionAt(idx, { ...leaf, source: nextSrc });
+                                  }}
+                                  className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                                >
+                                  <option value="form">Form field</option>
+                                  <option value="threeE">Live 3E field</option>
+                                  <option value="context">Context</option>
+                                </select>
+
+                                <select
+                                  disabled={!isEditable}
+                                  value={leaf.field}
+                                  onChange={(e) => {
+                                    const nextField = e.target.value;
+                                    const meta = allConditionFieldMeta.find((c) => c.key === nextField);
+                                    const nextIsBool = isFieldBoolean(nextField);
+                                    const nextOpts = getFieldValueOptions(nextField);
+                                    let nextOp: NbiRuleOperator = leaf.operator;
+                                    let nextVal: NbiRuleLeafCondition['value'] = leaf.value;
+
+                                    if (nextIsBool) {
+                                      if (!['is_true', 'is_false', 'exists', 'not_exists'].includes(leaf.operator)) {
+                                        nextOp = 'is_true';
+                                      }
+                                      nextVal = undefined;
+                                    } else {
+                                      if (leaf.operator === 'is_true' || leaf.operator === 'is_false') {
+                                        nextOp = 'eq';
+                                        nextVal =
+                                          nextField === 'client_type'
+                                            ? 'private_company'
+                                            : nextOpts[0]?.value ?? '';
+                                      } else if (leaf.operator === 'in' || leaf.operator === 'not_in') {
+                                        nextVal =
+                                          nextField === 'client_type'
+                                            ? ['private_company']
+                                            : nextOpts[0]
+                                              ? [nextOpts[0].value]
+                                              : [];
+                                      } else if (
+                                        (leaf.operator === 'eq' || leaf.operator === 'neq') &&
+                                        nextOpts.length > 0 &&
+                                        !nextOpts.some((s) => s.value === String(leaf.value ?? ''))
+                                      ) {
+                                        nextVal =
+                                          nextField === 'client_type'
+                                            ? 'private_company'
+                                            : nextOpts[0].value;
+                                      } else if (nextOpts.length === 0 && Array.isArray(leaf.value)) {
+                                        nextVal = '';
+                                      }
+                                    }
+
+                                    updateConditionAt(idx, {
+                                      source: meta?.source ?? leaf.source,
+                                      field: nextField,
+                                      operator: nextOp,
+                                      value: nextVal,
+                                    });
+                                  }}
+                                  className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded min-w-0"
+                                >
+                                  {!isKnownField && leaf.field && (
+                                    <option value={leaf.field}>{leaf.field} (custom)</option>
+                                  )}
+                                  <optgroup label="Standard Form Fields">
+                                    {standardFormFields.map((opt) => (
+                                      <option key={opt.key} value={opt.key}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                  {extraDraftFormFields.length > 0 && (
+                                    <optgroup label="Draft Category Fields">
+                                      {extraDraftFormFields.map((opt) => (
+                                        <option key={opt.key} value={opt.key}>
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                  )}
+                                  <optgroup label="Live 3E Fields">
+                                    {standardThreeEFields.map((opt) => (
+                                      <option key={opt.key} value={opt.key}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                  <optgroup label="Context">
+                                    {standardContextFields.map((opt) => (
+                                      <option key={opt.key} value={opt.key}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                </select>
+
+                                <select
+                                  disabled={!isEditable}
+                                  value={leaf.operator}
+                                  onChange={(e) => {
+                                    const nextOp = e.target.value as NbiRuleOperator;
+                                    let nextVal = leaf.value;
+                                    if (nextOp === 'in' || nextOp === 'not_in') {
+                                      if (!Array.isArray(nextVal)) {
+                                        const s = String(nextVal ?? '').trim();
+                                        nextVal = s ? s.split(',').map((v) => v.trim()).filter(Boolean) : [];
+                                      }
+                                    } else if (['is_true', 'is_false', 'exists', 'not_exists'].includes(nextOp)) {
+                                      nextVal = undefined;
+                                    } else if (Array.isArray(nextVal)) {
+                                      nextVal = nextVal[0] ?? (leafOptions[0]?.value ?? '');
+                                    } else if ((nextVal === undefined || nextVal === '') && (nextOp === 'eq' || nextOp === 'neq') && leafOptions.length > 0) {
+                                      nextVal = leaf.field === 'client_type' ? 'private_company' : leafOptions[0].value;
+                                    }
+                                    updateConditionAt(idx, { ...leaf, operator: nextOp, value: nextVal });
+                                  }}
+                                  className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                                >
+                                  {OPERATORS.map(([op, lbl]) => (
+                                    <option key={op} value={op}>{lbl}</option>
+                                  ))}
+                                </select>
+
+                                {isNoValueOp ? (
+                                  <div className="px-2 py-1.5 text-[11px] text-slate-400 italic bg-slate-100/70 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800 rounded">
+                                    No value needed
+                                  </div>
+                                ) : isListOp && leafOptions.length > 0 ? (
+                                  <div className="flex flex-wrap gap-1 p-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded">
+                                    {leafOptions.map((vs) => {
+                                      const picked = currentListVals.includes(vs.value);
+                                      return (
+                                        <button
+                                          key={vs.value}
+                                          type="button"
+                                          disabled={!isEditable}
+                                          onClick={() => {
+                                            const nextArr = picked
+                                              ? currentListVals.filter((v) => v !== vs.value)
+                                              : [...currentListVals, vs.value];
+                                            updateConditionAt(idx, { ...leaf, value: nextArr });
+                                          }}
+                                          className={`px-2 py-0.5 rounded text-[10px] border transition-colors ${
+                                            picked
+                                              ? 'bg-[#1E3A5F] text-white border-[#1E3A5F]'
+                                              : 'bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-400'
+                                          }`}
+                                        >
+                                          {vs.label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ) : leafOptions.length > 0 && (leaf.operator === 'eq' || leaf.operator === 'neq') ? (
+                                  <select
+                                    disabled={!isEditable}
+                                    value={currentStrVal}
+                                    onChange={(e) => updateConditionAt(idx, { ...leaf, value: e.target.value })}
+                                    className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded min-w-0"
+                                  >
+                                    <option value="">Choose value...</option>
+                                    {hasCustomStrVal && (
+                                      <option value={currentStrVal}>{currentStrVal} (custom)</option>
+                                    )}
+                                    {leafOptions.map((vs) => (
+                                      <option key={vs.value} value={vs.value}>{vs.label}</option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  <input
+                                    type="text"
+                                    disabled={!isEditable}
+                                    value={
+                                      leaf.value !== undefined
+                                        ? Array.isArray(leaf.value)
+                                          ? leaf.value.join(', ')
+                                          : String(leaf.value)
+                                        : ''
+                                    }
+                                    placeholder={
+                                      isListOp
+                                        ? 'Comma-separated values...'
+                                        : 'Comparison value...'
+                                    }
+                                    onChange={(e) => updateConditionAt(idx, { ...leaf, value: e.target.value })}
+                                    onBlur={(e) => {
+                                      if (isListOp) {
+                                        const arr = e.target.value
+                                          .split(',')
+                                          .map((s) => s.trim())
+                                          .filter(Boolean);
+                                        updateConditionAt(idx, { ...leaf, value: arr });
+                                      }
+                                    }}
+                                    className="px-2 py-1.5 font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded disabled:opacity-50 min-w-0"
+                                  />
+                                )}
+
+                                {isEditable ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => removeConditionAt(idx)}
+                                    className="p-1.5 text-slate-400 hover:text-red-600 rounded hover:bg-red-50 dark:hover:bg-red-950/30"
+                                    title="Remove condition"
+                                    aria-label={`Remove condition ${idx + 1}`}
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                ) : (
+                                  <span />
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
+                  {ruleDiagnostics.length > 0 && (
+                    <div className="space-y-1.5">
+                      {ruleDiagnostics.map((diag, idx) => (
+                        <div
+                          key={idx}
+                          className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-[11px] text-amber-900 dark:text-amber-300"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span>{diag.message}</span>
+                          </span>
+                          {isEditable && diag.fixLabel && diag.onFix && (
+                            <button
+                              type="button"
+                              onClick={diag.onFix}
+                              className="px-2 py-0.5 rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 font-medium shrink-0"
+                            >
+                              {diag.fixLabel}
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   {/* Target Fields & Visibility / Mandatory Actions */}
                   {showFieldAction && (
@@ -1831,8 +2259,8 @@ export function ControlPlaneEditorTabs({
                             className="w-full px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
                           >
                             <option value="unchanged">No visibility change</option>
-                            <option value="show">SHOW selected fields</option>
-                            <option value="hide">HIDE selected fields</option>
+                            <option value="show">SHOW only when matched</option>
+                            <option value="hide">HIDE when matched</option>
                           </select>
                         </label>
                         <label className="space-y-1">
@@ -1868,7 +2296,7 @@ export function ControlPlaneEditorTabs({
                           </div>
                         ) : (
                           <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto p-1">
-                            {orderedFields.map((f) => {
+                            {visibleRuleFields.map((f) => {
                               const selected = targetKeys.includes(f.fieldKey);
                               const lbl = f.overrideLabelEn || fieldDefByKey.get(f.fieldKey)?.labelEn || f.fieldKey;
                               return (
@@ -2210,7 +2638,9 @@ export function ControlPlaneEditorTabs({
         .map((m) => `${m.systemName}:${m.objectName}:${m.columnName}`.toLowerCase())
     );
     const liveUnmappedRequired = unmappedRequired.filter(
-      (c) => !mappedOutboundSet.has(`${c.systemName}:${c.objectName}:${c.columnName}`.toLowerCase())
+      (c) =>
+        c.systemName !== 'imanage' &&
+        !mappedOutboundSet.has(`${c.systemName}:${c.objectName}:${c.columnName}`.toLowerCase())
     );
 
     const FALLBACK_FIELD_BY_TARGET: Record<string, string> = {
@@ -2219,8 +2649,6 @@ export function ControlPlaneEditorTabs({
       'elite_3e:matters:description': 'scope_summary',
       'elite_3e:organizations:displayname': 'client_name_en',
       'elite_3e:persons:displayname': 'client_name_en',
-      'imanage:workspace:clientid': 'client_lookup',
-      'imanage:workspace:matterid': 'existing_matter_number',
     };
 
     function autoMapRequiredColumns() {
@@ -2298,19 +2726,33 @@ export function ControlPlaneEditorTabs({
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="text-xs text-slate-500">
-            <span className="font-mono tabular-nums">{externalColumns.length}</span> discovered target columns across Elite 3E, Bridger, SharePoint, iManage, and NEXL.
+            <span className="font-mono tabular-nums">{inScopeExternalCols.length}</span> discovered target columns across Elite 3E, Bridger, SharePoint, and NEXL.
           </div>
-          {canManage && (
-            <button
-              type="button"
-              disabled={syncingCols}
-              onClick={handleSyncColumns}
-              className="px-3.5 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncingCols ? 'animate-spin' : ''}`} />
-              <span>{syncingCols ? 'Syncing...' : 'Sync Live Columns'}</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpen3EBrowser && (
+              <button
+                type="button"
+                disabled={!isEditable}
+                title={isEditable ? 'Browse and map Elite 3E columns into this category' : 'Switch to an editable draft version to add 3E field mappings'}
+                onClick={onOpen3EBrowser}
+                className="px-3.5 py-2 text-xs font-medium border border-[#1E3A5F] text-[#1E3A5F] dark:border-sky-500 dark:text-sky-400 bg-white dark:bg-slate-900 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>Browse &amp; Map 3E Fields</span>
+              </button>
+            )}
+            {canManage && (
+              <button
+                type="button"
+                disabled={syncingCols}
+                onClick={handleSyncColumns}
+                className="px-3.5 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingCols ? 'animate-spin' : ''}`} />
+                <span>{syncingCols ? 'Syncing...' : 'Sync Live Columns'}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
@@ -2328,14 +2770,16 @@ export function ControlPlaneEditorTabs({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {draft.mappings.length === 0 ? (
+                {draft.mappings.filter((m) => m.systemName !== 'imanage').length === 0 ? (
                   <tr>
                     <td colSpan={isEditable ? 7 : 6} className="p-6 text-center text-slate-500">
                       No integration column mappings defined for this version.
                     </td>
                   </tr>
                 ) : (
-                  draft.mappings.map((m) => (
+                  draft.mappings
+                    .filter((m) => m.systemName !== 'imanage')
+                    .map((m) => (
                     <tr key={m.id}>
                       <td className="py-2.5 px-4 font-mono text-slate-900 dark:text-slate-100">{m.fieldKey}</td>
                       <td className="py-2.5 px-3 whitespace-nowrap">{m.systemName}</td>
@@ -2411,9 +2855,11 @@ export function ControlPlaneEditorTabs({
               className="px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded"
             >
               <option value="">Intake field...</option>
-              {draft.fields.map((f) => (
-                <option key={f.id} value={f.fieldKey}>{f.fieldKey}</option>
-              ))}
+              {draft.fields
+                .filter((f) => showArabicFields || !fieldDefByKey.get(f.fieldKey)?.isArabicField)
+                .map((f) => (
+                  <option key={f.id} value={f.fieldKey}>{f.fieldKey}</option>
+                ))}
             </select>
             <select
               value={mapSystem}

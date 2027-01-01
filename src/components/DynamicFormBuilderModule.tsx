@@ -9,6 +9,7 @@ import {
   GitBranch,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Send,
   Trash2,
@@ -33,6 +34,7 @@ import { CategoryRegistryDashboard } from './nbi-control-plane/CategoryRegistryD
 import { ControlPlaneEditorTabs, type EditorTabId } from './nbi-control-plane/ControlPlaneEditorTabs';
 import { DraftIntakePreviewModal } from './nbi-control-plane/DraftIntakePreviewModal';
 import { Elite3EFieldBrowserModal } from './nbi-control-plane/Elite3EFieldBrowserModal';
+import { resolveSectionKeyForTitle } from './nbi-intake/ControlPlaneFieldsRenderer';
 import { computeReadinessSummary, TestAndPublishTab } from './nbi-control-plane/TestAndPublishTab';
 import {
   formatCategoryStatusLabel,
@@ -84,10 +86,11 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
   // ==================== NBI Control Plane State (wf-v2.2) ====================
   const [categories, setCategories] = useState<CategorySummaryItem[]>([]);
   const [cpCanManage, setCpCanManage] = useState(false);
-  const [cpShowArabic, setCpShowArabic] = useState(true);
+  const [cpShowArabic, setCpShowArabic] = useState(false);
   const [cpMakerCheckerRequired, setCpMakerCheckerRequired] = useState(false);
   const [cpLoading, setCpLoading] = useState(false);
   const [cpStorageMode, setCpStorageMode] = useState<'postgres' | 'local_preview' | null>(null);
+  const [cpStorageWarning, setCpStorageWarning] = useState<string | null>(null);
   const [cpMigrationFile, setCpMigrationFile] = useState<string>('0031_nbi_control_plane.sql');
 
   const [selectedCatId, setSelectedCatId] = useState<string | null>(null);
@@ -96,18 +99,43 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
   const [draftCopy, setDraftCopy] = useState<NbiCategoryVersion | null>(null);
   const [permCopy, setPermCopy] = useState<NbiCategoryPermission[]>([]);
   const [unmappedCols, setUnmappedCols] = useState<ExternalSystemColumn[]>([]);
-  const [compareFields, setCompareFields] = useState<{
-    newClientKeys: Set<string>;
-    existingClientKeys: Set<string>;
-  } | null>(null);
   const [editorTab, setEditorTab] = useState<EditorTabId>('fields');
   const [cpBusy, setCpBusy] = useState(false);
   const [showRejectModal, setShowRejectModal] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
   const [showDeleteDraftModal, setShowDeleteDraftModal] = useState(false);
   const [deleteDraftReason, setDeleteDraftReason] = useState('');
+  const [showRollbackModal, setShowRollbackModal] = useState(false);
+  const [rollbackReason, setRollbackReason] = useState('');
   const [show3EBrowser, setShow3EBrowser] = useState(false);
   const [showDraftPreview, setShowDraftPreview] = useState(false);
+  const [livePickers, setLivePickers] = useState<{
+    partners: Array<{ id: string; name: string }>;
+    timekeepers: Array<{ id: string; name: string }>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!showDraftPreview) return;
+    let active = true;
+    apiRequest<{
+      ok: boolean;
+      partners: Array<{ id: string; name: string }>;
+      timekeepers: Array<{ id: string; name: string }>;
+    }>('/api/nbi-control-plane/live-pickers', data.activeUser.id)
+      .then((res) => {
+        if (!active || !res?.ok) return;
+        setLivePickers({
+          partners: Array.isArray(res.partners) ? res.partners : [],
+          timekeepers: Array.isArray(res.timekeepers) ? res.timekeepers : [],
+        });
+      })
+      .catch(() => {
+        // Fallback to locally loaded personas / 3E catalog snapshot
+      });
+    return () => {
+      active = false;
+    };
+  }, [showDraftPreview, data.activeUser.id]);
 
   const loadCategories = useCallback(async () => {
     setCpLoading(true);
@@ -118,12 +146,12 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
       );
       setCategories(res.categories);
       setCpCanManage(res.canManage);
-      setCpShowArabic(res.showArabicFields);
+      setCpShowArabic(false);
       setCpMakerCheckerRequired(Boolean(res.makerCheckerRequired));
       setCpStorageMode(res.storageMode ?? 'local_preview');
+      setCpStorageWarning(res.storageWarning ?? null);
       if (res.migrationFile) setCpMigrationFile(res.migrationFile);
     } catch (err) {
-      setCpStorageMode('local_preview');
       setFeedback({ type: 'error', msg: (err as Error).message });
     } finally {
       setCpLoading(false);
@@ -141,7 +169,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
         );
         setDetail(res);
         setCpCanManage(res.canManage);
-        setCpShowArabic(res.showArabicFields);
+        setCpShowArabic(false);
         setCpMakerCheckerRequired(Boolean(res.makerCheckerRequired));
         setPermCopy(structuredClone(res.permissions));
 
@@ -158,36 +186,12 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
             `/api/nbi-control-plane/versions/${encodeURIComponent(chosen.id)}/unmapped-required`,
             data.activeUser.id
           )
-            .then((u) => setUnmappedCols(u.unmapped))
+            .then((u) => setUnmappedCols(u.unmapped.filter((c) => String(c.systemName).toLowerCase().trim() !== 'imanage')))
             .catch(() => setUnmappedCols([]));
         } else {
           setSelectedVerId(null);
           setDraftCopy(null);
           setUnmappedCols([]);
-        }
-
-        // Load side-by-side matrix when inspecting either core onboarding category
-        if (res.category.code === 'new_client' || res.category.code === 'new_matter_existing_client') {
-          const siblingCode =
-            res.category.code === 'new_client' ? 'new_matter_existing_client' : 'new_client';
-          apiRequest<CategoryDetailResponse>(
-            `/api/nbi-control-plane/categories/${siblingCode}`,
-            data.activeUser.id
-          )
-            .then((sib) => {
-              const sibActive =
-                sib.versions.find((v) => v.id === sib.category.activeVersionId) ?? sib.versions[0];
-              const selfKeys = new Set((chosen?.fields ?? []).map((f) => f.fieldKey));
-              const sibKeys = new Set((sibActive?.fields ?? []).map((f) => f.fieldKey));
-              setCompareFields(
-                res.category.code === 'new_client'
-                  ? { newClientKeys: selfKeys, existingClientKeys: sibKeys }
-                  : { newClientKeys: sibKeys, existingClientKeys: selfKeys }
-              );
-            })
-            .catch(() => setCompareFields(null));
-        } else {
-          setCompareFields(null);
         }
       } catch (err) {
         setFeedback({ type: 'error', msg: (err as Error).message });
@@ -226,7 +230,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
       `/api/nbi-control-plane/versions/${encodeURIComponent(found.id)}/unmapped-required`,
       data.activeUser.id
     )
-      .then((u) => setUnmappedCols(u.unmapped))
+      .then((u) => setUnmappedCols(u.unmapped.filter((c) => String(c.systemName).toLowerCase().trim() !== 'imanage')))
       .catch(() => setUnmappedCols([]));
   }
 
@@ -450,6 +454,47 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
     }
   }
 
+  async function handleRollbackVersion() {
+    if (!detail || !draftCopy) return;
+    if (rollbackReason.trim().length < 5) {
+      setFeedback({ type: 'error', msg: 'Provide an audit reason of at least 5 characters.' });
+      return;
+    }
+    setCpBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        version: NbiCategoryVersion;
+        sourceVersionLabel: string;
+        previousActiveVersionLabel: string | null;
+        mode: 'published' | 'pending_approval';
+      }>(
+        `/api/nbi-control-plane/versions/${encodeURIComponent(draftCopy.id)}/rollback`,
+        data.activeUser.id,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: rollbackReason.trim() }),
+        }
+      );
+      setShowRollbackModal(false);
+      setRollbackReason('');
+      await loadCategories();
+      await loadCategoryDetail(res.version.categoryId, res.version.id);
+      setFeedback({
+        type: 'success',
+        msg:
+          res.mode === 'published'
+            ? `Restored ${res.sourceVersionLabel} as new published version ${res.version.versionLabel}. Previous version ${res.previousActiveVersionLabel ?? ''} is retired; in-flight requests remain pinned.`
+            : `Created rollback version ${res.version.versionLabel} from ${res.sourceVersionLabel} and submitted for Maker-Checker approval.`,
+      });
+    } catch (err) {
+      setFeedback({ type: 'error', msg: (err as Error).message });
+    } finally {
+      setCpBusy(false);
+    }
+  }
+
   async function handleSavePermissions() {
     if (!detail) return;
     setCpBusy(true);
@@ -591,6 +636,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
   const liveUnmappedCount = draftCopy
     ? unmappedCols.filter(
         (c) =>
+          c.systemName !== 'imanage' &&
           !draftCopy.mappings.some(
             (m) =>
               (m.direction === 'outbound_write' || m.direction === 'bidirectional') &&
@@ -779,8 +825,23 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
       {cpStorageMode === 'local_preview' && (
         <div className="p-3 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
           <span>
-            Database migration <span className="font-mono font-semibold">{cpMigrationFile}</span> pending (note: <span className="font-mono">0030</span> slot is already used by intake encryption &amp; retention) - showing local seeded v1.0 preview for all 8 categories until the migration is applied.
+            {cpStorageWarning && !/does not exist|relation/i.test(cpStorageWarning) ? (
+              <>
+                PostgreSQL sync unavailable ({cpStorageWarning}) — showing local preview until reconnected.
+              </>
+            ) : (
+              <>
+                Database migration <span className="font-mono font-semibold">{cpMigrationFile}</span> pending (note: <span className="font-mono">0030</span> slot is already used by intake encryption &amp; retention) - showing local seeded v1.0 preview for all 8 categories until the migration is applied.
+              </>
+            )}
           </span>
+          <button
+            type="button"
+            onClick={() => void loadCategories()}
+            className="px-2.5 py-1 rounded border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-[11px] font-medium shrink-0"
+          >
+            Retry Sync
+          </button>
         </div>
       )}
 
@@ -882,6 +943,29 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                     >
                       <GitBranch className="w-3.5 h-3.5" />
                       <span>Clone to {nextVersionLabel}</span>
+                    </button>
+                  )}
+
+                {cpCanManage &&
+                  draftCopy.status === 'retired' &&
+                  !(draftCopy.rejectionReason ?? '').startsWith('[DELETED_DRAFT]') &&
+                  !hasStagedChanges && (
+                    <button
+                      type="button"
+                      disabled={cpBusy || Boolean(existingDraftVersion || existingPendingVersion)}
+                      title={
+                        existingDraftVersion || existingPendingVersion
+                          ? `Complete or discard ${existingDraftVersion?.versionLabel ?? existingPendingVersion?.versionLabel} before restoring ${draftCopy.versionLabel}`
+                          : `Restore ${draftCopy.versionLabel} as new version ${nextVersionLabel}`
+                      }
+                      onClick={() => {
+                        setRollbackReason('');
+                        setShowRollbackModal(true);
+                      }}
+                      className="px-3.5 py-2 text-xs font-medium border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 rounded-md hover:bg-amber-100 dark:hover:bg-amber-900/40 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Restore {draftCopy.versionLabel}</span>
                     </button>
                   )}
 
@@ -1064,8 +1148,12 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
               {EDITOR_TABS.map(([id, label]) => {
                 let badge: string | null = null;
                 let badgeTone = 'text-slate-500 bg-slate-100 dark:bg-slate-800 dark:text-slate-400';
-                if (id === 'fields') badge = String(draftCopy.fields.length);
-                else if (id === 'rules') badge = String(draftCopy.rules.length);
+                if (id === 'fields') {
+                  const defByKey = new Map((detail?.fieldDefinitions ?? []).map((d) => [d.fieldKey, d]));
+                  badge = String(
+                    draftCopy.fields.filter((f) => cpShowArabic || !defByKey.get(f.fieldKey)?.isArabicField).length
+                  );
+                } else if (id === 'rules') badge = String(draftCopy.rules.length);
                 else if (id === 'gates') badge = String(draftCopy.gates.filter((g) => g.isEnabled).length);
                 else if (id === 'approvals') badge = String(draftCopy.approvals.filter((a) => a.isActive).length);
                 else if (id === 'mappings') {
@@ -1073,7 +1161,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                     badge = `${liveUnmappedCount}!`;
                     badgeTone = 'text-amber-800 bg-amber-100 dark:bg-amber-950/60 dark:text-amber-300';
                   } else {
-                    badge = String(draftCopy.mappings.length);
+                    badge = String(draftCopy.mappings.filter((m) => m.systemName !== 'imanage').length);
                   }
                 } else if (id === 'permissions') {
                   badge = String(permCopy.filter((p) => p.canInitiate).length);
@@ -1148,12 +1236,11 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
               draft={draftCopy}
               isEditable={isDraftEditable}
               canManage={cpCanManage}
-              showArabicFields={cpShowArabic}
+              showArabicFields={false}
               fieldDefinitions={detail.fieldDefinitions}
               externalColumns={detail.externalColumns}
               unmappedRequired={unmappedCols}
               permissions={permCopy}
-              compareFields={compareFields}
               onDraftChange={(updater) => setDraftCopy((prev) => (prev ? updater(prev) : prev))}
               onPermissionsChange={setPermCopy}
               onFieldCatalogCreated={(field: NbiFieldDefinition) =>
@@ -1239,6 +1326,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                   const baseOrder = prev.fields.length * 10;
                   const orderedNewFields = newCategoryFields.map((nf, i) => ({
                     ...nf,
+                    sectionKey: resolveSectionKeyForTitle(prev.fields, nf.sectionTitle),
                     displayOrder: baseOrder + (i + 1) * 10,
                   }));
                   return {
@@ -1259,11 +1347,20 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
               categoryCode={detail.category.code}
               draft={draftCopy}
               fieldDefinitions={detail.fieldDefinitions}
-              initialShowArabic={cpShowArabic}
+              initialShowArabic={false}
               catalogContext={{
-                partners: data.personas
-                  .filter((u) => userHasAnyRole(u, ['responsible_partner', 'general_counsel']))
-                  .map((u) => ({ id: u.id, name: u.name })),
+                partners:
+                  livePickers?.partners && livePickers.partners.length > 0
+                    ? livePickers.partners
+                    : data.personas
+                        .filter((u) => userHasAnyRole(u, ['responsible_partner', 'general_counsel']))
+                        .map((u) => ({ id: u.id, name: u.name })),
+                timekeepers:
+                  livePickers?.timekeepers && livePickers.timekeepers.length > 0
+                    ? livePickers.timekeepers
+                    : (data.threeECatalog?.timekeepers ?? [])
+                        .filter((t) => t.active !== false && Boolean(t.displayName))
+                        .map((t) => ({ id: t.timekeeperId || t.displayName, name: t.displayName })),
                 offices: (data.threeECatalog?.offices ?? []).map((o) => ({
                   code: o.officeCode || o.officeName,
                   name: o.officeName || o.officeCode,
@@ -1376,6 +1473,72 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                 className="px-4 py-2 text-xs font-medium bg-red-700 text-white rounded-md hover:bg-red-800 disabled:opacity-50"
               >
                 {cpBusy ? 'Deleting...' : 'Delete Draft'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Restore / Rollback Retired Version Modal */}
+      {showRollbackModal && draftCopy && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <RotateCcw className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                <span>Restore Retired Version</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowRollbackModal(false)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              {cpMakerCheckerRequired ? (
+                <>
+                  Creates a new version <span className="font-mono font-semibold">{nextVersionLabel}</span> copied from <span className="font-mono font-semibold">{draftCopy.versionLabel}</span> and submits it for independent Maker-Checker approval. In-flight requests remain pinned to their current version.
+                </>
+              ) : (
+                <>
+                  Creates a new version <span className="font-mono font-semibold">{nextVersionLabel}</span> copied from <span className="font-mono font-semibold">{draftCopy.versionLabel}</span> and publishes it immediately. The current active version is retired while in-flight requests remain pinned.
+                </>
+              )}
+            </p>
+            <label className="block space-y-1 text-xs">
+              <span className="font-medium text-slate-700 dark:text-slate-300">
+                Rollback audit reason (required, min 5 characters)
+              </span>
+              <textarea
+                rows={3}
+                value={rollbackReason}
+                onChange={(e) => setRollbackReason(e.target.value)}
+                placeholder="Explain why you are restoring this earlier version..."
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+              />
+            </label>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowRollbackModal(false)}
+                className="px-4 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={cpBusy || rollbackReason.trim().length < 5}
+                onClick={() => void handleRollbackVersion()}
+                className="px-4 py-2 text-xs font-medium bg-amber-600 text-white rounded-md hover:bg-amber-700 disabled:opacity-50"
+              >
+                {cpBusy
+                  ? 'Restoring...'
+                  : cpMakerCheckerRequired
+                    ? `Submit ${nextVersionLabel} for Approval`
+                    : `Restore & Publish ${nextVersionLabel}`}
               </button>
             </div>
           </div>

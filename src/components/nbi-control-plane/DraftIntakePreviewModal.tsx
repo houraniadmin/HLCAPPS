@@ -29,7 +29,6 @@ export function DraftIntakePreviewModal({
   categoryCode,
   draft,
   fieldDefinitions,
-  initialShowArabic,
   catalogContext,
   onClose,
 }: DraftIntakePreviewModalProps) {
@@ -39,8 +38,8 @@ export function DraftIntakePreviewModal({
   const [urgentFlag, setUrgentFlag] = useState(false);
   const [escrowFlag, setEscrowFlag] = useState(false);
   const [kycExpired, setKycExpired] = useState(false);
-  const [showArabic, setShowArabic] = useState(initialShowArabic);
-  const [adminHints, setAdminHints] = useState(true);
+  const [showArabic] = useState(false);
+  const [adminHints, setAdminHints] = useState(false);
   const [activeSectionKey, setActiveSectionKey] = useState<string | null>(null);
 
   const [sampleValues, setSampleValues] = useState<Record<string, unknown>>({
@@ -153,6 +152,7 @@ export function DraftIntakePreviewModal({
   ]);
 
   const visibleCount = evaluation?.visibleFieldKeys.length ?? draft.fields.filter((f) => f.isVisible).length;
+  const hiddenCount = evaluation?.hiddenFieldKeys.length ?? 0;
   const mandatoryCount = evaluation?.mandatoryFieldKeys.length ?? draft.fields.filter((f) => f.isMandatory).length;
   const matchedRulesCount = (evaluation?.evaluatedRulesLog ?? []).filter((r) => r.matched).length;
 
@@ -240,16 +240,12 @@ export function DraftIntakePreviewModal({
                 <span>3E KYC Expired</span>
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                <input type="checkbox" checked={showArabic} onChange={(e) => setShowArabic(e.target.checked)} />
-                <span>Arabic Fields</span>
-              </label>
-              <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input type="checkbox" checked={adminHints} onChange={(e) => setAdminHints(e.target.checked)} />
                 <span>Admin Hints &amp; Hidden Fields</span>
               </label>
             </div>
             <div className="text-[11px] font-mono text-slate-500">
-              {loading ? 'Evaluating rules...' : `${visibleCount} visible · ${mandatoryCount} mandatory · ${matchedRulesCount} rule(s) matched`}
+              {loading ? 'Evaluating rules...' : `${visibleCount} visible · ${hiddenCount} hidden · ${mandatoryCount} mandatory · ${matchedRulesCount} rule(s) matched`}
             </div>
           </div>
         </div>
