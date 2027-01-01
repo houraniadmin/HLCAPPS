@@ -16,6 +16,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { apiRequest, BootstrapPayload } from '../lib/api';
 import { userHasRole } from '../lib/roles';
 import { Elite3EClientIntelStrip } from './Elite3EClientIntelStrip';
+import { Elite3EPartyRelationshipsCard } from './nbi-intake/Elite3EPartyRelationshipsCard';
 import {
   CategoryGuidedPanel,
   type ProposedFieldUpdateEntry,
@@ -25,6 +26,8 @@ import {
   computeMissingMandatoryControlPlaneFields,
   ControlPlaneFieldsRenderer,
   groupVersionFieldsBySection,
+  resolveCategoryWizardSteps,
+  resolveFieldWizardStep,
 } from './nbi-intake/ControlPlaneFieldsRenderer';
 import {
   DynamicGatePreviewRail,
@@ -79,7 +82,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
   const activeWf = data.workflowConfigs.find((w) => w.status === 'published') ?? data.workflowConfigs[0];
   const showArabicFields = Boolean(data.complianceSettings.showArabicFields);
 
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [activeStepKey, setActiveStepKey] = useState<string>('step1');
 
   // Step 1: Request Scope & Jurisdiction
   const [requestType, setRequestType] = useState<RequestType>('new_client');
@@ -465,6 +468,30 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
     [data.personas]
   );
 
+  const liveCatalogContext = useMemo(
+    () => ({
+      partners:
+        livePickers?.partners && livePickers.partners.length > 0
+          ? livePickers.partners
+          : partners.map((p) => ({ id: p.id, name: p.name })),
+      timekeepers:
+        livePickers?.timekeepers && livePickers.timekeepers.length > 0
+          ? livePickers.timekeepers
+          : (data.threeECatalog?.timekeepers ?? [])
+              .filter((t) => t.active !== false && Boolean(t.displayName))
+              .map((t) => ({ id: t.timekeeperId || t.displayName, name: t.displayName })),
+      offices: (data.threeECatalog?.offices ?? []).map((o) => ({
+        code: o.officeCode || o.officeName,
+        name: o.officeName || o.officeCode,
+      })),
+      practices: (data.threeECatalog?.practices ?? []).map((pr) => ({
+        code: pr.practiceCode || pr.practiceName,
+        name: pr.practiceName || pr.practiceCode,
+      })),
+    }),
+    [livePickers, partners, data.threeECatalog]
+  );
+
   // Fields already rendered natively in Step 1 / Step 2 / Guided Panels to avoid duplicates
   const coreIntakeSkipKeys = useMemo(() => {
     const keys = new Set<string>([
@@ -515,13 +542,27 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
         sectionTitle: g.sectionTitle,
         count: g.fields.filter((f) => {
           if (coreIntakeSkipKeys.has(f.fieldKey)) return false;
+          if (resolveFieldWizardStep(f, requestType) !== 'step3') return false;
           const def = defByKey.get(f.fieldKey);
           if (def?.isArabicField && !showArabicFields) return false;
           return visibleSet ? visibleSet.has(f.fieldKey) : f.isVisible;
         }).length,
       }))
       .filter((g) => g.count > 0);
-  }, [activeCategorySchema, simulation, coreIntakeSkipKeys, showArabicFields]);
+  }, [activeCategorySchema, simulation, coreIntakeSkipKeys, showArabicFields, requestType]);
+
+  const orderedWizardSteps = useMemo(
+    () => resolveCategoryWizardSteps(activeCategorySchema?.version),
+    [activeCategorySchema]
+  );
+  const currentStepIdx = Math.max(
+    0,
+    orderedWizardSteps.findIndex((s) => s.stepKey === activeStepKey)
+  );
+  const currentStepObj = orderedWizardSteps[currentStepIdx] ?? orderedWizardSteps[0];
+  const resolvedStepKey = currentStepObj?.stepKey ?? 'step1';
+  const isLastWizardStep = currentStepIdx >= orderedWizardSteps.length - 1;
+  const step = resolvedStepKey === 'step1' ? 1 : resolvedStepKey === 'step2' ? 2 : resolvedStepKey === 'step3' ? 3 : resolvedStepKey === 'step4' ? 4 : 0;
   const threeEPractices = useMemo(() => {
     const fallback = ['Corporate M&A', 'Disputes & Arbitration', 'Banking & Finance', 'Real Estate'];
     const synced = data.threeECatalog?.practices ?? [];
@@ -1037,26 +1078,21 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
         </div>
 
         {/* Step Indicator */}
-        <div className="px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 grid grid-cols-4 gap-2 text-xs">
-          {(
-            [
-              [1, '1. Type & Scope'],
-              [2, '2. Parties & Joint Clients'],
-              [3, '3. Dynamic Form & AML'],
-              [4, '4. G0 Review & Submit'],
-            ] as const
-          ).map(([sNum, label]) => (
+        <div
+          className={`px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex items-center gap-2 overflow-x-auto text-xs`}
+        >
+          {orderedWizardSteps.map((ws, i) => (
             <button
-              key={sNum}
+              key={ws.stepKey}
               type="button"
-              onClick={() => setStep(sNum)}
-              className={`px-2.5 py-1.5 rounded text-left font-medium transition-colors truncate ${
-                step === sNum
+              onClick={() => setActiveStepKey(ws.stepKey)}
+              className={`px-3 py-1.5 rounded text-left font-medium transition-colors whitespace-nowrap flex-1 min-w-0 truncate ${
+                resolvedStepKey === ws.stepKey
                   ? 'bg-[#1E3A5F] text-white'
                   : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800'
               }`}
             >
-              {label}
+              {i + 1}. {ws.title}
             </button>
           ))}
         </div>
@@ -1477,6 +1513,25 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                 creditHoldAr={clientContextMetrics.overdueAr}
                 creditHoldWip={clientContextMetrics.unbilledWip}
               />
+
+              {activeCategorySchema && (
+                <ControlPlaneFieldsRenderer
+                  version={activeCategorySchema.version}
+                  fieldDefinitions={activeCategorySchema.fieldDefinitions}
+                  values={dynamicValues}
+                  onChangeValue={updateDynamicValue}
+                  evaluation={simulation}
+                  showArabicFields={showArabicFields}
+                  proposedUpdates={proposedFieldUpdates}
+                  onChangeProposed={updateProposedField}
+                  skipFieldKeys={coreIntakeSkipKeys}
+                  stepFilter="step1"
+                  categoryCode={requestType}
+                  hideWhenEmpty
+                  hideSectionHeaders
+                  catalogContext={liveCatalogContext}
+                />
+              )}
             </div>
           )}
 
@@ -1593,6 +1648,16 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                   trustBalance={clientContextMetrics.trustBalance}
                   riskBand={clientContextMetrics.riskBand}
                   activeWallsCount={clientContextMetrics.activeWallsCount}
+                />
+              )}
+
+              {(threeEClientNumber || threeEPartyId || selectedPartyId) && (
+                <Elite3EPartyRelationshipsCard
+                  activeUserId={data.activeUser.id}
+                  entityId={threeEPartyId || null}
+                  clientNumber={threeEClientNumber || null}
+                  partyId={selectedPartyId || null}
+                  name={clientNameEn || null}
                 />
               )}
 
@@ -1853,6 +1918,25 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                   <span>I explicitly confirm there are no adverse or opposing parties on this instruction (G0).</span>
                 </label>
               </div>
+
+              {activeCategorySchema && (
+                <ControlPlaneFieldsRenderer
+                  version={activeCategorySchema.version}
+                  fieldDefinitions={activeCategorySchema.fieldDefinitions}
+                  values={dynamicValues}
+                  onChangeValue={updateDynamicValue}
+                  evaluation={simulation}
+                  showArabicFields={showArabicFields}
+                  proposedUpdates={proposedFieldUpdates}
+                  onChangeProposed={updateProposedField}
+                  skipFieldKeys={coreIntakeSkipKeys}
+                  stepFilter="step2"
+                  categoryCode={requestType}
+                  hideWhenEmpty
+                  hideSectionHeaders
+                  catalogContext={liveCatalogContext}
+                />
+              )}
             </div>
           )}
 
@@ -1911,26 +1995,9 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                     onChangeProposed={updateProposedField}
                     activeSectionKey={activeStep3Section}
                     skipFieldKeys={coreIntakeSkipKeys}
-                    catalogContext={{
-                      partners:
-                        livePickers?.partners && livePickers.partners.length > 0
-                          ? livePickers.partners
-                          : partners.map((p) => ({ id: p.id, name: p.name })),
-                      timekeepers:
-                        livePickers?.timekeepers && livePickers.timekeepers.length > 0
-                          ? livePickers.timekeepers
-                          : (data.threeECatalog?.timekeepers ?? [])
-                              .filter((t) => t.active !== false && Boolean(t.displayName))
-                              .map((t) => ({ id: t.timekeeperId || t.displayName, name: t.displayName })),
-                      offices: (data.threeECatalog?.offices ?? []).map((o) => ({
-                        code: o.officeCode || o.officeName,
-                        name: o.officeName || o.officeCode,
-                      })),
-                      practices: (data.threeECatalog?.practices ?? []).map((pr) => ({
-                        code: pr.practiceCode || pr.practiceName,
-                        name: pr.practiceName || pr.practiceCode,
-                      })),
-                    }}
+                    stepFilter="step3"
+                    categoryCode={requestType}
+                    catalogContext={liveCatalogContext}
                   />
                 </div>
               )}
@@ -2206,6 +2273,25 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                 </div>
               </div>
 
+              {activeCategorySchema && (
+                <ControlPlaneFieldsRenderer
+                  version={activeCategorySchema.version}
+                  fieldDefinitions={activeCategorySchema.fieldDefinitions}
+                  values={dynamicValues}
+                  onChangeValue={updateDynamicValue}
+                  evaluation={simulation}
+                  showArabicFields={showArabicFields}
+                  proposedUpdates={proposedFieldUpdates}
+                  onChangeProposed={updateProposedField}
+                  skipFieldKeys={coreIntakeSkipKeys}
+                  stepFilter="step4"
+                  categoryCode={requestType}
+                  hideWhenEmpty
+                  hideSectionHeaders
+                  catalogContext={liveCatalogContext}
+                />
+              )}
+
               {!g0Ready && (
                 <div className="p-3 border border-amber-300 bg-amber-50 dark:bg-amber-950/30 rounded text-amber-800 dark:text-amber-300">
                   Complete any red G0 checklist items before submitting, or save as a Draft to finish later.
@@ -2213,15 +2299,44 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
               )}
             </div>
           )}
+
+          {/* Custom Wizard Step (configured in NBI Control Plane -> Manage Steps) */}
+          {step === 0 && activeCategorySchema && currentStepObj && (
+            <div className="space-y-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  {currentStepIdx + 1}. {currentStepObj.title}
+                </h3>
+                {currentStepObj.subtitle && (
+                  <p className="text-xs text-slate-500 mt-0.5">{currentStepObj.subtitle}</p>
+                )}
+              </div>
+              <ControlPlaneFieldsRenderer
+                version={activeCategorySchema.version}
+                fieldDefinitions={activeCategorySchema.fieldDefinitions}
+                values={dynamicValues}
+                onChangeValue={updateDynamicValue}
+                evaluation={simulation}
+                showArabicFields={showArabicFields}
+                proposedUpdates={proposedFieldUpdates}
+                onChangeProposed={updateProposedField}
+                skipFieldKeys={coreIntakeSkipKeys}
+                stepFilter={currentStepObj.stepKey}
+                categoryCode={requestType}
+                hideSectionHeaders
+                catalogContext={liveCatalogContext}
+              />
+            </div>
+          )}
         </div>
 
         {/* Footer Controls */}
         <div className="px-6 py-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            {step > 1 && (
+            {currentStepIdx > 0 && (
               <button
                 type="button"
-                onClick={() => setStep((s) => (s - 1) as 1 | 2 | 3 | 4)}
+                onClick={() => setActiveStepKey(orderedWizardSteps[currentStepIdx - 1].stepKey)}
                 className="px-3 py-2 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-md flex items-center gap-1"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
@@ -2245,10 +2360,10 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
             >
               Save Draft
             </button>
-            {step < 4 ? (
+            {!isLastWizardStep ? (
               <button
                 type="button"
-                onClick={() => setStep((s) => (s + 1) as 1 | 2 | 3 | 4)}
+                onClick={() => setActiveStepKey(orderedWizardSteps[currentStepIdx + 1].stepKey)}
                 className="px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white rounded-md hover:bg-[#162b47] flex items-center gap-1.5"
               >
                 <span>Next Step</span>

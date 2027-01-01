@@ -259,6 +259,7 @@ import {
 } from './src/server/nbiControlPlaneStore.ts';
 import { evaluateCategoryVersion } from './src/server/nbiRuleEngine.ts';
 import { registerNbiControlPlaneRoutes } from './src/server/nbiControlPlaneRoutes.ts';
+import { registerElite3EPartyRelationshipRoutes } from './src/server/elite3ePartyRelationships.ts';
 import type {
   AccessRecertificationRecord,
   AuditEvent,
@@ -8218,6 +8219,11 @@ async function startServer() {
     state,
     getActiveUser,
     recordAudit,
+  });
+
+  registerElite3EPartyRelationshipRoutes(app, {
+    state,
+    getActiveUser,
   });
 
   app.post('/api/admin/requests/purge-seeded', async (req: Request, res: Response) => {

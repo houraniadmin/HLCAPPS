@@ -591,6 +591,56 @@ export async function runPhase567Migration(p: Pool) {
     console.warn('Migration 0035 warning (continuing with core DB):', (err as Error).message);
   }
 
+  // Idempotently apply 0036_nbi_field_wizard_step.sql (adds wizard_step column on nbi_category_fields)
+  try {
+    const m36Check = await p.query<{ ok: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1
+          FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'nbi_category_fields'
+           AND column_name = 'wizard_step'
+      ) AS ok
+    `);
+    if (!m36Check.rows[0]?.ok) {
+      const mig36Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0036_nbi_field_wizard_step.sql'
+      );
+      if (fs.existsSync(mig36Path)) {
+        await p.query(fs.readFileSync(mig36Path, 'utf8'));
+        console.info('[DB] Applied 0036_nbi_field_wizard_step.sql (added wizard_step column on nbi_category_fields).');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0036 warning (continuing with core DB):', (err as Error).message);
+  }
+
+  // Idempotently apply 0037_nbi_wizard_steps.sql (customizable wizard_steps_jsonb & custom step keys)
+  try {
+    const m37Check = await p.query<{ ok: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1
+          FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'nbi_category_versions'
+           AND column_name = 'wizard_steps_jsonb'
+      ) AS ok
+    `);
+    if (!m37Check.rows[0]?.ok) {
+      const mig37Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0037_nbi_wizard_steps.sql'
+      );
+      if (fs.existsSync(mig37Path)) {
+        await p.query(fs.readFileSync(mig37Path, 'utf8'));
+        console.info('[DB] Applied 0037_nbi_wizard_steps.sql (added wizard_steps_jsonb and custom step keys).');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0037 warning (continuing with core DB):', (err as Error).message);
+  }
+
   // Idempotently ensure normalized NEXL CRM & BD tables, RLS, and delta checkpoint columns exist
   try {
     const { ensureNexlTablesPg } = await import('./nexlPgSync.ts');

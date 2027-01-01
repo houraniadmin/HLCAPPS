@@ -1,7 +1,7 @@
 import type { Express, Request, Response } from 'express';
 import { getUserRoles } from '../lib/roles.ts';
 import { canAccessFunction } from '../lib/accessControl.ts';
-import type { ComplianceSettings, IntakeRequest, Role, UserPersona } from '../types/domain.ts';
+import type { ComplianceSettings, IntakeRequest, PartyRelationship, Role, UserPersona } from '../types/domain.ts';
 import type { NbiCategoryStatus, NbiExternalSystem } from '../types/nbiControlPlane.ts';
 import { getCachedAccessMatrix } from './accessMatrixStore.ts';
 import { getActiveDbPool } from './db.ts';
@@ -38,12 +38,18 @@ import {
   loadLocalElite3EPartnersSnapshot,
 } from './elite3ePartnerStore.ts';
 import { loadLocalElite3EPracticesSnapshot } from './elite3ePracticeStore.ts';
+import {
+  collectDistinctLocalRoles,
+  getCachedThreeEPartyRoles,
+  refreshThreeEPartyRolesCache,
+} from './elite3ePartyRelationships.ts';
 
 export interface NbiControlPlaneRouteDeps {
   state: {
     requests: IntakeRequest[];
     complianceSettings: ComplianceSettings;
     users?: UserPersona[];
+    partyRelationships?: PartyRelationship[];
     elite3ePartners?: Array<{
       id: string;
       timekeeperId?: string | null;
@@ -489,6 +495,7 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
         versionId: req.params.versionId,
         patch: {
           notes: typeof body.notes === 'string' ? body.notes : undefined,
+          wizardSteps: Array.isArray(body.wizardSteps) ? (body.wizardSteps as never[]) : undefined,
           fields: Array.isArray(body.fields) ? (body.fields as never[]) : undefined,
           rules: Array.isArray(body.rules) ? (body.rules as never[]) : undefined,
           gates: Array.isArray(body.gates) ? (body.gates as never[]) : undefined,
@@ -1024,6 +1031,24 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
       };
     }
 
+    if (key === '3e_party_roles') {
+      const localRoles = collectDistinctLocalRoles(state.partyRelationships ?? []);
+      const resolvedRoles = getCachedThreeEPartyRoles(localRoles);
+      return {
+        key: '3e_party_roles',
+        label: 'Party Roles / Relationships (Elite 3E)',
+        source:
+          resolvedRoles.source === '3e_live'
+            ? `Elite 3E (${resolvedRoles.entitySetUsed ?? 'Live OData'})`
+            : 'Standard Legal Roles (3E fallback)',
+        suggestedFieldType: 'select',
+        options: dedupeOptions(
+          resolvedRoles.roles.map((r) => ({ value: r.value, label: r.label })),
+          true
+        ),
+      };
+    }
+
     const staticDef = STATIC_REFERENCE_DATASETS[key];
     if (staticDef) {
       return {
@@ -1043,6 +1068,7 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     '3e_timekeepers',
     '3e_offices',
     '3e_practices',
+    '3e_party_roles',
     'jurisdictions',
     'client_types',
     'risk_bands',
@@ -1069,12 +1095,19 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     res.json({ ok: true, datasets });
   });
 
-  app.get('/api/nbi-control-plane/datasets/:key/options', (req: Request, res: Response) => {
+  app.get('/api/nbi-control-plane/datasets/:key/options', async (req: Request, res: Response) => {
     const actor = getActiveUser(req);
     if (!actor || actor.role === 'none') {
       return res.status(401).json({ error: 'Authentication required.' });
     }
-    const dataset = resolveReferenceDataset(String(req.params.key ?? ''));
+    const key = String(req.params.key ?? '');
+    if (key === '3e_party_roles') {
+      await refreshThreeEPartyRolesCache({
+        actorName: actor.name,
+        localRoles: collectDistinctLocalRoles(state.partyRelationships ?? []),
+      }).catch(() => undefined);
+    }
+    const dataset = resolveReferenceDataset(key);
     if (!dataset) {
       return res.status(404).json({ error: 'Dataset not found.' });
     }

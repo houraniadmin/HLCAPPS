@@ -5,11 +5,14 @@ import type {
   NbiCategoryVersion,
   NbiEvaluationResult,
   NbiFieldDefinition,
+  NbiWizardStep,
 } from '../../types/nbiControlPlane';
 import {
   type ControlPlaneCatalogContext,
   ControlPlaneFieldsRenderer,
   groupVersionFieldsBySection,
+  resolveCategoryWizardSteps,
+  resolveFieldWizardStep,
 } from '../nbi-intake/ControlPlaneFieldsRenderer';
 
 interface DraftIntakePreviewModalProps {
@@ -40,6 +43,7 @@ export function DraftIntakePreviewModal({
   const [kycExpired, setKycExpired] = useState(false);
   const [showArabic] = useState(false);
   const [adminHints, setAdminHints] = useState(false);
+  const [activeStepFilter, setActiveStepFilter] = useState<NbiWizardStep | null>(null);
   const [activeSectionKey, setActiveSectionKey] = useState<string | null>(null);
 
   const [sampleValues, setSampleValues] = useState<Record<string, unknown>>({
@@ -53,7 +57,18 @@ export function DraftIntakePreviewModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const sections = useMemo(() => groupVersionFieldsBySection(draft), [draft]);
+  const wizardSteps = useMemo(() => resolveCategoryWizardSteps(draft), [draft]);
+
+  const sections = useMemo(() => {
+    const all = groupVersionFieldsBySection(draft);
+    if (!activeStepFilter) return all;
+    return all
+      .map((s) => ({
+        ...s,
+        fields: s.fields.filter((f) => resolveFieldWizardStep(f, categoryCode) === activeStepFilter),
+      }))
+      .filter((s) => s.fields.length > 0);
+  }, [draft, activeStepFilter, categoryCode]);
 
   function handleClientTypeChange(val: string) {
     setClientType(val);
@@ -250,36 +265,72 @@ export function DraftIntakePreviewModal({
           </div>
         </div>
 
-        {/* Section Step Switcher */}
-        {sections.length > 1 && (
-          <div className="px-5 py-2 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto text-xs">
+        {/* Wizard Step & Section Switcher */}
+        <div className="px-5 py-2 border-b border-slate-200 dark:border-slate-800 space-y-1.5 text-xs">
+          <div className="flex items-center gap-1.5 overflow-x-auto">
+            <span className="text-[11px] text-slate-500 mr-1 shrink-0">Wizard Step:</span>
             <button
               type="button"
-              onClick={() => setActiveSectionKey(null)}
+              onClick={() => {
+                setActiveStepFilter(null);
+                setActiveSectionKey(null);
+              }}
               className={`px-2.5 py-1 rounded whitespace-nowrap ${
-                activeSectionKey === null
+                activeStepFilter === null
                   ? 'bg-[#1E3A5F] text-white font-medium'
                   : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
-              All Sections ({sections.length})
+              All Steps
             </button>
-            {sections.map((sec, idx) => (
+            {wizardSteps.map((ws, i) => (
               <button
-                key={sec.sectionKey}
+                key={ws.stepKey}
                 type="button"
-                onClick={() => setActiveSectionKey(sec.sectionKey)}
+                onClick={() => {
+                  setActiveStepFilter(ws.stepKey);
+                  setActiveSectionKey(null);
+                }}
                 className={`px-2.5 py-1 rounded whitespace-nowrap ${
-                  activeSectionKey === sec.sectionKey
+                  activeStepFilter === ws.stepKey
                     ? 'bg-[#1E3A5F] text-white font-medium'
                     : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
-                {idx + 1}. {sec.sectionTitle}
+                {i + 1}. {ws.title}
               </button>
             ))}
           </div>
-        )}
+          {(activeStepFilter === 'step3' || activeStepFilter === null) && sections.length > 1 && (
+            <div className="flex items-center gap-1.5 overflow-x-auto">
+              <button
+                type="button"
+                onClick={() => setActiveSectionKey(null)}
+                className={`px-2.5 py-0.5 rounded whitespace-nowrap text-[11px] ${
+                  activeSectionKey === null
+                    ? 'bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900 font-medium'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                All Sections ({sections.length})
+              </button>
+              {sections.map((sec, idx) => (
+                <button
+                  key={sec.sectionKey}
+                  type="button"
+                  onClick={() => setActiveSectionKey(sec.sectionKey)}
+                  className={`px-2.5 py-0.5 rounded whitespace-nowrap text-[11px] ${
+                    activeSectionKey === sec.sectionKey
+                      ? 'bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900 font-medium'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {idx + 1}. {sec.sectionTitle}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
 
         {/* Scrollable Form Preview */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
@@ -348,7 +399,10 @@ export function DraftIntakePreviewModal({
             evaluation={evaluation}
             showArabicFields={showArabic}
             adminHints={adminHints}
-            activeSectionKey={activeSectionKey}
+            activeSectionKey={activeStepFilter === 'step3' || !activeStepFilter ? activeSectionKey : null}
+            stepFilter={activeStepFilter}
+            categoryCode={categoryCode}
+            hideSectionHeaders={Boolean(activeStepFilter && activeStepFilter !== 'step3')}
             catalogContext={catalogContext}
           />
 

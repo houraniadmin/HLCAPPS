@@ -71,6 +71,16 @@ export interface NbiFieldDefinition {
   updatedAt: string;
 }
 
+export type NbiWizardStep = 'step1' | 'step2' | 'step3' | 'step4' | (string & {});
+
+export interface NbiWizardStepConfig {
+  stepKey: NbiWizardStep;
+  title: string;
+  subtitle?: string;
+  displayOrder: number;
+  isCore?: boolean;
+}
+
 export interface NbiCategoryFieldConfig {
   id: string;
   categoryVersionId: string;
@@ -78,6 +88,7 @@ export interface NbiCategoryFieldConfig {
   fieldKey: string;
   sectionKey: string;
   sectionTitle: string;
+  wizardStep?: NbiWizardStep;
   displayOrder: number;
   isVisible: boolean;
   isMandatory: boolean;
@@ -239,6 +250,7 @@ export interface NbiCategoryVersion {
   retiredAt?: string;
   createdAt: string;
   updatedAt: string;
+  wizardSteps?: NbiWizardStepConfig[];
   fields: NbiCategoryFieldConfig[];
   rules: NbiCategoryRule[];
   gates: NbiCategoryGateConfig[];

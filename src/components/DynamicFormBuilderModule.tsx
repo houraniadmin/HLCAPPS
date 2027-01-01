@@ -303,6 +303,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
           method: 'PUT',
           body: JSON.stringify({
             notes: draftCopy.notes,
+            wizardSteps: draftCopy.wizardSteps,
             fields: payloadFields,
             rules: payloadRules,
             gates: payloadGates,
@@ -601,6 +602,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
       draftCopy &&
       JSON.stringify({
         notes: draftCopy.notes,
+        wizardSteps: draftCopy.wizardSteps ?? null,
         fields: draftCopy.fields,
         rules: draftCopy.rules,
         gates: draftCopy.gates,
@@ -609,6 +611,7 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
       }) !==
         JSON.stringify({
           notes: baseVersion.notes,
+          wizardSteps: baseVersion.wizardSteps ?? null,
           fields: baseVersion.fields,
           rules: baseVersion.rules,
           gates: baseVersion.gates,

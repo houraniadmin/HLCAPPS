@@ -6,6 +6,8 @@ import type {
   NbiEvaluationResult,
   NbiFieldDefinition,
   NbiFieldType,
+  NbiWizardStep,
+  NbiWizardStepConfig,
 } from '../../types/nbiControlPlane';
 import {
   type ProposedFieldUpdateEntry,
@@ -31,8 +33,87 @@ interface ControlPlaneFieldsRendererProps {
   adminHints?: boolean;
   activeSectionKey?: string | null;
   skipFieldKeys?: Set<string>;
+  stepFilter?: NbiWizardStep | null;
+  categoryCode?: string;
+  hideWhenEmpty?: boolean;
+  hideSectionHeaders?: boolean;
   catalogContext?: ControlPlaneCatalogContext;
   readOnly?: boolean;
+}
+
+export const DEFAULT_WIZARD_STEPS: NbiWizardStepConfig[] = [
+  { stepKey: 'step1', title: 'Scope & Jurisdiction', subtitle: 'Core fields', displayOrder: 10, isCore: true },
+  { stepKey: 'step2', title: 'Client & Parties', subtitle: 'Core fields', displayOrder: 20, isCore: true },
+  { stepKey: 'step3', title: 'Dynamic Fields & AML', subtitle: 'Custom & 3E fields', displayOrder: 30, isCore: true },
+  { stepKey: 'step4', title: 'Review & Submit', subtitle: 'Summary & G0', displayOrder: 40, isCore: true },
+];
+
+export function resolveCategoryWizardSteps(
+  version?: Pick<NbiCategoryVersion, 'wizardSteps'> | null
+): NbiWizardStepConfig[] {
+  const raw = version?.wizardSteps;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return DEFAULT_WIZARD_STEPS.map((s) => ({ ...s }));
+  }
+  const byKey = new Map<string, NbiWizardStepConfig>();
+  for (const s of raw) {
+    if (!s?.stepKey || !s?.title?.trim()) continue;
+    byKey.set(s.stepKey, {
+      ...s,
+      isCore: DEFAULT_WIZARD_STEPS.some((d) => d.stepKey === s.stepKey),
+    });
+  }
+  for (const core of DEFAULT_WIZARD_STEPS) {
+    if (!byKey.has(core.stepKey)) byKey.set(core.stepKey, { ...core });
+  }
+  return Array.from(byKey.values()).sort((a, b) => a.displayOrder - b.displayOrder);
+}
+
+export const STEP_1_CORE_KEYS = new Set([
+  'office',
+  'practice_area',
+  'responsible_partner_id',
+  'jurisdiction',
+  'matter_title',
+  'scope_summary',
+  'estimated_value_aed',
+]);
+
+export const STEP_2_CORE_KEYS = new Set([
+  'client_lookup',
+  'existing_matter_number',
+  'client_name_en',
+  'client_name_ar',
+  'client_type',
+]);
+
+export const STEP_4_CLOSURE_CORE_KEYS = new Set([
+  'trust_balance_aed',
+  'unbilled_wip_aed',
+  'overdue_ar_aed',
+  'retention_years',
+  'finance_signoff_confirmed',
+  'legal_hold_active',
+]);
+
+export function isCoreFixedWizardField(fieldKey: string, categoryCode?: string): boolean {
+  if (STEP_1_CORE_KEYS.has(fieldKey)) return true;
+  if (STEP_2_CORE_KEYS.has(fieldKey)) return true;
+  if (categoryCode === 'matter_closure' && STEP_4_CLOSURE_CORE_KEYS.has(fieldKey)) return true;
+  return false;
+}
+
+export function resolveFieldWizardStep(
+  field: Pick<NbiCategoryFieldConfig, 'fieldKey' | 'wizardStep'>,
+  categoryCode?: string
+): NbiWizardStep {
+  if (STEP_1_CORE_KEYS.has(field.fieldKey)) return 'step1';
+  if (STEP_2_CORE_KEYS.has(field.fieldKey)) return 'step2';
+  if (categoryCode === 'matter_closure' && STEP_4_CLOSURE_CORE_KEYS.has(field.fieldKey)) return 'step4';
+  if (typeof field.wizardStep === 'string' && /^[a-z0-9][a-z0-9_]{1,39}$/.test(field.wizardStep.trim().toLowerCase())) {
+    return field.wizardStep.trim().toLowerCase();
+  }
+  return 'step3';
 }
 
 export interface RenderedSectionGroup {
@@ -132,6 +213,10 @@ export function ControlPlaneFieldsRenderer({
   adminHints = false,
   activeSectionKey = null,
   skipFieldKeys,
+  stepFilter = null,
+  categoryCode,
+  hideWhenEmpty = false,
+  hideSectionHeaders = false,
   catalogContext,
   readOnly = false,
 }: ControlPlaneFieldsRendererProps) {
@@ -410,6 +495,7 @@ export function ControlPlaneFieldsRenderer({
   const renderedBlocks = filteredSections.map((sec) => {
     const items = sec.fields
       .filter((fc) => !skipFieldKeys?.has(fc.fieldKey))
+      .filter((fc) => !stepFilter || resolveFieldWizardStep(fc, categoryCode) === stepFilter)
       .map((fc) => {
         const def = defByKey.get(fc.fieldKey);
         const hiddenByArabic = Boolean(def?.isArabicField && !showArabicFields);
@@ -427,16 +513,18 @@ export function ControlPlaneFieldsRenderer({
         key={sec.sectionKey}
         className="p-4 border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40 rounded-lg space-y-3"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
-          <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-            {sec.sectionTitle}
-          </h4>
-          {adminHints && (
-            <span className="text-[10px] font-mono text-slate-400">
-              section: {sec.sectionKey}
-            </span>
-          )}
-        </div>
+        {!hideSectionHeaders && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
+            <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+              {sec.sectionTitle}
+            </h4>
+            {adminHints && (
+              <span className="text-[10px] font-mono text-slate-400">
+                section: {sec.sectionKey}
+              </span>
+            )}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {items.map(({ fc, def, hiddenByArabic, isVisible, isMandatory }) => {
@@ -524,6 +612,7 @@ export function ControlPlaneFieldsRenderer({
   });
 
   if (!anyRendered) {
+    if (hideWhenEmpty) return null;
     return (
       <div className="p-5 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg text-center text-xs text-slate-500">
         No visible fields match the current rules and filter settings.

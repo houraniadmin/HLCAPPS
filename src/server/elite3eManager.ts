@@ -1484,6 +1484,7 @@ export async function executeODataPreviewGet(params: {
   entitySet: string;
   filter?: string;
   select?: string;
+  expand?: string;
   top?: number;
   skip?: number;
   actorName: string;
@@ -1493,6 +1494,10 @@ export async function executeODataPreviewGet(params: {
   const entitySet = normalizeEntitySetName(params.entitySet);
   if (!/^[A-Za-z_][A-Za-z0-9_]{0,80}$/.test(entitySet)) {
     return { ok: false, status: 400, diagnostic: 'Invalid OData entity set name.', error: 'Use alphanumeric entity set names only.' };
+  }
+  const cleanExpand = params.expand?.trim() ?? '';
+  if (cleanExpand && !/^[A-Za-z_][A-Za-z0-9_]{0,60}(?:,[A-Za-z_][A-Za-z0-9_]{0,60}){0,4}$/.test(cleanExpand)) {
+    return { ok: false, status: 400, diagnostic: 'Invalid OData $expand parameter.', error: 'Use alphanumeric navigation property names only.' };
   }
   const tokenRes = await acquireIndependentToken(cfg, params.actorName);
   if (!tokenRes.ok) {
@@ -1506,6 +1511,7 @@ export async function executeODataPreviewGet(params: {
   const qp = new URLSearchParams();
   if (params.filter?.trim()) qp.set('$filter', params.filter.trim());
   if (params.select?.trim()) qp.set('$select', params.select.trim());
+  if (cleanExpand) qp.set('$expand', cleanExpand);
   const safeTop = Math.max(1, Math.min(50, Math.round(params.top ?? 10)));
   qp.set('$top', String(safeTop));
   if (params.skip && params.skip > 0) qp.set('$skip', String(Math.round(params.skip)));

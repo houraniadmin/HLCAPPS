@@ -10,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   X,
@@ -33,11 +34,16 @@ import type {
   NbiRuleLeafCondition,
   NbiRuleOperator,
   NbiRuleType,
+  NbiWizardStep,
 } from '../../types/nbiControlPlane';
 import { ROLE_DISPLAY_LABELS } from './types';
 import { ManageSectionsModal } from './ManageSectionsModal';
+import { ManageStepsModal } from './ManageStepsModal';
 import {
+  isCoreFixedWizardField,
   normalizeSectionTitleKey,
+  resolveCategoryWizardSteps,
+  resolveFieldWizardStep,
   resolveSectionKeyForTitle,
 } from '../nbi-intake/ControlPlaneFieldsRenderer';
 
@@ -269,8 +275,9 @@ export function ControlPlaneEditorTabs({
   // Add existing field picker
   const [pickFieldKey, setPickFieldKey] = useState('');
   const [pickSectionTitle, setPickSectionTitle] = useState('General Details');
-  const [stepFilter, setStepFilter] = useState<'all' | 'step1' | 'step2' | 'step3' | 'step4'>('all');
+  const [stepFilter, setStepFilter] = useState<string>('all');
   const [subTabFilter, setSubTabFilter] = useState<string | null>(null);
+  const [showManageSteps, setShowManageSteps] = useState(false);
   const [showManageSections, setShowManageSections] = useState(false);
   const [customSectionTitles, setCustomSectionTitles] = useState<string[]>([]);
 
@@ -833,50 +840,22 @@ export function ControlPlaneEditorTabs({
   // RENDER
   // =======================================================================
 
-  const STEP_1_KEYS = new Set([
-    'office',
-    'practice_area',
-    'responsible_partner_id',
-    'jurisdiction',
-    'matter_title',
-    'scope_summary',
-    'estimated_value_aed',
-  ]);
-  const STEP_2_KEYS = new Set([
-    'client_lookup',
-    'existing_matter_number',
-    'client_name_en',
-    'client_name_ar',
-    'client_type',
-  ]);
-  const STEP_4_CLOSURE_KEYS = new Set([
-    'trust_balance_aed',
-    'unbilled_wip_aed',
-    'overdue_ar_aed',
-    'retention_years',
-    'finance_signoff_confirmed',
-    'legal_hold_active',
-  ]);
-
-  function getWizardStep(fieldKey: string): 'step1' | 'step2' | 'step3' | 'step4' {
-    if (STEP_1_KEYS.has(fieldKey)) return 'step1';
-    if (STEP_2_KEYS.has(fieldKey)) return 'step2';
-    if (categoryCode === 'matter_closure' && STEP_4_CLOSURE_KEYS.has(fieldKey)) return 'step4';
-    return 'step3';
-  }
-
   if (activeTab === 'fields') {
+    const wizardSteps = resolveCategoryWizardSteps(draft);
+    const wizardStepIndexByKey = new Map(wizardSteps.map((s, i) => [s.stepKey, i]));
+    const wizardStepByKey = new Map(wizardSteps.map((s) => [s.stepKey, s]));
     const inScopeFields = orderedFields.filter((fc) => {
       if (showArabicFields) return true;
       return !fieldDefByKey.get(fc.fieldKey)?.isArabicField;
     });
 
-    const stepCounts = { step1: 0, step2: 0, step3: 0, step4: 0 };
+    const stepCounts: Record<string, number> = {};
     const step3SubTabCounts = new Map<string, { title: string; count: number }>();
     for (const fc of inScopeFields) {
-      const ws = getWizardStep(fc.fieldKey);
-      stepCounts[ws] += 1;
-      if (ws === 'step3') {
+      const ws = resolveFieldWizardStep(fc, categoryCode);
+      const bucket = wizardStepByKey.has(ws) ? ws : 'step3';
+      stepCounts[bucket] = (stepCounts[bucket] ?? 0) + 1;
+      if (bucket === 'step3') {
         const key = normalizeSectionTitleKey(fc.sectionTitle || 'General Details');
         const cur = step3SubTabCounts.get(key);
         if (cur) cur.count += 1;
@@ -886,7 +865,7 @@ export function ControlPlaneEditorTabs({
     const step3SubTabs = Array.from(step3SubTabCounts.entries());
 
     const filteredFields = inScopeFields.filter((fc) => {
-      const ws = getWizardStep(fc.fieldKey);
+      const ws = resolveFieldWizardStep(fc, categoryCode);
       if (stepFilter !== 'all' && ws !== stepFilter) return false;
       if (subTabFilter && ws === 'step3') {
         const key = normalizeSectionTitleKey(fc.sectionTitle || 'General Details');
@@ -906,11 +885,20 @@ export function ControlPlaneEditorTabs({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => setShowManageSteps(true)}
+              className="px-3.5 py-2 text-xs font-medium border border-[#1E3A5F] text-[#1E3A5F] dark:border-sky-500 dark:text-sky-400 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>Manage Steps</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setShowManageSections(true)}
+              title="Optional: group Step 3 fields into sub-tabs"
               className="px-3.5 py-2 text-xs font-medium border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
             >
               <Layers className="w-3.5 h-3.5" />
-              <span>Manage Sections</span>
+              <span>Manage Sub-Tabs</span>
             </button>
             {onOpen3EBrowser && (
               <button
@@ -945,7 +933,7 @@ export function ControlPlaneEditorTabs({
                 New Intake Wizard Step Map
               </h4>
               <p className="text-[11px] text-slate-500">
-                Click any step to inspect the fields mapped to that intake tab. All custom &amp; 3E fields render in Step 3 grouped by their Section / Sub-Tab.
+                Click any step to inspect its fields. Use the <strong>Wizard Tab</strong> dropdown in each row to place custom &amp; 3E fields inside Step 1, 2, 3, or 4.
               </p>
             </div>
             <button
@@ -965,21 +953,19 @@ export function ControlPlaneEditorTabs({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-            {(
-              [
-                ['step1', '1. Scope & Jurisdiction', 'Core fields', stepCounts.step1],
-                ['step2', '2. Client & Parties', 'Core fields', stepCounts.step2],
-                ['step3', '3. Dynamic Fields & AML', `${step3SubTabs.length} sub-tab(s)`, stepCounts.step3],
-                ['step4', '4. Review & Submit', categoryCode === 'matter_closure' ? 'Closure checks' : 'Summary & G0', stepCounts.step4],
-              ] as const
-            ).map(([key, title, subtitle, count]) => {
-              const active = stepFilter === key;
+            {wizardSteps.map((wsObj, idx) => {
+              const active = stepFilter === wsObj.stepKey;
+              const count = stepCounts[wsObj.stepKey] ?? 0;
+              const subtitle =
+                wsObj.stepKey === 'step3' && step3SubTabs.length > 0
+                  ? `${step3SubTabs.length} optional sub-tab(s)`
+                  : wsObj.subtitle || (wsObj.isCore ? 'Core step' : 'Custom step');
               return (
                 <button
-                  key={key}
+                  key={wsObj.stepKey}
                   type="button"
                   onClick={() => {
-                    setStepFilter(key);
+                    setStepFilter(wsObj.stepKey);
                     setSubTabFilter(null);
                   }}
                   className={`text-left p-2.5 rounded-md border transition-colors ${
@@ -989,12 +975,14 @@ export function ControlPlaneEditorTabs({
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">{title}</span>
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {idx + 1}. {wsObj.title}
+                    </span>
                     <span className="text-xs font-mono font-semibold tabular-nums text-[#1E3A5F] dark:text-sky-400">
                       {count}
                     </span>
                   </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">{subtitle}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5 truncate">{subtitle}</div>
                 </button>
               );
             })}
@@ -1045,8 +1033,8 @@ export function ControlPlaneEditorTabs({
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-slate-500">
                   {isEditable && <th className="py-2.5 px-2 font-medium text-center w-14">Order</th>}
                   <th className="py-2.5 px-4 font-medium">Field, Label &amp; 3E Mapping</th>
-                  <th className="py-2.5 px-3 font-medium whitespace-nowrap">Wizard Tab</th>
-                  <th className="py-2.5 px-3 font-medium">Section / Sub-Tab</th>
+                  <th className="py-2.5 px-3 font-medium whitespace-nowrap">Wizard Step</th>
+                  <th className="py-2.5 px-3 font-medium">Sub-Tab <span className="text-[10px] font-normal text-slate-400">(Step 3 optional)</span></th>
                   <th className="py-2.5 px-2 font-medium text-center">Visible</th>
                   <th className="py-2.5 px-2 font-medium text-center">Mandatory</th>
                   <th className="py-2.5 px-2 font-medium text-center">3E Synced</th>
@@ -1067,15 +1055,17 @@ export function ControlPlaneEditorTabs({
                   const def = fieldDefByKey.get(f.fieldKey);
                   const hiddenBySetting = Boolean(def?.isArabicField && !showArabicFields);
                   const mappedCols = mapped3EByFieldKey.get(f.fieldKey) ?? [];
-                  const ws = getWizardStep(f.fieldKey);
+                  const rawWs = resolveFieldWizardStep(f, categoryCode);
+                  const ws = wizardStepByKey.has(rawWs) ? rawWs : 'step3';
+                  const wsIdx = wizardStepIndexByKey.get(ws) ?? 2;
+                  const wsObj = wizardStepByKey.get(ws);
+                  const isCoreLocked = isCoreFixedWizardField(f.fieldKey, categoryCode);
                   const wsMeta =
-                    ws === 'step1'
-                      ? { label: 'Step 1 · Scope', cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300' }
-                      : ws === 'step2'
-                        ? { label: 'Step 2 · Client', cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300' }
-                        : ws === 'step4'
-                          ? { label: 'Step 4 · Review', cls: 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300' }
-                          : { label: 'Step 3 · Dynamic', cls: 'bg-sky-50 text-[#1E3A5F] dark:bg-sky-950/40 dark:text-sky-300' };
+                    ws === 'step1' || ws === 'step2'
+                      ? { label: `${wsIdx + 1}. ${wsObj?.title ?? ws}`, cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300' }
+                      : ws === 'step4'
+                        ? { label: `${wsIdx + 1}. ${wsObj?.title ?? ws}`, cls: 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300' }
+                        : { label: `${wsIdx + 1}. ${wsObj?.title ?? ws}`, cls: 'bg-sky-50 text-[#1E3A5F] dark:bg-sky-950/40 dark:text-sky-300' };
                   return (
                     <tr
                       key={f.id}
@@ -1161,9 +1151,36 @@ export function ControlPlaneEditorTabs({
                         </div>
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
-                        <span className={`inline-block px-2 py-0.5 rounded text-[11px] font-medium ${wsMeta.cls}`}>
-                          {wsMeta.label}
-                        </span>
+                        {isEditable && !isCoreLocked ? (
+                          <select
+                            aria-label={`Wizard tab for ${f.fieldKey}`}
+                            value={ws}
+                            onChange={(e) =>
+                              updateFieldRow(f.id, {
+                                wizardStep: e.target.value as NbiWizardStep,
+                              })
+                            }
+                            className={`px-2 py-1 rounded text-[11px] font-medium border border-slate-200 dark:border-slate-700 ${wsMeta.cls}`}
+                          >
+                            {wizardSteps.map((s, i) => (
+                              <option key={s.stepKey} value={s.stepKey}>
+                                {i + 1}. {s.title}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span
+                            title={
+                              isCoreLocked
+                                ? 'Built-in core field rendered natively in this Wizard step'
+                                : undefined
+                            }
+                            className={`inline-block px-2 py-0.5 rounded text-[11px] font-medium ${wsMeta.cls}`}
+                          >
+                            {wsMeta.label}
+                            {isCoreLocked && isEditable ? ' (core)' : ''}
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3">
                         <input
@@ -1515,6 +1532,30 @@ export function ControlPlaneEditorTabs({
               </div>
             </div>
           </div>
+        )}
+
+        {showManageSteps && (
+          <ManageStepsModal
+            categoryCode={categoryCode}
+            steps={wizardSteps}
+            fields={draft.fields}
+            fieldDefinitions={fieldDefinitions}
+            isEditable={isEditable}
+            onSaveSteps={(nextSteps, nextFields) => {
+              onDraftChange((prev) => ({
+                ...prev,
+                wizardSteps: nextSteps,
+                fields: nextFields,
+              }));
+              setStepFilter('all');
+              setSubTabFilter(null);
+              onFeedback({
+                type: 'success',
+                msg: 'Updated wizard steps. Remember to Save Draft and Publish to apply changes live.',
+              });
+            }}
+            onClose={() => setShowManageSteps(false)}
+          />
         )}
 
         {showManageSections && (

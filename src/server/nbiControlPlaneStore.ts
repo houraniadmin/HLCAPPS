@@ -17,6 +17,7 @@ import type {
   NbiExternalSystem,
   NbiFieldDefinition,
   NbiIntakeCategory,
+  NbiWizardStepConfig,
 } from '../types/nbiControlPlane.ts';
 import {
   readEncryptedTextFile,
@@ -1484,15 +1485,58 @@ async function applySessionActorGucs(
   );
 }
 
+const CORE_STEP_DEFAULTS: NbiWizardStepConfig[] = [
+  { stepKey: 'step1', title: 'Scope & Jurisdiction', subtitle: 'Core fields', displayOrder: 10, isCore: true },
+  { stepKey: 'step2', title: 'Client & Parties', subtitle: 'Core fields', displayOrder: 20, isCore: true },
+  { stepKey: 'step3', title: 'Dynamic Fields & AML', subtitle: 'Custom & 3E fields', displayOrder: 30, isCore: true },
+  { stepKey: 'step4', title: 'Review & Submit', subtitle: 'Summary & G0', displayOrder: 40, isCore: true },
+];
+const CORE_STEP_KEYS = new Set(['step1', 'step2', 'step3', 'step4']);
+
+function normalizeWizardStep(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase();
+  if (/^[a-z0-9][a-z0-9_]{1,39}$/.test(clean)) return clean;
+  return undefined;
+}
+
+function normalizeWizardSteps(raw: unknown): NbiWizardStepConfig[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const byKey = new Map<string, NbiWizardStepConfig>();
+  raw.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const obj = item as Partial<NbiWizardStepConfig>;
+    const key = normalizeWizardStep(obj.stepKey);
+    if (!key || byKey.has(key)) return;
+    const fallbackCore = CORE_STEP_DEFAULTS.find((c) => c.stepKey === key);
+    const title = String(obj.title ?? fallbackCore?.title ?? key).trim().slice(0, 60);
+    if (!title) return;
+    byKey.set(key, {
+      stepKey: key,
+      title,
+      subtitle: typeof obj.subtitle === 'string' ? obj.subtitle.trim().slice(0, 80) : fallbackCore?.subtitle,
+      displayOrder: Number.isFinite(Number(obj.displayOrder)) ? Number(obj.displayOrder) : (idx + 1) * 10,
+      isCore: CORE_STEP_KEYS.has(key),
+    });
+  });
+  if (byKey.size === 0) return undefined;
+  for (const core of CORE_STEP_DEFAULTS) {
+    if (!byKey.has(core.stepKey)) {
+      byKey.set(core.stepKey, { ...core });
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => a.displayOrder - b.displayOrder);
+}
+
 async function upsertVersionChildrenPg(client: PoolClient, v: NbiCategoryVersion): Promise<void> {
   await client.query(`DELETE FROM public.nbi_category_fields WHERE category_version_id = $1`, [v.id]);
   for (const f of v.fields) {
     await client.query(
       `INSERT INTO public.nbi_category_fields (
-         id, category_version_id, field_id, section_key, section_title, display_order,
+         id, category_version_id, field_id, section_key, section_title, wizard_step, display_order,
          is_visible, is_mandatory, is_readonly_synced, allow_propose_update,
          default_value_jsonb, override_label_en, override_label_ar, override_help_text
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15)
        ON CONFLICT (category_version_id, field_id) DO NOTHING`,
       [
         f.id,
@@ -1500,6 +1544,7 @@ async function upsertVersionChildrenPg(client: PoolClient, v: NbiCategoryVersion
         f.fieldId,
         f.sectionKey,
         f.sectionTitle,
+        normalizeWizardStep(f.wizardStep) ?? null,
         f.displayOrder,
         f.isVisible,
         f.isMandatory,
@@ -1824,6 +1869,7 @@ async function loadSnapshotFromPg(pool: Pool): Promise<NbiControlPlaneStoreSnaps
       fieldKey: defKeyById.get(r.field_id) ?? r.field_id,
       sectionKey: r.section_key,
       sectionTitle: r.section_title,
+      wizardStep: normalizeWizardStep(r.wizard_step),
       displayOrder: Number(r.display_order),
       isVisible: Boolean(r.is_visible),
       isMandatory: Boolean(r.is_mandatory),
@@ -1953,6 +1999,7 @@ async function loadSnapshotFromPg(pool: Pool): Promise<NbiControlPlaneStoreSnaps
     retiredAt: r.retired_at ? new Date(r.retired_at).toISOString() : undefined,
     createdAt: new Date(r.created_at).toISOString(),
     updatedAt: new Date(r.updated_at).toISOString(),
+    wizardSteps: normalizeWizardSteps(r.wizard_steps_jsonb),
     fields: fieldsByVer.get(r.id) ?? [],
     rules: rulesByVer.get(r.id) ?? [],
     gates: gatesByVer.get(r.id) ?? [],
@@ -2390,6 +2437,7 @@ export async function createDraftVersionFromExisting(
     draftedByName: params.actor.name,
     createdAt: now,
     updatedAt: now,
+    wizardSteps: source?.wizardSteps ? source.wizardSteps.map((s) => ({ ...s })) : undefined,
     fields: (source?.fields ?? []).map((f) => ({ ...f, id: uid('cf'), categoryVersionId: id })),
     rules: (source?.rules ?? []).map((r) => ({ ...r, id: uid('cr'), categoryVersionId: id })),
     gates: source?.gates.length
@@ -2428,9 +2476,22 @@ export async function createDraftVersionFromExisting(
         await client.query(
           `INSERT INTO public.nbi_category_versions (
              id, category_id, version_number, version_label, workflow_version, status, notes,
-             drafted_by, drafted_by_name, created_at, updated_at
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11::timestamptz)`,
-          [cloned.id, cloned.categoryId, cloned.versionNumber, cloned.versionLabel, cloned.workflowVersion, cloned.status, cloned.notes, cloned.draftedBy, cloned.draftedByName, now, now]
+             wizard_steps_jsonb, drafted_by, drafted_by_name, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11::timestamptz,$12::timestamptz)`,
+          [
+            cloned.id,
+            cloned.categoryId,
+            cloned.versionNumber,
+            cloned.versionLabel,
+            cloned.workflowVersion,
+            cloned.status,
+            cloned.notes,
+            cloned.wizardSteps ? JSON.stringify(cloned.wizardSteps) : null,
+            cloned.draftedBy,
+            cloned.draftedByName,
+            now,
+            now,
+          ]
         );
         await upsertVersionChildrenPg(client, cloned);
         await client.query('COMMIT');
@@ -2462,6 +2523,7 @@ export async function updateDraftVersion(
     versionId: string;
     patch: {
       notes?: string;
+      wizardSteps?: NbiWizardStepConfig[];
       fields?: NbiCategoryFieldConfig[];
       rules?: NbiCategoryRule[];
       gates?: NbiCategoryGateConfig[];
@@ -2482,11 +2544,16 @@ export async function updateDraftVersion(
   const next: NbiCategoryVersion = {
     ...ver,
     notes: params.patch.notes !== undefined ? String(params.patch.notes) : ver.notes,
+    wizardSteps:
+      params.patch.wizardSteps !== undefined
+        ? normalizeWizardSteps(params.patch.wizardSteps)
+        : ver.wizardSteps,
     fields: params.patch.fields
       ? params.patch.fields.map((f, i) => ({
           ...f,
           id: f.id || uid('cf'),
           categoryVersionId: ver.id,
+          wizardStep: normalizeWizardStep(f.wizardStep),
           displayOrder: Number.isFinite(f.displayOrder) ? f.displayOrder : (i + 1) * 10,
         }))
       : ver.fields,
@@ -2523,9 +2590,10 @@ export async function updateDraftVersion(
       await client.query(
         `UPDATE public.nbi_category_versions
             SET notes = $1,
-                updated_at = $2::timestamptz
-          WHERE id = $3 AND status = 'draft'`,
-        [next.notes, now, ver.id]
+                wizard_steps_jsonb = $2::jsonb,
+                updated_at = $3::timestamptz
+          WHERE id = $4 AND status = 'draft'`,
+        [next.notes, next.wizardSteps ? JSON.stringify(next.wizardSteps) : null, now, ver.id]
       );
       await upsertVersionChildrenPg(client, next);
       await client.query('COMMIT');
