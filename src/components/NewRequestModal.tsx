@@ -60,6 +60,15 @@ interface JointClientDraft {
   consentSigned: boolean;
 }
 
+interface AdditionalPartyDraft {
+  id: string;
+  nameEn: string;
+  nameAr: string;
+  role: string;
+  country: string;
+  identifier: string;
+}
+
 function sectionMatches(
   section: DynamicFormSectionConfig,
   requestType: RequestType,
@@ -194,6 +203,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
 
   // Step 3: Dynamic Form Fields & AML Inputs
   const [dynamicFields, setDynamicFields] = useState<Record<string, string | number | boolean>>({});
+  const [additionalParties, setAdditionalParties] = useState<AdditionalPartyDraft[]>([]);
   const [activeStep3Section, setActiveStep3Section] = useState<string | null>(null);
   const [serviceComplexity, setServiceComplexity] = useState<'outside_aml' | 'in_scope_routine' | 'in_scope_complex'>('in_scope_routine');
   const [fundsType, setFundsType] = useState<'fees_only_clear' | 'transaction_clear' | 'client_money_or_unclear'>('fees_only_clear');
@@ -249,6 +259,8 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
   const [livePickers, setLivePickers] = useState<{
     partners: Array<{ id: string; name: string }>;
     timekeepers: Array<{ id: string; name: string }>;
+    countries: Array<{ code: string; name: string }>;
+    partyRoles: Array<{ value: string; label: string }>;
   } | null>(null);
 
   useEffect(() => {
@@ -274,12 +286,16 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
       ok: boolean;
       partners: Array<{ id: string; name: string }>;
       timekeepers: Array<{ id: string; name: string }>;
+      countries?: Array<{ code: string; name: string }>;
+      partyRoles?: Array<{ value: string; label: string }>;
     }>('/api/nbi-control-plane/live-pickers', data.activeUser.id)
       .then((res) => {
         if (!active || !res?.ok) return;
         setLivePickers({
           partners: Array.isArray(res.partners) ? res.partners : [],
           timekeepers: Array.isArray(res.timekeepers) ? res.timekeepers : [],
+          countries: Array.isArray(res.countries) ? res.countries : [],
+          partyRoles: Array.isArray(res.partyRoles) ? res.partyRoles : [],
         });
       })
       .catch(() => {
@@ -452,6 +468,22 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
 
   function updateDynamicValue(key: string, value: unknown) {
     setDynamicValues((prev) => ({ ...prev, [key]: value }));
+    const str = value === null || value === undefined ? '' : String(value);
+    if (key === 'matter_title') setTitle(str);
+    else if (key === 'office') setOffice(str);
+    else if (key === 'practice_area') setPractice(str);
+    else if (key === 'jurisdiction' && str) setJurisdiction(str as Jurisdiction);
+    else if (key === 'scope_summary') setScopeSummary(str);
+    else if (key === 'estimated_value_aed') setEstimatedFeeAed(str);
+    else if (key === 'client_name_en') setClientNameEn(str);
+    else if (key === 'client_name_ar') setClientNameAr(str);
+    else if (key === 'client_type' && str) setClientType(str as PartyClientType);
+    else if (key === 'existing_matter_number') setThreeEMatterNumber(str);
+    else if (key === 'responsible_partner_id') {
+      setResponsiblePartnerId(str);
+      const p = partners.find((x) => x.id === str);
+      setResponsiblePartnerName(p ? p.name : '');
+    }
   }
 
   function updateProposedField(fieldKey: string, next: ProposedFieldUpdateEntry | null) {
@@ -488,48 +520,105 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
         code: pr.practiceCode || pr.practiceName,
         name: pr.practiceName || pr.practiceCode,
       })),
+      countries: livePickers?.countries ?? [],
+      partyRoles: livePickers?.partyRoles ?? [],
     }),
     [livePickers, partners, data.threeECatalog]
   );
 
-  // Fields already rendered natively in Step 1 / Step 2 / Guided Panels to avoid duplicates
+  // Map core keys to their configured Wizard step so unlocked/moved core fields render where assigned
+  const configuredFieldStepMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of activeCategorySchema?.version?.fields ?? []) {
+      map.set(f.fieldKey, resolveFieldWizardStep(f, requestType));
+    }
+    return map;
+  }, [activeCategorySchema, requestType]);
+
+  const isCoreNativeVisible = (fieldKey: string, defaultStep: string): boolean => {
+    const configured = configuredFieldStepMap.get(fieldKey);
+    return !configured || configured === defaultStep;
+  };
+
+  // Skip core fields ONLY while they remain on their native default step (avoid duplicates).
+  // Once an admin moves a core field to another step, render it dynamically there!
   const coreIntakeSkipKeys = useMemo(() => {
-    const keys = new Set<string>([
-      'client_lookup',
-      'existing_matter_number',
-      'office',
-      'practice_area',
-      'responsible_partner_id',
-      'client_name_en',
-      'client_name_ar',
-      'client_type',
-      'jurisdiction',
-      'matter_title',
-      'scope_summary',
-      'estimated_value_aed',
-    ]);
+    const defaults: Array<[string, string]> = [
+      ['office', 'step1'],
+      ['practice_area', 'step1'],
+      ['responsible_partner_id', 'step1'],
+      ['jurisdiction', 'step1'],
+      ['matter_title', 'step1'],
+      ['scope_summary', 'step1'],
+      ['estimated_value_aed', 'step1'],
+      ['client_lookup', 'step2'],
+      ['existing_matter_number', 'step2'],
+      ['client_name_en', 'step2'],
+      ['client_name_ar', 'step2'],
+      ['client_type', 'step2'],
+    ];
     if (requestType === 'matter_closure') {
-      keys.add('trust_balance_aed');
-      keys.add('unbilled_wip_aed');
-      keys.add('overdue_ar_aed');
-      keys.add('retention_years');
-      keys.add('finance_signoff_confirmed');
-      keys.add('legal_hold_active');
+      defaults.push(
+        ['trust_balance_aed', 'step4'],
+        ['unbilled_wip_aed', 'step4'],
+        ['overdue_ar_aed', 'step4'],
+        ['retention_years', 'step4'],
+        ['finance_signoff_confirmed', 'step4'],
+        ['legal_hold_active', 'step4']
+      );
+    }
+    const keys = new Set<string>();
+    for (const [fieldKey, defaultStep] of defaults) {
+      const configured = configuredFieldStepMap.get(fieldKey);
+      if (!configured || configured === defaultStep) {
+        keys.add(fieldKey);
+      }
     }
     return keys;
-  }, [requestType]);
+  }, [requestType, configuredFieldStepMap]);
+
+  const controlPlaneValues = useMemo(
+    () => ({
+      office,
+      practice_area: practice,
+      responsible_partner_id: responsiblePartnerId,
+      jurisdiction,
+      matter_title: title,
+      scope_summary: scopeSummary,
+      estimated_value_aed: estimatedFeeAed,
+      client_name_en: clientNameEn,
+      client_name_ar: clientNameAr,
+      client_type: clientType,
+      existing_matter_number: threeEMatterNumber,
+      ...dynamicValues,
+    }),
+    [
+      office,
+      practice,
+      responsiblePartnerId,
+      jurisdiction,
+      title,
+      scopeSummary,
+      estimatedFeeAed,
+      clientNameEn,
+      clientNameAr,
+      clientType,
+      threeEMatterNumber,
+      dynamicValues,
+    ]
+  );
 
   const missingControlPlaneFields = useMemo(() => {
     if (!activeCategorySchema) return [];
     return computeMissingMandatoryControlPlaneFields({
       version: activeCategorySchema.version,
       fieldDefinitions: activeCategorySchema.fieldDefinitions,
-      values: dynamicValues,
+      values: controlPlaneValues,
       evaluation: simulation,
       showArabicFields,
       skipFieldKeys: coreIntakeSkipKeys,
     });
-  }, [activeCategorySchema, dynamicValues, simulation, showArabicFields, coreIntakeSkipKeys]);
+  }, [activeCategorySchema, controlPlaneValues, simulation, showArabicFields, coreIntakeSkipKeys]);
 
   const step3SectionTabs = useMemo(() => {
     if (!activeCategorySchema) return [];
@@ -1007,6 +1096,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
           jointClients: jointClients || jointClientList.length > 0,
           primaryJointConsentSigned,
           jointClientRecords: jointClientList.filter((j) => j.nameEn.trim()),
+          additionalPartyRecords: additionalParties.filter((p) => p.nameEn.trim()),
           dynamicFields,
           categoryId: activeLauncherCat?.id,
           categoryVersionId: activeLauncherCat?.activeVersionId,
@@ -1038,9 +1128,14 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
     }
   }
 
+  const hasAdditionalAdverseParty = additionalParties.some(
+    (p) =>
+      p.nameEn.trim() &&
+      /adverse|opposing|counterparty/i.test(p.role)
+  );
   const g0Ready =
     Boolean(clientNameEn.trim() || selectedPartyId) &&
-    Boolean(adverseNameEn.trim() || adverseConfirmedNone) &&
+    Boolean(adverseNameEn.trim() || adverseConfirmedNone || hasAdditionalAdverseParty) &&
     Boolean(duplicateCheckDoneAt) &&
     missingControlPlaneFields.length === 0;
 
@@ -1243,39 +1338,43 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                   )}
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Regulatory Jurisdiction
-                  </label>
-                  <select
-                    value={jurisdiction}
-                    onChange={(e) => setJurisdiction(e.target.value as Jurisdiction)}
-                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-                  >
-                    <option value="onshore">UAE Onshore (MOJ / Mainland)</option>
-                    <option value="DIFC">DIFC (DFSA)</option>
-                    <option value="ADGM">ADGM (FSRA)</option>
-                    <option value="KSA">KSA (Saudi Arabia)</option>
-                    <option value="other">Other Foreign Country</option>
-                  </select>
-                </div>
+                {isCoreNativeVisible('jurisdiction', 'step1') && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Regulatory Jurisdiction
+                    </label>
+                    <select
+                      value={jurisdiction}
+                      onChange={(e) => setJurisdiction(e.target.value as Jurisdiction)}
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    >
+                      <option value="onshore">UAE Onshore (MOJ / Mainland)</option>
+                      <option value="DIFC">DIFC (DFSA)</option>
+                      <option value="ADGM">ADGM (FSRA)</option>
+                      <option value="KSA">KSA (Saudi Arabia)</option>
+                      <option value="other">Other Foreign Country</option>
+                    </select>
+                  </div>
+                )}
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Practice Group {data.threeECatalog?.practices?.length ? `(3E: ${data.threeECatalog.practices.length})` : ''}
-                  </label>
-                  <select
-                    value={practice}
-                    onChange={(e) => setPractice(e.target.value)}
-                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-                  >
-                    {threeEPractices.map((pr) => (
-                      <option key={pr.value} value={pr.value}>
-                        {pr.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {isCoreNativeVisible('practice_area', 'step1') && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Practice Group {data.threeECatalog?.practices?.length ? `(3E: ${data.threeECatalog.practices.length})` : ''}
+                    </label>
+                    <select
+                      value={practice}
+                      onChange={(e) => setPractice(e.target.value)}
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    >
+                      {threeEPractices.map((pr) => (
+                        <option key={pr.value} value={pr.value}>
+                          {pr.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               {!data.elite3eLocalSyncMeta?.hasLocalSnapshot && (
@@ -1403,91 +1502,101 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
               ) : null}
 
               <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                <div className="md:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Matter Title *
-                  </label>
-                  <input
-                    type="text"
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                    placeholder="e.g. Al Noor Capital - DIFC HoldCo Acquisition"
-                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Billing Office {data.threeECatalog?.offices?.length ? `(3E: ${data.threeECatalog.offices.length})` : ''}
-                  </label>
-                  <select
-                    value={office}
-                    onChange={(e) => setOffice(e.target.value)}
-                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-                  >
-                    {threeEOffices.map((o) => (
-                      <option key={o.value} value={o.value}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Responsible Partner ({partners.length} active partner{partners.length === 1 ? '' : 's'})
-                  </label>
-                  <select
-                    value={responsiblePartnerId}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setResponsiblePartnerId(val);
-                      const p = partners.find((x) => x.id === val);
-                      if (p) {
-                        setResponsiblePartnerName(p.name);
-                        applyPracticeFromPartner(p);
-                      } else {
-                        setResponsiblePartnerName('');
-                      }
-                    }}
-                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-                  >
-                    {partners.length === 0 ? (
-                      <option value="">No active Partner-role users found</option>
-                    ) : (
-                      partners.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} ({p.office}{p.practice || p.department ? ` · ${p.practice || p.department}` : ''})
+                {isCoreNativeVisible('matter_title', 'step1') && (
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Matter Title *
+                    </label>
+                    <input
+                      type="text"
+                      value={title}
+                      onChange={(e) => setTitle(e.target.value)}
+                      placeholder="e.g. Al Noor Capital - DIFC HoldCo Acquisition"
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    />
+                  </div>
+                )}
+                {isCoreNativeVisible('office', 'step1') && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Billing Office {data.threeECatalog?.offices?.length ? `(3E: ${data.threeECatalog.offices.length})` : ''}
+                    </label>
+                    <select
+                      value={office}
+                      onChange={(e) => setOffice(e.target.value)}
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    >
+                      {threeEOffices.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
                         </option>
-                      ))
-                    )}
-                  </select>
-                </div>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                {isCoreNativeVisible('responsible_partner_id', 'step1') && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Responsible Partner ({partners.length} active partner{partners.length === 1 ? '' : 's'})
+                    </label>
+                    <select
+                      value={responsiblePartnerId}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setResponsiblePartnerId(val);
+                        const p = partners.find((x) => x.id === val);
+                        if (p) {
+                          setResponsiblePartnerName(p.name);
+                          applyPracticeFromPartner(p);
+                        } else {
+                          setResponsiblePartnerName('');
+                        }
+                      }}
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    >
+                      {partners.length === 0 ? (
+                        <option value="">No active Partner-role users found</option>
+                      ) : (
+                        partners.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} ({p.office}{p.practice || p.department ? ` · ${p.practice || p.department}` : ''})
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div className="md:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Scope Summary
-                  </label>
-                  <textarea
-                    rows={2}
-                    value={scopeSummary}
-                    onChange={(e) => setScopeSummary(e.target.value)}
-                    placeholder="Concise description of legal services and transaction context..."
-                    className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-                  />
-                </div>
-                <div className="space-y-3">
-                  <div>
+                {isCoreNativeVisible('scope_summary', 'step1') && (
+                  <div className="md:col-span-2">
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Estimated Fee (AED)
+                      Scope Summary
                     </label>
-                    <input
-                      type="number"
-                      value={estimatedFeeAed}
-                      onChange={(e) => setEstimatedFeeAed(e.target.value)}
-                      className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    <textarea
+                      rows={2}
+                      value={scopeSummary}
+                      onChange={(e) => setScopeSummary(e.target.value)}
+                      placeholder="Concise description of legal services and transaction context..."
+                      className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
                     />
                   </div>
+                )}
+                <div className="space-y-3">
+                  {isCoreNativeVisible('estimated_value_aed', 'step1') && (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Estimated Fee (AED)
+                      </label>
+                      <input
+                        type="number"
+                        value={estimatedFeeAed}
+                        onChange={(e) => setEstimatedFeeAed(e.target.value)}
+                        className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                       Confidentiality Level
@@ -1518,7 +1627,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                 <ControlPlaneFieldsRenderer
                   version={activeCategorySchema.version}
                   fieldDefinitions={activeCategorySchema.fieldDefinitions}
-                  values={dynamicValues}
+                  values={controlPlaneValues}
                   onChangeValue={updateDynamicValue}
                   evaluation={simulation}
                   showArabicFields={showArabicFields}
@@ -1662,33 +1771,35 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
               )}
 
               <div className={`grid grid-cols-1 ${showArabicFields ? 'md:grid-cols-2' : ''} gap-4`}>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    {showArabicFields ? 'Client Legal Name (English) *' : 'Client Legal Name *'}
-                  </label>
-                  <input
-                    type="text"
-                    value={clientNameEn}
-                    readOnly={Boolean(threeEClientNumber && clientNameEn)}
-                    onChange={(e) => setClientNameEn(e.target.value)}
-                    placeholder="e.g. Al Noor Capital Partners LLC"
-                    className={`w-full px-3 py-2 text-sm border rounded-md ${
-                      threeEClientNumber && clientNameEn
-                        ? 'bg-slate-100 dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                        : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800'
-                    }`}
-                  />
-                  {threeEClientNumber && clientNameEn && (
-                    <SyncedFieldLockToggle
-                      fieldKey="client_name_en"
-                      label="Client Legal Name"
-                      currentValue={clientNameEn}
-                      proposedUpdate={proposedFieldUpdates.client_name_en}
-                      onChangeProposed={updateProposedField}
+                {isCoreNativeVisible('client_name_en', 'step2') && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      {showArabicFields ? 'Client Legal Name (English) *' : 'Client Legal Name *'}
+                    </label>
+                    <input
+                      type="text"
+                      value={clientNameEn}
+                      readOnly={Boolean(threeEClientNumber && clientNameEn)}
+                      onChange={(e) => setClientNameEn(e.target.value)}
+                      placeholder="e.g. Al Noor Capital Partners LLC"
+                      className={`w-full px-3 py-2 text-sm border rounded-md ${
+                        threeEClientNumber && clientNameEn
+                          ? 'bg-slate-100 dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                          : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800'
+                      }`}
                     />
-                  )}
-                </div>
-                {showArabicFields && (
+                    {threeEClientNumber && clientNameEn && (
+                      <SyncedFieldLockToggle
+                        fieldKey="client_name_en"
+                        label="Client Legal Name"
+                        currentValue={clientNameEn}
+                        proposedUpdate={proposedFieldUpdates.client_name_en}
+                        onChangeProposed={updateProposedField}
+                      />
+                    )}
+                  </div>
+                )}
+                {showArabicFields && isCoreNativeVisible('client_name_ar', 'step2') && (
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                       Client Legal Name (Arabic / الاسم بالعربية)
@@ -1706,22 +1817,24 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Client Type
-                  </label>
-                  <select
-                    value={clientType}
-                    onChange={(e) => setClientType(e.target.value as PartyClientType)}
-                    className="w-full px-2.5 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
-                  >
-                    <option value="private_company">Private Company</option>
-                    <option value="individual">Individual</option>
-                    <option value="listed">Listed Company</option>
-                    <option value="government">Government / Sovereign</option>
-                    <option value="trust_foundation_layered">Trust / Foundation / Layered</option>
-                  </select>
-                </div>
+                {isCoreNativeVisible('client_type', 'step2') && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Client Type
+                    </label>
+                    <select
+                      value={clientType}
+                      onChange={(e) => setClientType(e.target.value as PartyClientType)}
+                      className="w-full px-2.5 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                    >
+                      <option value="private_company">Private Company</option>
+                      <option value="individual">Individual</option>
+                      <option value="listed">Listed Company</option>
+                      <option value="government">Government / Sovereign</option>
+                      <option value="trust_foundation_layered">Trust / Foundation / Layered</option>
+                    </select>
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Trade Licence / Passport
@@ -1917,13 +2030,142 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                   />
                   <span>I explicitly confirm there are no adverse or opposing parties on this instruction (G0).</span>
                 </label>
+
+                <div className="pt-2 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Additional Adverse / Counterparty / Related Parties ({additionalParties.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAdditionalParties((prev) => [
+                          ...prev,
+                          {
+                            id: `ap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                            nameEn: '',
+                            nameAr: '',
+                            role: 'adverse_party',
+                            country: 'AE',
+                            identifier: '',
+                          },
+                        ])
+                      }
+                      className="px-2.5 py-1 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add Party</span>
+                    </button>
+                  </div>
+
+                  {additionalParties.map((ap, idx) => {
+                    const roleOptions =
+                      livePickers?.partyRoles && livePickers.partyRoles.length > 0
+                        ? livePickers.partyRoles
+                        : [
+                            { value: 'adverse_party', label: 'Adverse Party' },
+                            { value: 'counterparty', label: 'Counterparty' },
+                            { value: 'opposing_counsel', label: 'Opposing Counsel' },
+                            { value: 'ubo', label: 'UBO / Beneficial Owner' },
+                            { value: 'director', label: 'Director / Officer' },
+                            { value: 'shareholder', label: 'Shareholder' },
+                            { value: 'guarantor', label: 'Guarantor' },
+                            { value: 'third_party_payor', label: 'Third-Party Payor' },
+                            { value: 'related_entity', label: 'Related Entity' },
+                            { value: 'witness', label: 'Witness' },
+                          ];
+                    const countryOptions = livePickers?.countries ?? [];
+                    return (
+                      <div
+                        key={ap.id}
+                        className={`p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded grid grid-cols-1 ${showArabicFields ? 'md:grid-cols-[1.3fr_1fr_1fr_1fr_1fr_auto]' : 'md:grid-cols-[1.4fr_1fr_1fr_1fr_auto]'} gap-2 items-center text-xs`}
+                      >
+                        <input
+                          type="text"
+                          value={ap.nameEn}
+                          onChange={(e) =>
+                            setAdditionalParties((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, nameEn: e.target.value } : x))
+                            )
+                          }
+                          placeholder={showArabicFields ? 'Party name (English)' : 'Party name'}
+                          className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                        />
+                        {showArabicFields && (
+                          <input
+                            type="text"
+                            dir="rtl"
+                            value={ap.nameAr}
+                            onChange={(e) =>
+                              setAdditionalParties((prev) =>
+                                prev.map((x, i) => (i === idx ? { ...x, nameAr: e.target.value } : x))
+                              )
+                            }
+                            placeholder="الاسم بالعربية"
+                            className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                          />
+                        )}
+                        <select
+                          value={ap.role}
+                          onChange={(e) =>
+                            setAdditionalParties((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, role: e.target.value } : x))
+                            )
+                          }
+                          className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                        >
+                          {roleOptions.map((ro) => (
+                            <option key={ro.value} value={ro.value}>
+                              {ro.label}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={ap.country}
+                          onChange={(e) =>
+                            setAdditionalParties((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, country: e.target.value } : x))
+                            )
+                          }
+                          className="px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                        >
+                          <option value="">Country...</option>
+                          {countryOptions.map((c) => (
+                            <option key={c.code} value={c.code}>
+                              {c.name} ({c.code})
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={ap.identifier}
+                          onChange={(e) =>
+                            setAdditionalParties((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, identifier: e.target.value } : x))
+                            )
+                          }
+                          placeholder="Licence / ID (opt.)"
+                          className="px-2 py-1.5 font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setAdditionalParties((prev) => prev.filter((_, i) => i !== idx))}
+                          className="justify-self-end p-1 text-slate-400 hover:text-red-600"
+                          aria-label="Remove party"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
 
               {activeCategorySchema && (
                 <ControlPlaneFieldsRenderer
                   version={activeCategorySchema.version}
                   fieldDefinitions={activeCategorySchema.fieldDefinitions}
-                  values={dynamicValues}
+                  values={controlPlaneValues}
                   onChangeValue={updateDynamicValue}
                   evaluation={simulation}
                   showArabicFields={showArabicFields}
@@ -1987,7 +2229,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                   <ControlPlaneFieldsRenderer
                     version={activeCategorySchema.version}
                     fieldDefinitions={activeCategorySchema.fieldDefinitions}
-                    values={dynamicValues}
+                    values={controlPlaneValues}
                     onChangeValue={updateDynamicValue}
                     evaluation={simulation}
                     showArabicFields={showArabicFields}
@@ -2277,7 +2519,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
                 <ControlPlaneFieldsRenderer
                   version={activeCategorySchema.version}
                   fieldDefinitions={activeCategorySchema.fieldDefinitions}
-                  values={dynamicValues}
+                  values={controlPlaneValues}
                   onChangeValue={updateDynamicValue}
                   evaluation={simulation}
                   showArabicFields={showArabicFields}
@@ -2314,7 +2556,7 @@ export function NewRequestModal({ data, onClose, onCreated }: NewRequestModalPro
               <ControlPlaneFieldsRenderer
                 version={activeCategorySchema.version}
                 fieldDefinitions={activeCategorySchema.fieldDefinitions}
-                values={dynamicValues}
+                values={controlPlaneValues}
                 onChangeValue={updateDynamicValue}
                 evaluation={simulation}
                 showArabicFields={showArabicFields}

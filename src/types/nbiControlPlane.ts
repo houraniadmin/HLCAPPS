@@ -23,6 +23,7 @@ export type NbiFieldType =
   | 'timekeeper_picker'
   | 'office_picker'
   | 'practice_picker'
+  | 'country_picker'
   | 'client_picker'
   | 'json';
 

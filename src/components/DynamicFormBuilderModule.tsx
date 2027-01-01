@@ -112,6 +112,8 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
   const [livePickers, setLivePickers] = useState<{
     partners: Array<{ id: string; name: string }>;
     timekeepers: Array<{ id: string; name: string }>;
+    countries: Array<{ code: string; name: string }>;
+    partyRoles: Array<{ value: string; label: string }>;
   } | null>(null);
 
   useEffect(() => {
@@ -121,12 +123,16 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
       ok: boolean;
       partners: Array<{ id: string; name: string }>;
       timekeepers: Array<{ id: string; name: string }>;
+      countries?: Array<{ code: string; name: string }>;
+      partyRoles?: Array<{ value: string; label: string }>;
     }>('/api/nbi-control-plane/live-pickers', data.activeUser.id)
       .then((res) => {
         if (!active || !res?.ok) return;
         setLivePickers({
           partners: Array.isArray(res.partners) ? res.partners : [],
           timekeepers: Array.isArray(res.timekeepers) ? res.timekeepers : [],
+          countries: Array.isArray(res.countries) ? res.countries : [],
+          partyRoles: Array.isArray(res.partyRoles) ? res.partyRoles : [],
         });
       })
       .catch(() => {
@@ -1372,6 +1378,8 @@ export function DynamicFormBuilderModule({ data, onRefresh }: DynamicFormBuilder
                   code: pr.practiceCode || pr.practiceName,
                   name: pr.practiceName || pr.practiceCode,
                 })),
+                countries: livePickers?.countries ?? [],
+                partyRoles: livePickers?.partyRoles ?? [],
               }}
               onClose={() => setShowDraftPreview(false)}
             />

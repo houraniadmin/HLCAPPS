@@ -260,6 +260,8 @@ import {
 import { evaluateCategoryVersion } from './src/server/nbiRuleEngine.ts';
 import { registerNbiControlPlaneRoutes } from './src/server/nbiControlPlaneRoutes.ts';
 import { registerElite3EPartyRelationshipRoutes } from './src/server/elite3ePartyRelationships.ts';
+import { registerElite3ECountryRoutes } from './src/server/elite3eCountries.ts';
+import { normalizeIsoCountry } from './src/lib/isoCountries.ts';
 import type {
   AccessRecertificationRecord,
   AuditEvent,
@@ -2010,6 +2012,59 @@ async function startServer() {
       });
     }
 
+    // Support repeatable additional parties (adverse, counterparty, related, UBO, director, witness, etc.)
+    const additionalPartyInputs = Array.isArray(body.additionalPartyRecords)
+      ? body.additionalPartyRecords.slice(0, 50)
+      : [];
+    let hasAdditionalAdverse = false;
+    const mapRoleToMatterRelationship = (rawRole: unknown): RequestPartyLink['relationship'] => {
+      const r = String(rawRole ?? '').trim().toLowerCase();
+      if (r.includes('adverse') || r.includes('opposing') || r.includes('counterparty')) return 'adverse';
+      if (r.includes('joint') || r.includes('co_client') || r.includes('co-client')) return 'joint_client';
+      if (r.includes('witness')) return 'witness';
+      if (r.includes('intermediary') || r.includes('payor')) return 'intermediary';
+      if (r.includes('client') && !r.includes('co_')) return 'client';
+      return 'related';
+    };
+    for (const ap of additionalPartyInputs) {
+      const rawNameEn = typeof ap?.nameEn === 'string' ? ap.nameEn.trim().slice(0, 160) : '';
+      if (!rawNameEn) continue;
+      const relationship = mapRoleToMatterRelationship(ap.role);
+      if (relationship === 'adverse') hasAdditionalAdverse = true;
+      const normCountry = normalizeIsoCountry(typeof ap.country === 'string' ? ap.country : undefined);
+      const rawRoleLabel = typeof ap.role === 'string' && ap.role.trim() ? ap.role.trim().slice(0, 80) : relationship;
+      const extraParty: PartyRecord = {
+        id: `pty-ap-${crypto.randomUUID().slice(0, 8)}`,
+        nameEn: rawNameEn,
+        nameAr: typeof ap.nameAr === 'string' && ap.nameAr.trim() ? ap.nameAr.trim().slice(0, 160) : undefined,
+        aliases: [],
+        formerNames: [],
+        partyType: ap.partyType === 'individual' || ap.partyType === 'government' || ap.partyType === 'trust' ? ap.partyType : 'company',
+        identifiers: {
+          tradeLicenseOrPassport: typeof ap.identifier === 'string' && ap.identifier.trim()
+            ? ap.identifier.trim().slice(0, 100)
+            : undefined,
+        },
+        country: normCountry ? normCountry.name : (typeof ap.country === 'string' && ap.country.trim() ? ap.country.trim().slice(0, 80) : 'United Arab Emirates'),
+        industry: 'General',
+        industryRisk: 'standard',
+        countryRisk: 'standard',
+        ownershipComplexity: 'simple',
+        ownersAndDirectors: [],
+        lastUpdatedAt: new Date().toISOString(),
+        lastUpdatedBy: user.name,
+        source: `Intake Party (${rawRoleLabel})`,
+      };
+      state.parties.push(extraParty);
+      await upsertPartyDb(user, extraParty).catch(() => {});
+      partyLinks.push({
+        partyId: extraParty.id,
+        relationship,
+        addedAt: new Date().toISOString(),
+        addedBy: user.name,
+      });
+    }
+
     const model = getPublishedRiskModel();
     const activeForm = getActiveFormConfig(state.formConfigs);
     const activeWorkflow = state.workflowConfigs.find((w) => w.status === 'published') ?? state.workflowConfigs[0];
@@ -2076,7 +2131,7 @@ async function startServer() {
       urgentOpeningReason: body.urgentOpeningReason ? String(body.urgentOpeningReason) : undefined,
       jointClients: Boolean(body.jointClients) || extraClientParties.length > 0,
       jointClientConsents: Boolean(body.jointClients) || extraClientParties.length > 0 ? jointClientConsents : undefined,
-      adversePartiesConfirmedNone: Boolean(body.adversePartiesConfirmedNone) || Boolean(body.adverseNameEn),
+      adversePartiesConfirmedNone: Boolean(body.adversePartiesConfirmedNone) || Boolean(body.adverseNameEn) || hasAdditionalAdverse,
       parties: partyLinks,
       pinnedVersions: {
         workflowVersion: cpResolved?.version.workflowVersion ?? activeWorkflow.version,
@@ -8222,6 +8277,11 @@ async function startServer() {
   });
 
   registerElite3EPartyRelationshipRoutes(app, {
+    state,
+    getActiveUser,
+  });
+
+  registerElite3ECountryRoutes(app, {
     state,
     getActiveUser,
   });

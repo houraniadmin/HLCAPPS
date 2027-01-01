@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { EyeOff, Lock, ShieldAlert } from 'lucide-react';
+import { EyeOff, Lock, Plus, ShieldAlert, Trash2 } from 'lucide-react';
 import type {
   NbiCategoryFieldConfig,
   NbiCategoryVersion,
@@ -9,6 +9,7 @@ import type {
   NbiWizardStep,
   NbiWizardStepConfig,
 } from '../../types/nbiControlPlane';
+import { ISO_COUNTRIES } from '../../lib/isoCountries';
 import {
   type ProposedFieldUpdateEntry,
   SyncedFieldLockToggle,
@@ -19,6 +20,8 @@ export interface ControlPlaneCatalogContext {
   timekeepers?: Array<{ id: string; name: string }>;
   offices?: Array<{ code: string; name: string }>;
   practices?: Array<{ code: string; name: string }>;
+  countries?: Array<{ code: string; name: string }>;
+  partyRoles?: Array<{ value: string; label: string }>;
 }
 
 interface ControlPlaneFieldsRendererProps {
@@ -63,8 +66,8 @@ export function resolveCategoryWizardSteps(
       isCore: DEFAULT_WIZARD_STEPS.some((d) => d.stepKey === s.stepKey),
     });
   }
-  for (const core of DEFAULT_WIZARD_STEPS) {
-    if (!byKey.has(core.stepKey)) byKey.set(core.stepKey, { ...core });
+  if (byKey.size === 0) {
+    return DEFAULT_WIZARD_STEPS.map((s) => ({ ...s }));
   }
   return Array.from(byKey.values()).sort((a, b) => a.displayOrder - b.displayOrder);
 }
@@ -96,10 +99,7 @@ export const STEP_4_CLOSURE_CORE_KEYS = new Set([
   'legal_hold_active',
 ]);
 
-export function isCoreFixedWizardField(fieldKey: string, categoryCode?: string): boolean {
-  if (STEP_1_CORE_KEYS.has(fieldKey)) return true;
-  if (STEP_2_CORE_KEYS.has(fieldKey)) return true;
-  if (categoryCode === 'matter_closure' && STEP_4_CLOSURE_CORE_KEYS.has(fieldKey)) return true;
+export function isCoreFixedWizardField(_fieldKey: string, _categoryCode?: string): boolean {
   return false;
 }
 
@@ -107,12 +107,12 @@ export function resolveFieldWizardStep(
   field: Pick<NbiCategoryFieldConfig, 'fieldKey' | 'wizardStep'>,
   categoryCode?: string
 ): NbiWizardStep {
-  if (STEP_1_CORE_KEYS.has(field.fieldKey)) return 'step1';
-  if (STEP_2_CORE_KEYS.has(field.fieldKey)) return 'step2';
-  if (categoryCode === 'matter_closure' && STEP_4_CLOSURE_CORE_KEYS.has(field.fieldKey)) return 'step4';
   if (typeof field.wizardStep === 'string' && /^[a-z0-9][a-z0-9_]{1,39}$/.test(field.wizardStep.trim().toLowerCase())) {
     return field.wizardStep.trim().toLowerCase();
   }
+  if (STEP_1_CORE_KEYS.has(field.fieldKey)) return 'step1';
+  if (STEP_2_CORE_KEYS.has(field.fieldKey)) return 'step2';
+  if (categoryCode === 'matter_closure' && STEP_4_CLOSURE_CORE_KEYS.has(field.fieldKey)) return 'step4';
   return 'step3';
 }
 
@@ -435,6 +435,172 @@ export function ControlPlaneFieldsRenderer({
             </option>
           ))}
         </select>
+      );
+    }
+
+    if (fieldType === 'country_picker') {
+      const countryOpts =
+        catalogContext?.countries && catalogContext.countries.length > 0
+          ? catalogContext.countries
+          : def?.options && def.options.length > 0
+            ? def.options.map((o) => ({ code: o.value, name: o.label }))
+            : ISO_COUNTRIES;
+      return (
+        <select
+          disabled={disabled}
+          value={strVal}
+          onChange={(e) => onChangeValue(fc.fieldKey, e.target.value)}
+          className={baseCls}
+        >
+          <option value="">Select country...</option>
+          {countryOpts.map((c) => (
+            <option key={c.code} value={c.code}>
+              {c.name} ({c.code})
+            </option>
+          ))}
+        </select>
+      );
+    }
+
+    if (fieldType === 'party_picker') {
+      interface RepeatablePartyRow {
+        id: string;
+        name: string;
+        role: string;
+        country: string;
+        identifier: string;
+      }
+      const rows: RepeatablePartyRow[] = Array.isArray(rawVal)
+        ? rawVal.map((item, idx) => {
+            if (item && typeof item === 'object') {
+              const r = item as Record<string, unknown>;
+              return {
+                id: String(r.id ?? `pr-${idx}`),
+                name: String(r.name ?? r.nameEn ?? ''),
+                role: String(r.role ?? 'adverse_party'),
+                country: String(r.country ?? 'AE'),
+                identifier: String(r.identifier ?? ''),
+              };
+            }
+            return { id: `pr-${idx}`, name: String(item ?? ''), role: 'adverse_party', country: 'AE', identifier: '' };
+          })
+        : strVal.trim()
+          ? [{ id: 'pr-0', name: strVal, role: 'adverse_party', country: 'AE', identifier: '' }]
+          : [];
+
+      const roleOpts =
+        def?.options && def.options.length > 0
+          ? def.options
+          : catalogContext?.partyRoles && catalogContext.partyRoles.length > 0
+            ? catalogContext.partyRoles
+            : [
+                { value: 'adverse_party', label: 'Adverse Party' },
+                { value: 'counterparty', label: 'Counterparty' },
+                { value: 'co_client', label: 'Co-Client / Joint Client' },
+                { value: 'ubo', label: 'UBO / Beneficial Owner' },
+                { value: 'director', label: 'Director / Officer' },
+                { value: 'shareholder', label: 'Shareholder' },
+                { value: 'related_entity', label: 'Related Entity' },
+                { value: 'guarantor', label: 'Guarantor' },
+                { value: 'third_party_payor', label: 'Third-Party Payor' },
+                { value: 'witness', label: 'Witness' },
+              ];
+      const countryOpts =
+        catalogContext?.countries && catalogContext.countries.length > 0
+          ? catalogContext.countries
+          : ISO_COUNTRIES;
+
+      const updateRow = (idx: number, patch: Partial<RepeatablePartyRow>) => {
+        const next = rows.map((r, i) => (i === idx ? { ...r, ...patch } : r));
+        onChangeValue(fc.fieldKey, next);
+      };
+      const addRow = () => {
+        onChangeValue(fc.fieldKey, [
+          ...rows,
+          {
+            id: `pr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: '',
+            role: roleOpts[0]?.value ?? 'related_entity',
+            country: 'AE',
+            identifier: '',
+          },
+        ]);
+      };
+      const removeRow = (idx: number) => {
+        onChangeValue(fc.fieldKey, rows.filter((_, i) => i !== idx));
+      };
+
+      return (
+        <div className="space-y-2">
+          {rows.map((row, idx) => (
+            <div
+              key={row.id}
+              className="grid grid-cols-1 md:grid-cols-[1.5fr_1fr_1fr_1fr_auto] gap-1.5 items-center p-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+            >
+              <input
+                type="text"
+                disabled={disabled}
+                value={row.name}
+                placeholder="Party name"
+                onChange={(e) => updateRow(idx, { name: e.target.value })}
+                className={baseCls}
+              />
+              <select
+                disabled={disabled}
+                value={row.role}
+                onChange={(e) => updateRow(idx, { role: e.target.value })}
+                className={baseCls}
+              >
+                {roleOpts.map((ro) => (
+                  <option key={ro.value} value={ro.value}>
+                    {ro.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                disabled={disabled}
+                value={row.country}
+                onChange={(e) => updateRow(idx, { country: e.target.value })}
+                className={baseCls}
+              >
+                <option value="">Country...</option>
+                {countryOpts.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.name} ({c.code})
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                disabled={disabled}
+                value={row.identifier}
+                placeholder="Licence / ID (opt.)"
+                onChange={(e) => updateRow(idx, { identifier: e.target.value })}
+                className={`${baseCls} font-mono`}
+              />
+              {!disabled && (
+                <button
+                  type="button"
+                  onClick={() => removeRow(idx)}
+                  className="p-1.5 text-slate-400 hover:text-red-600"
+                  aria-label="Remove party row"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          ))}
+          {!disabled && (
+            <button
+              type="button"
+              onClick={addRow}
+              className="px-2.5 py-1 text-[11px] font-medium border border-slate-300 dark:border-slate-700 rounded hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1 text-slate-700 dark:text-slate-200"
+            >
+              <Plus className="w-3 h-3" />
+              <span>Add Party</span>
+            </button>
+          )}
+        </div>
       );
     }
 

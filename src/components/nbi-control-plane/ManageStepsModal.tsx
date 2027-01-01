@@ -8,7 +8,6 @@ import type {
 } from '../../types/nbiControlPlane';
 import {
   DEFAULT_WIZARD_STEPS,
-  isCoreFixedWizardField,
   resolveFieldWizardStep,
 } from '../nbi-intake/ControlPlaneFieldsRenderer';
 
@@ -74,11 +73,7 @@ export function ManageStepsModal({
     return m;
   }, [draftFields, categoryCode]);
 
-  const movableFields = useMemo(
-    () =>
-      draftFields.filter((f) => !isCoreFixedWizardField(f.fieldKey, categoryCode)),
-    [draftFields, categoryCode]
-  );
+  const movableFields = draftFields;
 
   function updateStep(stepKey: string, patch: Partial<NbiWizardStepConfig>) {
     setDraftSteps((prev) =>
@@ -92,8 +87,6 @@ export function ManageStepsModal({
       const idx = ordered.findIndex((s) => s.stepKey === stepKey);
       const target = idx + dir;
       if (idx < 0 || target < 0 || target >= ordered.length) return prev;
-      // Keep Review & Submit (step4) anchored at the very end for predictable G0 submission
-      if (ordered[idx].stepKey === 'step4' || ordered[target].stepKey === 'step4') return prev;
       const copy = [...ordered];
       const [item] = copy.splice(idx, 1);
       copy.splice(target, 0, item);
@@ -125,16 +118,23 @@ export function ManageStepsModal({
     setNewStepSubtitle('');
   }
 
-  function removeCustomStep(stepKey: string) {
+  function removeStep(stepKey: string) {
+    const remaining = draftSteps
+      .filter((s) => s.stepKey !== stepKey)
+      .sort((a, b) => a.displayOrder - b.displayOrder);
+    if (remaining.length === 0) return;
+    const fallbackStepKey = remaining.some((s) => s.stepKey === 'step3')
+      ? 'step3'
+      : remaining[0].stepKey;
     setDraftFields((prev) =>
       prev.map((f) =>
-        f.wizardStep === stepKey ? { ...f, wizardStep: 'step3' } : f
+        resolveFieldWizardStep(f, categoryCode) === stepKey
+          ? { ...f, wizardStep: fallbackStepKey }
+          : f
       )
     );
-    setDraftSteps((prev) =>
-      prev
-        .filter((s) => s.stepKey !== stepKey)
-        .map((s, i) => ({ ...s, displayOrder: (i + 1) * 10 }))
+    setDraftSteps(
+      remaining.map((s, i) => ({ ...s, displayOrder: (i + 1) * 10 }))
     );
   }
 
@@ -198,10 +198,8 @@ export function ManageStepsModal({
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {orderedSteps.map((s, idx) => {
-                  const isReview = s.stepKey === 'step4';
-                  const prevIsReview = idx > 0 && orderedSteps[idx - 1].stepKey === 'step4';
-                  const nextIsReview = idx < orderedSteps.length - 1 && orderedSteps[idx + 1].stepKey === 'step4';
                   const count = fieldCountByStep.get(s.stepKey) ?? 0;
+                  const canDelete = orderedSteps.length > 1;
                   return (
                     <tr key={s.stepKey}>
                       {isEditable && (
@@ -209,7 +207,7 @@ export function ManageStepsModal({
                           <div className="inline-flex flex-col gap-0.5">
                             <button
                               type="button"
-                              disabled={isReview || idx === 0 || prevIsReview}
+                              disabled={idx === 0}
                               onClick={() => moveStep(s.stepKey, -1)}
                               className="p-0.5 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-25"
                               aria-label={`Move ${s.title} up`}
@@ -218,7 +216,7 @@ export function ManageStepsModal({
                             </button>
                             <button
                               type="button"
-                              disabled={isReview || idx === orderedSteps.length - 1 || nextIsReview}
+                              disabled={idx === orderedSteps.length - 1}
                               onClick={() => moveStep(s.stepKey, 1)}
                               className="p-0.5 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-25"
                               aria-label={`Move ${s.title} down`}
@@ -237,8 +235,7 @@ export function ManageStepsModal({
                           className="w-full px-2 py-1 text-xs font-medium bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded disabled:opacity-70"
                         />
                         <div className="text-[10px] font-mono text-slate-400">
-                          {idx + 1}. {s.stepKey} {s.isCore ? '· core step' : '· custom step'}
-                          {isReview ? ' (pinned last)' : ''}
+                          {idx + 1}. {s.stepKey} {s.isCore ? '· built-in step' : '· custom step'}
                         </div>
                       </td>
                       <td className="py-2 px-3">
@@ -256,23 +253,22 @@ export function ManageStepsModal({
                       </td>
                       {isEditable && (
                         <td className="py-2 px-3 text-right">
-                          {s.isCore ? (
-                            <span className="text-[10px] text-slate-400">Locked</span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => removeCustomStep(s.stepKey)}
-                              title={
-                                count > 0
-                                  ? `Delete step (moves ${count} field(s) to Step 3)`
-                                  : 'Delete custom step'
-                              }
-                              className="p-1 text-slate-400 hover:text-red-600"
-                              aria-label={`Delete step ${s.title}`}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            disabled={!canDelete}
+                            onClick={() => removeStep(s.stepKey)}
+                            title={
+                              !canDelete
+                                ? 'At least one step is required'
+                                : count > 0
+                                  ? `Delete step (moves ${count} field(s) to another step)`
+                                  : 'Delete step'
+                            }
+                            className="p-1 text-slate-400 hover:text-red-600 disabled:opacity-25"
+                            aria-label={`Delete step ${s.title}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </td>
                       )}
                     </tr>
@@ -336,7 +332,7 @@ export function ManageStepsModal({
           {isEditable && movableFields.length > 0 && (
             <div className="space-y-2">
               <div className="font-semibold text-slate-800 dark:text-slate-200">
-                Assign Custom Fields to Steps ({movableFields.length})
+                Assign Fields to Steps ({movableFields.length})
               </div>
               <div className="max-h-56 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-lg divide-y divide-slate-200 dark:divide-slate-800">
                 {movableFields.map((f) => {

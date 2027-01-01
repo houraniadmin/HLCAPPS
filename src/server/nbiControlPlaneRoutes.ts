@@ -43,6 +43,10 @@ import {
   getCachedThreeEPartyRoles,
   refreshThreeEPartyRolesCache,
 } from './elite3ePartyRelationships.ts';
+import {
+  getCachedThreeECountries,
+  refreshThreeECountriesCache,
+} from './elite3eCountries.ts';
 
 export interface NbiControlPlaneRouteDeps {
   state: {
@@ -50,6 +54,7 @@ export interface NbiControlPlaneRouteDeps {
     complianceSettings: ComplianceSettings;
     users?: UserPersona[];
     partyRelationships?: PartyRelationship[];
+    parties?: Array<{ country?: string | null }>;
     elite3ePartners?: Array<{
       id: string;
       timekeeperId?: string | null;
@@ -60,6 +65,8 @@ export interface NbiControlPlaneRouteDeps {
       rawJson?: Record<string, unknown>;
     }>;
     threeECatalog?: {
+      clients?: Array<{ country?: string | null; jurisdiction?: string | null }>;
+      parties?: Array<{ country?: string | null; jurisdiction?: string | null }>;
       offices?: Array<{ officeCode?: string; officeName?: string }>;
       practices?: Array<{ practiceCode?: string; practiceName?: string }>;
       timekeepers?: Array<{
@@ -1049,6 +1056,25 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
       };
     }
 
+    if (key === '3e_countries') {
+      const resolvedCountries = getCachedThreeECountries(state);
+      return {
+        key: '3e_countries',
+        label: 'Countries (ISO 3166-1 + Elite 3E)',
+        source:
+          resolvedCountries.source === '3e_live'
+            ? `ISO 3166-1 + Elite 3E (${resolvedCountries.entitySetUsed ?? 'Live OData'})`
+            : resolvedCountries.source === '3e_synced'
+              ? `ISO 3166-1 + Synced 3E Clients (${resolvedCountries.syncedClientCountryCount} matched)`
+              : 'ISO 3166-1 Standard (249 countries)',
+        suggestedFieldType: 'country_picker',
+        options: dedupeOptions(
+          resolvedCountries.countries.map((c) => ({ value: c.value, label: c.label })),
+          true
+        ),
+      };
+    }
+
     const staticDef = STATIC_REFERENCE_DATASETS[key];
     if (staticDef) {
       return {
@@ -1068,6 +1094,7 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     '3e_timekeepers',
     '3e_offices',
     '3e_practices',
+    '3e_countries',
     '3e_party_roles',
     'jurisdictions',
     'client_types',
@@ -1106,6 +1133,11 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
         actorName: actor.name,
         localRoles: collectDistinctLocalRoles(state.partyRelationships ?? []),
       }).catch(() => undefined);
+    } else if (key === '3e_countries') {
+      await refreshThreeECountriesCache({
+        actorName: actor.name,
+        state,
+      }).catch(() => undefined);
     }
     const dataset = resolveReferenceDataset(key);
     if (!dataset) {
@@ -1121,10 +1153,14 @@ export function registerNbiControlPlaneRoutes(app: Express, deps: NbiControlPlan
     }
     const partnersDs = resolveReferenceDataset('3e_partners');
     const timekeepersDs = resolveReferenceDataset('3e_timekeepers');
+    const countriesDs = resolveReferenceDataset('3e_countries');
+    const partyRolesDs = resolveReferenceDataset('3e_party_roles');
     res.json({
       ok: true,
       partners: (partnersDs?.options ?? []).map((o) => ({ id: o.value, name: o.label })),
       timekeepers: (timekeepersDs?.options ?? []).map((o) => ({ id: o.value, name: o.label })),
+      countries: (countriesDs?.options ?? []).map((o) => ({ code: o.value, name: o.label })),
+      partyRoles: (partyRolesDs?.options ?? []).map((o) => ({ value: o.value, label: o.label })),
     });
   });
 

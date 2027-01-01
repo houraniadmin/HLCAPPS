@@ -590,6 +590,33 @@ export async function runPhase567Migration(p: Pool) {
   } catch (err) {
     console.warn('Migration 0035 warning (continuing with core DB):', (err as Error).message);
   }
+  // Idempotently apply 0038_nbi_country_picker.sql (adds country_picker field type)
+  try {
+    const m38Check = await p.query<{ ok: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1
+          FROM pg_constraint con
+          JOIN pg_class rel ON rel.oid = con.conrelid
+          JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+         WHERE nsp.nspname = 'public'
+           AND rel.relname = 'nbi_field_definitions'
+           AND con.contype = 'c'
+           AND pg_get_constraintdef(con.oid) ILIKE '%country_picker%'
+      ) AS ok
+    `);
+    if (!m38Check.rows[0]?.ok) {
+      const mig38Path = path.resolve(
+        process.cwd(),
+        'supabase/migrations/0038_nbi_country_picker.sql'
+      );
+      if (fs.existsSync(mig38Path)) {
+        await p.query(fs.readFileSync(mig38Path, 'utf8'));
+        console.info('[DB] Applied 0038_nbi_country_picker.sql (added country_picker field type).');
+      }
+    }
+  } catch (err) {
+    console.warn('Migration 0038 warning (continuing with core DB):', (err as Error).message);
+  }
 
   // Idempotently apply 0036_nbi_field_wizard_step.sql (adds wizard_step column on nbi_category_fields)
   try {

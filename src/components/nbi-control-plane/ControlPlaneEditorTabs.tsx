@@ -40,7 +40,6 @@ import { ROLE_DISPLAY_LABELS } from './types';
 import { ManageSectionsModal } from './ManageSectionsModal';
 import { ManageStepsModal } from './ManageStepsModal';
 import {
-  isCoreFixedWizardField,
   normalizeSectionTitleKey,
   resolveCategoryWizardSteps,
   resolveFieldWizardStep,
@@ -110,7 +109,7 @@ const ALL_FIELD_TYPES: NbiFieldType[] = [
   'text', 'textarea', 'number', 'currency', 'date', 'select', 'multiselect',
   'checkbox', 'toggle', 'email', 'phone', 'url', 'file', 'party_picker',
   'partner_picker', 'timekeeper_picker', 'office_picker', 'practice_picker',
-  'client_picker', 'json',
+  'country_picker', 'client_picker', 'json',
 ];
 
 const FIELD_TYPE_LABELS: Partial<Record<NbiFieldType, string>> = {
@@ -120,8 +119,9 @@ const FIELD_TYPE_LABELS: Partial<Record<NbiFieldType, string>> = {
   timekeeper_picker: 'timekeeper_picker (Live 3E Active Timekeepers)',
   office_picker: 'office_picker (Live 3E Offices)',
   practice_picker: 'practice_picker (Live 3E Practices)',
+  country_picker: 'country_picker (ISO 3166-1 + Live 3E Countries)',
   client_picker: 'client_picker (Live 3E Client Search)',
-  party_picker: 'party_picker (Parties Directory)',
+  party_picker: 'party_picker (Repeatable Multi-Row Parties List)',
 };
 
 interface DatasetSummary {
@@ -325,7 +325,8 @@ export function ControlPlaneEditorTabs({
             res.suggestedFieldType === 'partner_picker' ||
             res.suggestedFieldType === 'timekeeper_picker' ||
             res.suggestedFieldType === 'office_picker' ||
-            res.suggestedFieldType === 'practice_picker'
+            res.suggestedFieldType === 'practice_picker' ||
+            res.suggestedFieldType === 'country_picker'
           ) {
             setNewFieldType(res.suggestedFieldType);
           } else {
@@ -339,7 +340,8 @@ export function ControlPlaneEditorTabs({
           res.suggestedFieldType === 'partner_picker' ||
           res.suggestedFieldType === 'timekeeper_picker' ||
           res.suggestedFieldType === 'office_picker' ||
-          res.suggestedFieldType === 'practice_picker'
+          res.suggestedFieldType === 'practice_picker' ||
+          res.suggestedFieldType === 'country_picker'
         ) {
           setEditDefType(res.suggestedFieldType);
         } else if (editDefType !== 'multiselect') {
@@ -478,7 +480,9 @@ export function ControlPlaneEditorTabs({
       newFieldType === 'partner_picker' ||
       newFieldType === 'timekeeper_picker' ||
       newFieldType === 'office_picker' ||
-      newFieldType === 'practice_picker'
+      newFieldType === 'practice_picker' ||
+      newFieldType === 'country_picker' ||
+      newFieldType === 'party_picker'
         ? parseOptionsText(newFieldOptionsText)
         : [];
     try {
@@ -536,7 +540,9 @@ export function ControlPlaneEditorTabs({
         editDefType === 'partner_picker' ||
         editDefType === 'timekeeper_picker' ||
         editDefType === 'office_picker' ||
-        editDefType === 'practice_picker'
+        editDefType === 'practice_picker' ||
+        editDefType === 'country_picker' ||
+        editDefType === 'party_picker'
           ? parseOptionsText(editDefOptionsText)
           : [];
       const res = await apiRequest<{ ok: boolean; field: NbiFieldDefinition }>(
@@ -1059,7 +1065,6 @@ export function ControlPlaneEditorTabs({
                   const ws = wizardStepByKey.has(rawWs) ? rawWs : 'step3';
                   const wsIdx = wizardStepIndexByKey.get(ws) ?? 2;
                   const wsObj = wizardStepByKey.get(ws);
-                  const isCoreLocked = isCoreFixedWizardField(f.fieldKey, categoryCode);
                   const wsMeta =
                     ws === 'step1' || ws === 'step2'
                       ? { label: `${wsIdx + 1}. ${wsObj?.title ?? ws}`, cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300' }
@@ -1151,7 +1156,7 @@ export function ControlPlaneEditorTabs({
                         </div>
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
-                        {isEditable && !isCoreLocked ? (
+                        {isEditable ? (
                           <select
                             aria-label={`Wizard tab for ${f.fieldKey}`}
                             value={ws}
@@ -1170,15 +1175,9 @@ export function ControlPlaneEditorTabs({
                           </select>
                         ) : (
                           <span
-                            title={
-                              isCoreLocked
-                                ? 'Built-in core field rendered natively in this Wizard step'
-                                : undefined
-                            }
                             className={`inline-block px-2 py-0.5 rounded text-[11px] font-medium ${wsMeta.cls}`}
                           >
                             {wsMeta.label}
-                            {isCoreLocked && isEditable ? ' (core)' : ''}
                           </span>
                         )}
                       </td>
@@ -1364,7 +1363,9 @@ export function ControlPlaneEditorTabs({
                 newFieldType === 'partner_picker' ||
                 newFieldType === 'timekeeper_picker' ||
                 newFieldType === 'office_picker' ||
-                newFieldType === 'practice_picker') && (
+                newFieldType === 'practice_picker' ||
+                newFieldType === 'country_picker' ||
+                newFieldType === 'party_picker') && (
                 <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-2 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-medium text-slate-700 dark:text-slate-300">
@@ -1401,7 +1402,7 @@ export function ControlPlaneEditorTabs({
                     className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
                   />
                   <div className="text-[10px] text-slate-500">
-                    Tip: Built-in 3E pickers (<span className="font-mono">partner_picker</span>, <span className="font-mono">timekeeper_picker</span>, <span className="font-mono">office_picker</span>, <span className="font-mono">practice_picker</span>) always pull live synced records in Preview and New Request.
+                    Tip: Built-in 3E pickers (<span className="font-mono">partner_picker</span>, <span className="font-mono">timekeeper_picker</span>, <span className="font-mono">office_picker</span>, <span className="font-mono">practice_picker</span>, <span className="font-mono">country_picker</span>) always pull live synced records in Preview and New Request.
                   </div>
                 </div>
               )}
@@ -1475,7 +1476,9 @@ export function ControlPlaneEditorTabs({
                   editDefType === 'partner_picker' ||
                   editDefType === 'timekeeper_picker' ||
                   editDefType === 'office_picker' ||
-                  editDefType === 'practice_picker') && (
+                  editDefType === 'practice_picker' ||
+                  editDefType === 'country_picker' ||
+                  editDefType === 'party_picker') && (
                   <div className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-medium text-slate-700 dark:text-slate-300">Pull from 3E / API dataset</span>

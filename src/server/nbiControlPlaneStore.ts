@@ -1520,11 +1520,6 @@ function normalizeWizardSteps(raw: unknown): NbiWizardStepConfig[] | undefined {
     });
   });
   if (byKey.size === 0) return undefined;
-  for (const core of CORE_STEP_DEFAULTS) {
-    if (!byKey.has(core.stepKey)) {
-      byKey.set(core.stepKey, { ...core });
-    }
-  }
   return Array.from(byKey.values()).sort((a, b) => a.displayOrder - b.displayOrder);
 }
 
